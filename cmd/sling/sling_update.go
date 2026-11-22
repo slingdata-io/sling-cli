@@ -50,7 +50,7 @@ func updateCLI(c *g.CliSC) (ok bool, err error) {
 	// Print Progress: https://gist.github.com/albulescu/e61979cc852e4ee8f49c
 
 	ok = true
-	env.TelMap["downloaded"] = false
+	env.SetTelVal("downloaded", false)
 
 	// get latest version number (skipped for dev channel)
 	if !isDevChannel {
@@ -59,7 +59,7 @@ func updateCLI(c *g.CliSC) (ok bool, err error) {
 			g.Info("Already up-to-date!")
 			return
 		}
-		env.TelMap["new_version"] = updateVersion
+		env.SetTelVal("new_version", updateVersion)
 	}
 
 	// get download URL for the appropriate channel
@@ -110,7 +110,7 @@ func updateCLI(c *g.CliSC) (ok bool, err error) {
 		return ok, g.Error(strings.ReplaceAll(err.Error(), url, ""))
 	}
 
-	env.TelMap["downloaded"] = true
+	env.SetTelVal("downloaded", true)
 
 	// expand archive
 	err = g.ExtractTarGz(tazGzFilePath, folderPath)

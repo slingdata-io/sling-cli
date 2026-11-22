@@ -48,11 +48,11 @@ type SignMeta struct {
 }
 
 func MakeSignMeta() (sm SignMeta) {
-	taskMap, _ := g.UnmarshalMap(cast.ToString(env.TelMap["task"]))
+	taskMap, _ := g.UnmarshalMap(cast.ToString(env.GetTelVal("task")))
 	src := cast.ToString(taskMap["source_type"])
 	tgt := cast.ToString(taskMap["target_type"])
 	if src == "" {
-		src = cast.ToString(env.TelMap["conn_type"])
+		src = cast.ToString(env.GetTelVal("conn_type"))
 	}
 	return SignMeta{SourceType: dbio.Type(src), TargetType: dbio.Type(tgt)}
 }
