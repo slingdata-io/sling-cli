@@ -1,0 +1,69 @@
+# SLING-661: reads through PgBouncer (transaction mode) with threads must not fail
+# with "unnamed prepared statement does not exist". The tables go on POSTGRES (direct),
+# the streams read through POSTGRES_PGBOUNCER (host mpc, port 56432, pool size 2).
+source: POSTGRES_PGBOUNCER
+target: LOCAL
+
+defaults:
+  mode: full-refresh
+  object: temp/pgb_992/{stream_table}.csv
+
+hooks:
+  start:
+    - type: query
+      connection: POSTGRES
+      query: |
+        DROP TABLE IF EXISTS public.pgb_992_01;
+        DROP TABLE IF EXISTS public.pgb_992_02;
+        DROP TABLE IF EXISTS public.pgb_992_03;
+        DROP TABLE IF EXISTS public.pgb_992_04;
+        DROP TABLE IF EXISTS public.pgb_992_05;
+        DROP TABLE IF EXISTS public.pgb_992_06;
+        DROP TABLE IF EXISTS public.pgb_992_07;
+        DROP TABLE IF EXISTS public.pgb_992_08;
+        DROP TABLE IF EXISTS public.pgb_992_09;
+        DROP TABLE IF EXISTS public.pgb_992_10;
+        CREATE TABLE public.pgb_992_01 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_02 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_03 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_04 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_05 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_06 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_07 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_08 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_09 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+        CREATE TABLE public.pgb_992_10 AS SELECT g AS id, md5(g::text) AS val, now() AS created_at FROM generate_series(1, 1000) g;
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: log
+      message: "SUCCESS: PgBouncer read with threads"
+
+    - type: query
+      connection: POSTGRES
+      query: |
+        DROP TABLE IF EXISTS public.pgb_992_01;
+        DROP TABLE IF EXISTS public.pgb_992_02;
+        DROP TABLE IF EXISTS public.pgb_992_03;
+        DROP TABLE IF EXISTS public.pgb_992_04;
+        DROP TABLE IF EXISTS public.pgb_992_05;
+        DROP TABLE IF EXISTS public.pgb_992_06;
+        DROP TABLE IF EXISTS public.pgb_992_07;
+        DROP TABLE IF EXISTS public.pgb_992_08;
+        DROP TABLE IF EXISTS public.pgb_992_09;
+        DROP TABLE IF EXISTS public.pgb_992_10;
+
+streams:
+  public.pgb_992_01:
+  public.pgb_992_02:
+  public.pgb_992_03:
+  public.pgb_992_04:
+  public.pgb_992_05:
+  public.pgb_992_06:
+  public.pgb_992_07:
+  public.pgb_992_08:
+  public.pgb_992_09:
+  public.pgb_992_10:

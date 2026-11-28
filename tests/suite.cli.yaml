@@ -4704,3 +4704,15 @@
     - 'could not init file connection: P68_GCS'
     - 'could not read google cloud key file'
     - 'missing-key.json: no such file or directory'
+
+# SLING-661: PgBouncer in transaction mode (POSTGRES_PGBOUNCER, host mpc) with threads
+- id: 992
+  name: 'read Postgres through PgBouncer (transaction mode) with threads'
+  run: |
+    rm -rf temp/pgb_992
+    SLING_THREADS=8 sling run -d -r tests/replications/r.162.pgbouncer_threads.yaml
+    rm -rf temp/pgb_992
+  output_contains:
+    - 'SUCCESS: PgBouncer read with threads'
+  output_does_not_contain:
+    - 'unnamed prepared statement does not exist'
