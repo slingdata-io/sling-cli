@@ -220,12 +220,11 @@ func (t *TaskExecution) setLogDetails() {
 func (t *TaskExecution) GetSourceTable(srcConn ...database.Connection) (sTable database.Table, err error) {
 	// Use connection's GetType() if available (allows ODBC/ADBC to use driver-specific SQL syntax)
 	// Otherwise fall back to configured connection type
-	dialectType := t.Config.SrcConn.Type
 	if len(srcConn) > 0 && srcConn[0] != nil {
-		dialectType = srcConn[0].GetType()
+		sTable, err = database.ParseConnTableName(t.Config.Source.Stream, srcConn[0])
+	} else {
+		sTable, err = database.ParseTableName(t.Config.Source.Stream, t.Config.SrcConn.Type)
 	}
-
-	sTable, err = database.ParseTableName(t.Config.Source.Stream, dialectType)
 	if err != nil {
 		err = g.Error(err, "Could not parse source stream text")
 	} else if !sTable.IsQuery() && sTable.Schema == "" {

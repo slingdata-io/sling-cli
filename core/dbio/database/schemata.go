@@ -35,6 +35,10 @@ type Table struct {
 	Raw   string `json:"raw"`
 	Where string `json:"where,omitempty"`
 
+	// SkipOrderByOffset stops the "offset 0 rows" fix of the sqlserver
+	// dialect, for an engine that only borrows the template (e.g. SQL Anywhere)
+	SkipOrderByOffset bool `json:"-"`
+
 	limit  *int
 	offset int
 }
@@ -382,6 +386,7 @@ func (t *Table) Select(Opts ...SelectOptions) (sql string) {
 	}
 
 	isSQLServer := t.Dialect.IsSQLServer()
+	orderByOffset := isSQLServer && !t.SkipOrderByOffset
 	startsWith := strings.HasPrefix(strings.TrimSpace(strings.ToLower(t.SQL)), "with")
 	whereClause := lo.Ternary(opts.Where != "", g.F(" where (%s)", opts.Where), "")
 	whereAnd := lo.Ternary(opts.Where != "", g.F(" and (%s)", opts.Where), "")
@@ -541,7 +546,7 @@ func (t *Table) Select(Opts ...SelectOptions) (sql string) {
 	if t.IsQuery() {
 		if len(fields) > 0 && !(len(fields) == 1 && fields[0] == "*") && !(isSQLServer && startsWith) {
 			innerSQL := t.SQL
-			if isSQLServer {
+			if orderByOffset {
 				innerSQL = sqlServerOrderByOffset(innerSQL)
 			}
 			sql = g.F("select %s from (\n%s\n) t", fieldsStr, innerSQL)
@@ -563,7 +568,7 @@ func (t *Table) Select(Opts ...SelectOptions) (sql string) {
 		if isSQLServer && startsWith {
 			// leave it alone since it starts with WITH
 		} else if t.IsQuery() {
-			if isSQLServer {
+			if orderByOffset {
 				sql = sqlServerOrderByOffset(sql)
 			}
 			sql = g.R(
@@ -1087,6 +1092,13 @@ func (ct *ColumnType) IsSourced() bool {
 		return lo.Ternary(ok1, ok1, ok2)
 	}
 	return ct.Sourced
+}
+
+// ParseConnTableName parses text with the SQL dialect of conn
+func ParseConnTableName(text string, conn Connection) (table Table, err error) {
+	table, err = ParseTableName(text, conn.GetType())
+	table.SkipOrderByOffset = cast.ToBool(conn.GetTemplateValue("variable.skip_order_by_offset"))
+	return table, err
 }
 
 func ParseTableName(text string, dialect dbio.Type) (table Table, err error) {
