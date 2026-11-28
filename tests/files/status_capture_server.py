@@ -1,5 +1,6 @@
 # Fake SLING_STATUS_URL endpoint. Prints "PORT=<n>", then one line per posted
-# pipeline step status: "status step=<step_id> => <status>".
+# pipeline step status ("status step=<step_id> => <status>") and one line per
+# posted replication task status ("status stream=<stream> => <status>").
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -15,6 +16,9 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(body)
             if payload.get("step_id"):
                 print(f"status step={payload['step_id']} => {payload.get('status')}", flush=True)
+            elif payload.get("execution"):
+                stream = payload.get("source", {}).get("stream")
+                print(f"status stream={stream} => {payload['execution'].get('status')}", flush=True)
         except ValueError:
             pass
         self.reply()

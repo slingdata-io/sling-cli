@@ -1,14 +1,17 @@
 package sling
 
 import (
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio"
+	"github.com/slingdata-io/sling-cli/core/dbio/connection"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestErrorHelper(t *testing.T) {
@@ -128,4 +131,72 @@ func TestIsFullRefreshCDC(t *testing.T) {
 
 	t.Setenv("SLING_STATE", "")
 	assert.False(t, newTask(FullRefreshMode, dbio.TypeDbPostgres, set).isFullRefreshCDC())
+}
+
+// setDf with nil keeps the dataflow. The run functions set the read result
+// before they check the error.
+func TestTaskSetDfKeepsDataflow(t *testing.T) {
+	first := iop.NewDataflow()
+	task := &TaskExecution{df: first}
+
+	task.setDf(nil)
+	assert.Same(t, first, task.Df())
+
+	other := iop.NewDataflow()
+	task.setDf(other)
+	assert.Same(t, other, task.Df())
+}
+
+// ReadFromDB must return the task dataflow with the error, so the final
+// status of the stream is not lost.
+func TestReadFromDBMissingUpdateKey(t *testing.T) {
+	t.Setenv("SLING_TEMP_DIR", t.TempDir())
+	t.Setenv("SLING_STATE", "")
+	t.Cleanup(connection.CloseAll)
+
+	newConn := func(name string) connection.Connection {
+		url := "sqlite://" + filepath.Join(t.TempDir(), name+".db")
+		conn, err := connection.NewConnection(name, dbio.TypeDbSQLite, g.M("url", url))
+		require.NoError(t, err)
+		return conn
+	}
+
+	srcConn, tgtConn := newConn("RD_MISSING_KEY_SRC"), newConn("RD_MISSING_KEY_TGT")
+	srcDb, err := srcConn.AsDatabase()
+	require.NoError(t, err)
+	_, err = srcDb.Exec("create table main.t (id integer)")
+	require.NoError(t, err)
+
+	newTask := func() *TaskExecution {
+		cfg := &Config{
+			Source:  Source{Conn: srcConn.Name, Stream: "main.t", UpdateKey: "updated_at", PrimaryKeyI: "id"},
+			Target:  Target{Conn: tgtConn.Name, Object: "main.t"},
+			Mode:    IncrementalMode,
+			SrcConn: srcConn,
+			TgtConn: tgtConn,
+		}
+		return NewTask("", cfg)
+	}
+
+	t.Run("read", func(t *testing.T) {
+		task := newTask()
+		require.NoError(t, task.Err)
+
+		df, err := task.ReadFromDB(task.Config, srcDb)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "did not find update_key: updated_at")
+		require.NotNil(t, df)
+		assert.Same(t, task.Df(), df)
+	})
+
+	t.Run("execute", func(t *testing.T) {
+		task := newTask()
+		require.NoError(t, task.Err)
+
+		err := task.Execute()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "did not find update_key: updated_at")
+		assert.NotNil(t, task.Df())
+		assert.Equal(t, ExecStatusError, task.StatusSnapshot().Status)
+	})
 }

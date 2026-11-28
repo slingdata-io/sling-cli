@@ -349,8 +349,12 @@ func (t *TaskExecution) Df() *iop.Dataflow {
 	return t.df
 }
 
-// setDf sets the dataflow object
+// setDf sets the dataflow object. A nil df keeps the current one:
+// the callers set the read result before they check its error.
 func (t *TaskExecution) setDf(df *iop.Dataflow) {
+	if df == nil {
+		return
+	}
 	t.dfMu.Lock()
 	t.df = df
 	t.dfMu.Unlock()

@@ -4716,3 +4716,25 @@
     - 'SUCCESS: PgBouncer read with threads'
   output_does_not_contain:
     - 'unnamed prepared statement does not exist'
+
+# SLING-663: a stream that fails in the read before it has a dataflow must
+# send its error status. Else the platform keeps the task "running".
+- id: 993
+  name: 'Replication sends the error status of a stream that fails before it has a dataflow'
+  run: |
+    LOG=$(mktemp)
+    python3 tests/files/status_capture_server.py > "$LOG" 2>&1 &
+    PID=$!
+    PORT=""
+    for _ in $(seq 1 40); do
+      PORT=$(sed -n 's/^PORT=//p' "$LOG")
+      [ -n "$PORT" ] && break
+      sleep 0.25
+    done
+    SLING_STATUS_URL="http://127.0.0.1:$PORT/status" sling run -r tests/replications/r.163.missing_update_key_status.yaml || true
+    sleep 0.5
+    kill "$PID" 2>/dev/null || true
+    grep '^status ' "$LOG" | sort -u
+  output_contains:
+    - 'did not find update_key: updated_at'
+    - 'status stream=main.status_993 => error'
