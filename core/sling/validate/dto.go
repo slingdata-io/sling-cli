@@ -208,7 +208,7 @@ func validatePythonStep(m map[string]any, where string) error {
 		if strings.Contains(pkgStr, "{") {
 			continue
 		}
-		if _, err := sling.ParsePythonRequirement(pkgStr); err != nil {
+		if err := sling.ValidatePythonRequirement(pkgStr); err != nil {
 			return fmt.Errorf("%s (python) has invalid package: %s", where, err.Error())
 		}
 	}
