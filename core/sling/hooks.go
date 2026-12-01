@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -734,24 +735,6 @@ func validatePythonIndexURL(raw string) error {
 	return nil
 }
 
-// ForPool returns the settings for a cloud pool unit: the policy is always an
-// allow list. A project allow list replaces the default list.
-func (s PythonSettings) ForPool(defaultAllow []string) PythonSettings {
-	out := s
-	list := slices.Clone(s.Policy.List)
-	if s.Policy.Mode != PythonPolicyAllow || len(list) == 0 {
-		blocked := map[string]bool{}
-		if s.Policy.Mode == PythonPolicyBlock {
-			for _, name := range s.Policy.List {
-				blocked[NormalizePythonName(name)] = true
-			}
-		}
-		list = lo.Filter(defaultAllow, func(name string, _ int) bool { return !blocked[NormalizePythonName(name)] })
-	}
-	out.Policy = PythonPackagePolicy{Mode: PythonPolicyAllow, List: list}
-	return out
-}
-
 // UVArgs returns the uv flags of the settings.
 func (s PythonSettings) UVArgs(now time.Time) []string {
 	args := []string{"--python", lo.Ternary(s.Version != "", s.Version, DefaultPythonVersion)}
@@ -981,4 +964,107 @@ func downloadUV(binPath string) error {
 		return g.Error(err, "could not install uv to %s", verDir)
 	}
 	return nil
+}
+
+// UVCacheLimit is the size limit of the uv folders (SLING_UV_CACHE_MAX_MB).
+// The cloud pool sets it. NewUVCacheLimit reads the env of the process, so a
+// step env cannot change it.
+type UVCacheLimit struct {
+	MaxMB int64
+	Dirs  []string // the uv binary, Python and package folders
+}
+
+var uvCacheLimit = NewUVCacheLimit()
+
+func NewUVCacheLimit() UVCacheLimit {
+	l := UVCacheLimit{MaxMB: cast.ToInt64(os.Getenv("SLING_UV_CACHE_MAX_MB"))}
+	for _, k := range []string{"UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "SLING_UV_DIR"} {
+		if v := os.Getenv(k); v != "" {
+			l.Dirs = append(l.Dirs, v)
+		}
+	}
+	return l
+}
+
+func (l UVCacheLimit) Enabled() bool { return l.MaxMB > 0 && len(l.Dirs) > 0 }
+
+func (l UVCacheLimit) SizeMB() int64 {
+	var total int64
+	for _, dir := range l.Dirs {
+		filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+			if err == nil && d.Type().IsRegular() {
+				if info, err := d.Info(); err == nil {
+					total += info.Size()
+				}
+			}
+			return nil
+		})
+	}
+	return total >> 20
+}
+
+// Clean removes the package cache. It keeps uv and the Python versions.
+func (l UVCacheLimit) Clean(uvPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, uvPath, "cache", "clean").CombinedOutput()
+	if err != nil {
+		return g.Error(err, "could not clear the uv cache: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// Check makes room before a python step. When the folders are over the limit,
+// it clears the package cache. The error tells that the limit is still exceeded.
+func (l UVCacheLimit) Check(uvPath string) error {
+	size := l.SizeMB()
+	if size <= l.MaxMB {
+		return nil
+	}
+	g.Warn("the uv folder is %d MB, over the limit of %d MB. Clearing the uv cache.", size, l.MaxMB)
+	if err := l.Clean(uvPath); err != nil {
+		g.Warn(err.Error())
+	}
+	if size = l.SizeMB(); size > l.MaxMB {
+		return g.Error("the uv folder is %d MB, over the limit of %d MB, also after Sling cleared the uv cache. Use fewer Python versions or packages", size, l.MaxMB)
+	}
+	return nil
+}
+
+// Watch measures the folders while a step runs, and calls stop when they are
+// over the limit. The returned func ends the watch and gives the size in MB
+// that made it stop, or 0.
+func (l UVCacheLimit) Watch(stop func()) (end func() int64) {
+	done := make(chan struct{})
+	var over int64
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		interval, last := 2*time.Second, int64(-1)
+		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(interval):
+			}
+			size := l.SizeMB()
+			if size > l.MaxMB {
+				over = size
+				stop()
+				return
+			}
+			// measure less often while the size does not grow
+			if size > last {
+				interval = 2 * time.Second
+			} else if interval < 30*time.Second {
+				interval *= 2
+			}
+			last = size
+		}
+	}()
+	return func() int64 {
+		close(done)
+		<-finished
+		return over
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -226,28 +227,6 @@ func TestPythonSettingsValidate(t *testing.T) {
 	}
 }
 
-func TestPythonSettingsForPool(t *testing.T) {
-	def := []string{"pandas", "requests", "numpy"}
-
-	open := PythonSettings{Version: "3.11", IndexURL: "https://x/simple", WheelsOnly: true, MinPackageAgeDays: 3}.ForPool(def)
-	assert.Equal(t, PythonPackagePolicy{Mode: PythonPolicyAllow, List: def}, open.Policy)
-	assert.Equal(t, "3.11", open.Version)
-	assert.Equal(t, "https://x/simple", open.IndexURL)
-	assert.True(t, open.WheelsOnly)
-	assert.Equal(t, 3, open.MinPackageAgeDays)
-
-	allow := PythonSettings{Policy: PythonPackagePolicy{Mode: PythonPolicyAllow, List: []string{"a"}}}.ForPool(def)
-	assert.Equal(t, PythonPackagePolicy{Mode: PythonPolicyAllow, List: []string{"a"}}, allow.Policy)
-
-	emptyAllow := PythonSettings{Policy: PythonPackagePolicy{Mode: PythonPolicyAllow}}.ForPool(def)
-	assert.Equal(t, def, emptyAllow.Policy.List)
-
-	block := PythonSettings{Policy: PythonPackagePolicy{Mode: PythonPolicyBlock, List: []string{"B", "Pandas"}}}.ForPool(def)
-	assert.Equal(t, PythonPackagePolicy{Mode: PythonPolicyAllow, List: []string{"requests", "numpy"}}, block.Policy)
-
-	assert.Equal(t, []string{"pandas", "requests", "numpy"}, def, "default list is not changed")
-}
-
 func TestPythonSettingsUVArgs(t *testing.T) {
 	now := time.Date(2026, 12, 8, 10, 30, 0, 0, time.UTC)
 
@@ -359,4 +338,54 @@ func TestEnsureBinUV(t *testing.T) {
 	t.Setenv("UV_PATH", "/no/such/uv")
 	_, err = EnsureBinUV()
 	assert.ErrorContains(t, err, "UV_PATH")
+}
+
+func TestUVCacheLimit(t *testing.T) {
+	cache, py := t.TempDir(), t.TempDir()
+	t.Setenv("SLING_UV_CACHE_MAX_MB", "3")
+	t.Setenv("UV_CACHE_DIR", cache)
+	t.Setenv("UV_PYTHON_INSTALL_DIR", py)
+	t.Setenv("SLING_UV_DIR", "")
+	l := NewUVCacheLimit()
+	require.True(t, l.Enabled())
+	assert.Equal(t, []string{cache, py}, l.Dirs)
+
+	mb := make([]byte, 1<<20)
+	write := func(dir, name string, n int) {
+		f, err := os.Create(filepath.Join(dir, name))
+		require.NoError(t, err)
+		for range n {
+			f.Write(mb)
+		}
+		f.Close()
+	}
+	write(py, "python", 1)
+	write(cache, "a", 1)
+	assert.EqualValues(t, 2, l.SizeMB())
+
+	// the watch stops the step when the folders grow over the limit
+	stopped := make(chan struct{})
+	end := l.Watch(func() { close(stopped) })
+	write(cache, "b", 2)
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the watch did not stop the step")
+	}
+	assert.EqualValues(t, 4, end())
+
+	// no stop under the limit
+	end = l.Watch(func() { t.Error("stop under the limit") })
+	assert.EqualValues(t, 0, end())
+
+	uv, err := EnsureBinUV()
+	require.NoError(t, err)
+	require.NoError(t, l.Check(uv), "Check clears the cache")
+	assert.EqualValues(t, 1, l.SizeMB(), "the Python folder stays")
+
+	write(py, "python2", 3)
+	assert.ErrorContains(t, l.Check(uv), "over the limit of 3 MB, also after Sling cleared the uv cache")
+
+	t.Setenv("SLING_UV_CACHE_MAX_MB", "")
+	assert.False(t, NewUVCacheLimit().Enabled())
 }
