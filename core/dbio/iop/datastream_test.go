@@ -1367,6 +1367,31 @@ func TestDatastreamStatsSnapshotBeforeRows(t *testing.T) {
 	})
 }
 
+// The consumer sets key metadata on a copy of the stream columns (writeToDb ->
+// Table.SetKeys) while the producer copies them for the stats. The copy shares
+// the Metadata map with the stream columns.
+func TestDeepCloneConcurrentSetMetadata(t *testing.T) {
+	cols := NewColumns(Column{Name: "id", Type: BigIntType, Metadata: map[string]string{"a": "1"}})
+	tgtCols := NewColumns(cols...)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 2000 {
+			tgtCols.SetMetadata(UpdateKey.MetadataKey()+cast.ToString(i%50), "source", "id")
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			assert.Equal(t, "source", cols.deepClone()[0].Metadata[UpdateKey.MetadataKey()+"0"])
+			return
+		default:
+			_ = cols.deepClone()
+		}
+	}
+}
+
 // BenchmarkDatastreamStartRows runs rows through Start, MakeDataFlow and
 // ds.Rows, without and with a status URL. With a status URL, a reader takes
 // df.StatsSnapshot every 10 ms, like the status ticker.
