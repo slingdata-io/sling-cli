@@ -2,8 +2,64 @@ package env
 
 import (
 	"os"
+	"strings"
 	"sync"
 )
+
+// frozenPythonSettings holds SLING_PYTHON_SETTINGS at process start. A later
+// os.Setenv (pipeline env, set step, env file) cannot change it.
+var frozenPythonSettings = os.Getenv("SLING_PYTHON_SETTINGS")
+
+// FrozenPythonSettings returns the value of SLING_PYTHON_SETTINGS at process start.
+func FrozenPythonSettings() string { return frozenPythonSettings }
+
+// SetFrozenPythonSettingsForTest sets the frozen value. It returns the restore function.
+func SetFrozenPythonSettingsForTest(v string) func() {
+	old := frozenPythonSettings
+	frozenPythonSettings = v
+	return func() { frozenPythonSettings = old }
+}
+
+// childEnvDrop and childEnvDropPrefix list the platform secrets that a child
+// process must not see. This is a defensive list.
+var childEnvDrop = []string{"SLING_AGENT_KEY", "SLING_RUNNER_KEY", "SLING_CLI_TOKEN", "SLING_PROJECT_TOKEN", "SLING_TOKEN_PAYLOAD", "SLING_POOL_UNIT_TOKEN", "SLING_OAUTH_FILE", "SLING_PLATFORM_ENCRYPTION_KEY"}
+var childEnvDropPrefix = []string{"CONTROL_", "SLING_POOL_", "MASTER_"}
+
+func isChildEnvDropped(key string) bool {
+	for _, name := range childEnvDrop {
+		if key == name {
+			return true
+		}
+	}
+	for _, prefix := range childEnvDropPrefix {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ChildEnv returns the environment of a child process: the current environment
+// without platform secrets, plus extra. SLING_PYTHON_SETTINGS is the frozen value.
+func ChildEnv(extra map[string]string) map[string]string {
+	childEnv := map[string]string{}
+	for _, kv := range os.Environ() {
+		if key, val, ok := strings.Cut(kv, "="); ok && key != "" && !isChildEnvDropped(key) {
+			childEnv[key] = val
+		}
+	}
+	for key, val := range extra {
+		if !isChildEnvDropped(key) {
+			childEnv[key] = val
+		}
+	}
+	if frozenPythonSettings != "" {
+		childEnv["SLING_PYTHON_SETTINGS"] = frozenPythonSettings
+	} else {
+		delete(childEnv, "SLING_PYTHON_SETTINGS")
+	}
+	return childEnv
+}
 
 // liveChildProcs holds the running child processes. Some of them (e.g. the
 // duckdb sidecar) are not in sling's process group, so the CLI must kill them

@@ -540,6 +540,68 @@ steps:
 	}
 }
 
+func TestParsePipelinePythonStep(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name: "valid with code",
+			body: "steps:\n  - type: python\n    code: print(1)\n    version: '3.12'\n    packages: ['pandas>=2', 'requests[socks]']\n",
+		},
+		{
+			name: "valid with script in group",
+			body: "steps:\n  - type: group\n    steps:\n      - type: python\n        script: run.py\n",
+		},
+		{
+			name:    "no script or code",
+			body:    "steps:\n  - type: python\n    packages: [pandas]\n",
+			wantErr: "pipeline step 0 (python) is missing required key 'script' or 'code'",
+		},
+		{
+			name:    "direct reference",
+			body:    "steps:\n  - type: python\n    code: print(1)\n    packages: ['x @ http://y']\n",
+			wantErr: "direct references are not allowed",
+		},
+		{
+			name: "expression package is skipped",
+			body: "steps:\n  - type: python\n    code: print(1)\n    packages: ['{env.PKGS}']\n",
+		},
+		{
+			name:    "bad version",
+			body:    "steps:\n  - type: python\n    code: print(1)\n    version: '2.7'\n",
+			wantErr: `invalid version "2.7"`,
+		},
+		{
+			name:    "nested bad package",
+			body:    "steps:\n  - type: group\n    steps:\n      - type: python\n        code: x\n        packages: ['-e .']\n",
+			wantErr: "pipeline step 0.steps.0 (python) has invalid package",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			path := writeFile(t, t.TempDir(), "p.yaml", tt.body)
+			res := ParseFile(path, Options{})
+			if tt.wantErr == "" {
+				if !res.OK {
+					t.Fatalf("expected ok, got: %s", res.Error)
+				}
+				return
+			}
+			if res.OK {
+				t.Fatal("expected an error")
+			}
+			if !strings.Contains(res.Error, tt.wantErr) {
+				t.Fatalf("error %q does not contain %q", res.Error, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestLintReplicationUnknownConnWarns(t *testing.T) {
 	dir := t.TempDir()
 	path := writeFile(t, dir, "r.yaml", `

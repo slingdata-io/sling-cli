@@ -4738,3 +4738,23 @@
   output_contains:
     - 'did not find update_key: updated_at'
     - 'status stream=main.status_993 => error'
+
+# SLING-703: the python step runs through uv (needs uv on PATH)
+- id: 994
+  name: 'python step runs code, packages and PEP 723 through uv, hides platform secrets'
+  run: sling run -d -p tests/pipelines/p.69.python_step.yaml
+  env:
+    SLING_AGENT_KEY: 'secret-agent-key'
+  output_contains:
+    - 'hello-from-python'
+    - 'six 1.16.0 arg 3'
+    - 'direct references are not allowed'
+
+- id: 995
+  name: 'python step rejects a package outside the allow list'
+  run: sling run -d -p tests/pipelines/p.69.python_step.yaml
+  env:
+    SLING_PYTHON_SETTINGS: '{"policy":{"mode":"allow","list":["six"]}}'
+  err: true
+  output_contains:
+    - 'is not in the allow list'

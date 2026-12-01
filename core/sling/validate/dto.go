@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/slingdata-io/sling-cli/core/dbio/api"
@@ -75,6 +76,7 @@ var knownStepTypes = map[string]bool{
 	"read":        true,
 	"replication": true,
 	"command":     true,
+	"python":      true,
 	"group":       true,
 	"delete":      true,
 	"log":         true,
@@ -169,6 +171,11 @@ func validatePipelineSteps(steps []any, base string) error {
 		if typ != "" && !knownStepTypes[typ] {
 			return fmt.Errorf("%s has unknown type %q", where, typ)
 		}
+		if typ == "python" {
+			if err := validatePythonStep(m, where); err != nil {
+				return err
+			}
+		}
 		if typ != "group" && typ != "routine" {
 			continue
 		}
@@ -180,6 +187,29 @@ func validatePipelineSteps(steps []any, base string) error {
 		}
 		if err := validatePipelineSteps(nested, where+".steps"); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+var pythonVersionRe = regexp.MustCompile(`^3\.\d{1,2}(\.\d{1,2})?$`)
+
+// validatePythonStep checks the literal values of a python step.
+// A value with an expression ({...}) is checked at run time.
+func validatePythonStep(m map[string]any, where string) error {
+	if strings.TrimSpace(cast.ToString(m["script"])) == "" && strings.TrimSpace(cast.ToString(m["code"])) == "" {
+		return fmt.Errorf("%s (python) is missing required key 'script' or 'code'", where)
+	}
+	if version := cast.ToString(m["version"]); version != "" && !strings.Contains(version, "{") && !pythonVersionRe.MatchString(version) {
+		return fmt.Errorf("%s (python) has invalid version %q", where, version)
+	}
+	for _, pkg := range asSlice(m["packages"]) {
+		pkgStr := cast.ToString(pkg)
+		if strings.Contains(pkgStr, "{") {
+			continue
+		}
+		if _, err := sling.ParsePythonRequirement(pkgStr); err != nil {
+			return fmt.Errorf("%s (python) has invalid package: %s", where, err.Error())
 		}
 	}
 	return nil
