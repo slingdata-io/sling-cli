@@ -21,8 +21,9 @@ func SetFrozenPythonSettingsForTest(v string) func() {
 }
 
 // childEnvDrop and childEnvDropPrefix list the platform secrets that a child
-// process must not see. This is a defensive list.
-var childEnvDrop = []string{"SLING_AGENT_KEY", "SLING_RUNNER_KEY", "SLING_CLI_TOKEN", "SLING_PROJECT_TOKEN", "SLING_TOKEN_PAYLOAD", "SLING_POOL_UNIT_TOKEN", "SLING_OAUTH_FILE", "SLING_PLATFORM_ENCRYPTION_KEY"}
+// process must not see. This is a defensive list. The license and project
+// tokens of the user stay, so that a nested `sling` command keeps working.
+var childEnvDrop = []string{"SLING_AGENT_KEY", "SLING_RUNNER_KEY", "SLING_POOL_UNIT_TOKEN", "SLING_OAUTH_FILE", "SLING_PLATFORM_ENCRYPTION_KEY"}
 var childEnvDropPrefix = []string{"CONTROL_", "SLING_POOL_", "MASTER_"}
 
 func isChildEnvDropped(key string) bool {

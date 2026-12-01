@@ -1522,8 +1522,9 @@ func TestChildEnv(t *testing.T) {
 	assert.Equal(t, "{}", childEnv["ENV_YAML"])
 	assert.Equal(t, `{"version":"3.12"}`, childEnv["SLING_PYTHON_SETTINGS"])
 
-	childEnv = ChildEnv(map[string]string{"SLING_CLI_TOKEN": "x", "CONTROL_Z": "z", "A": "1", "MY_VAR": "over", "SLING_PYTHON_SETTINGS": "{}"})
-	assert.NotContains(t, childEnv, "SLING_CLI_TOKEN")
+	childEnv = ChildEnv(map[string]string{"SLING_RUNNER_KEY": "x", "SLING_CLI_TOKEN": "c", "CONTROL_Z": "z", "A": "1", "MY_VAR": "over", "SLING_PYTHON_SETTINGS": "{}"})
+	assert.NotContains(t, childEnv, "SLING_RUNNER_KEY")
+	assert.Equal(t, "c", childEnv["SLING_CLI_TOKEN"])
 	assert.NotContains(t, childEnv, "CONTROL_Z")
 	assert.Equal(t, "1", childEnv["A"])
 	assert.Equal(t, "over", childEnv["MY_VAR"])
