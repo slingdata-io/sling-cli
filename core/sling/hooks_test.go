@@ -3,6 +3,7 @@ package sling
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -327,4 +328,35 @@ func TestPythonSettingsScriptMetadata(t *testing.T) {
 	bad := "# /// script\n# dependencies = [\"x @ https://y\"]\n# ///\n"
 	assert.Contains(t, allow.checkScriptMetadata(bad).Error(), "direct references are not allowed")
 	assert.Contains(t, allow.checkScriptMetadata("# /// script\n# dependencies = \n# ///\n").Error(), "invalid TOML")
+}
+
+// TestEnsureBinUV downloads the pinned uv to a new folder, checks it, and
+// uses it again with no download.
+func TestEnsureBinUV(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("SLING_UV_DIR", dir)
+	t.Setenv("UV_PATH", "")
+
+	bin, err := EnsureBinUV()
+	require.NoError(t, err)
+	assert.Equal(t, uvBinPath(), bin)
+	assert.True(t, strings.HasPrefix(bin, dir))
+	out, err := exec.Command(bin, "--version").Output()
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "uv "+UVVersion)
+	assert.Equal(t, bin, FindBinUV())
+
+	info, err := os.Stat(bin)
+	require.NoError(t, err)
+	again, err := EnsureBinUV()
+	require.NoError(t, err)
+	assert.Equal(t, bin, again)
+	info2, _ := os.Stat(bin)
+	assert.Equal(t, info.ModTime(), info2.ModTime(), "no second download")
+	entries, _ := os.ReadDir(dir)
+	assert.Len(t, entries, 1, "the temp download folder is removed")
+
+	t.Setenv("UV_PATH", "/no/such/uv")
+	_, err = EnsureBinUV()
+	assert.ErrorContains(t, err, "UV_PATH")
 }

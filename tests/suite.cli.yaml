@@ -4739,7 +4739,7 @@
     - 'did not find update_key: updated_at'
     - 'status stream=main.status_993 => error'
 
-# SLING-703: the python step runs through uv (needs uv on PATH)
+# SLING-703: the python step runs through uv (downloads uv if missing)
 - id: 994
   name: 'python step runs code, packages and PEP 723 through uv, hides platform secrets'
   run: sling run -d -p tests/pipelines/p.69.python_step.yaml

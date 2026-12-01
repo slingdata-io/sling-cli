@@ -1,9 +1,17 @@
 package sling
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -11,7 +19,9 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/flarco/g"
+	"github.com/flarco/g/net"
 	"github.com/samber/lo"
+	"github.com/slingdata-io/sling-cli/core/dbio/iop"
 	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/spf13/cast"
 	"gopkg.in/yaml.v3"
@@ -827,4 +837,148 @@ func (s PythonSettings) checkScriptMetadata(source string) error {
 		return err
 	}
 	return s.Policy.Check(reqs...)
+}
+
+// UVVersion is the uv version that Sling downloads when uv is missing.
+const UVVersion = "0.13.8"
+
+// uvAssets are the uv release archives and their SHA-256, by GOOS/GOARCH.
+// The linux builds use musl: they are static and run on each distribution.
+var uvAssets = map[string][2]string{
+	"linux/amd64":   {"uv-x86_64-unknown-linux-musl.tar.gz", "61fb26dabc4f0cf1d050fc6c67d40e43e4fae2994af21ebc1e050b233bf2b5ed"},
+	"linux/arm64":   {"uv-aarch64-unknown-linux-musl.tar.gz", "0c6f8593fcf1eadfc60e663b685c408267559d7c5d61c689bbb9f3a7e369ba32"},
+	"darwin/arm64":  {"uv-aarch64-apple-darwin.tar.gz", "6b71028a6b904f2ae3340ef52e595512de807d06c0a20eaef2f692581b246558"},
+	"darwin/amd64":  {"uv-x86_64-apple-darwin.tar.gz", "a04c2ffeac28b2003a2c13caf538ab425fcd7def3e4a41571f4a8fb370a66af3"},
+	"windows/amd64": {"uv-x86_64-pc-windows-msvc.zip", "529e78a9cec6cd7e3e014f7ecd8bda0c113969d4ed0f2efeedb85c30943325b8"},
+	"windows/arm64": {"uv-aarch64-pc-windows-msvc.zip", "59e6d919bed1f72035e622a7c930058f08a8931c4c78ceaf9f56e7fb74dd2c48"},
+	"windows/386":   {"uv-i686-pc-windows-msvc.zip", "4fbc1489e659e46acc9f39215c2f849a8f6cca76cea2a34ab88bb203d6be4548"},
+}
+
+// uvBinPath is the path of the uv that Sling downloads. SLING_UV_DIR sets the
+// parent folder (default ~/.sling/bin/uv).
+func uvBinPath() string {
+	dir := os.Getenv("SLING_UV_DIR")
+	if dir == "" {
+		dir = filepath.Join(env.HomeBinDir(), "uv")
+	}
+	return filepath.Join(dir, UVVersion, "uv"+lo.Ternary(runtime.GOOS == "windows", ".exe", ""))
+}
+
+// FindBinUV returns the uv binary without a download: UV_PATH, else the uv
+// that Sling downloaded, else uv on the PATH. It returns "" if there is none.
+func FindBinUV() string {
+	if p := os.Getenv("UV_PATH"); p != "" {
+		return p
+	}
+	if p := uvBinPath(); g.PathExists(p) {
+		return p
+	}
+	p, _ := exec.LookPath("uv")
+	return p
+}
+
+// EnsureBinUV returns the uv binary: UV_PATH, else the pinned uv in
+// SLING_UV_DIR. It downloads the pinned uv if it is missing. If the download
+// fails, it uses uv on the PATH.
+func EnsureBinUV() (string, error) {
+	if p := os.Getenv("UV_PATH"); p != "" {
+		if !g.PathExists(p) {
+			return "", g.Error("uv binary not found: %s (UV_PATH)", p)
+		}
+		return p, nil
+	}
+	binPath := uvBinPath()
+	if g.PathExists(binPath) {
+		return binPath, nil
+	}
+	err := downloadUV(binPath)
+	if err == nil {
+		return binPath, nil
+	}
+	if p, lookErr := exec.LookPath("uv"); lookErr == nil {
+		g.Warn("could not download uv, using %s: %s", p, err.Error())
+		return p, nil
+	}
+	return "", g.Error(err, "could not install uv. Install uv (https://docs.astral.sh/uv) or set UV_PATH")
+}
+
+// downloadUV downloads the pinned uv, checks its SHA-256 and moves it to
+// binPath. Parallel processes extract to their own temp folders, and the
+// first rename wins.
+func downloadUV(binPath string) error {
+	asset, ok := uvAssets[runtime.GOOS+"/"+runtime.GOARCH]
+	if !ok {
+		return g.Error("no uv download for %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	name, sum := asset[0], asset[1]
+
+	verDir := filepath.Dir(binPath)
+	if err := os.MkdirAll(filepath.Dir(verDir), 0755); err != nil {
+		return g.Error(err, "could not create uv folder")
+	}
+	tmpDir, err := os.MkdirTemp(filepath.Dir(verDir), ".download-")
+	if err != nil {
+		return g.Error(err, "could not create temp folder for uv download")
+	}
+	defer os.RemoveAll(tmpDir)
+
+	g.Info("downloading uv %s for %s/%s", UVVersion, runtime.GOOS, runtime.GOARCH)
+	archive := filepath.Join(tmpDir, name)
+	src := g.F("https://github.com/astral-sh/uv/releases/download/%s/%s", UVVersion, name)
+	if err = net.DownloadFile(src, archive); err != nil {
+		return g.Error(err, "could not download %s", src)
+	}
+
+	f, err := os.Open(archive)
+	if err != nil {
+		return g.Error(err, "could not open uv archive")
+	}
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	f.Close()
+	if err != nil {
+		return g.Error(err, "could not read uv archive")
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != sum {
+		return g.Error("uv archive %s has SHA-256 %s, expected %s", name, got, sum)
+	}
+
+	extractDir := filepath.Join(tmpDir, "x")
+	if strings.HasSuffix(name, ".zip") {
+		_, err = iop.Unzip(archive, extractDir)
+	} else {
+		_, err = iop.UntarGz(archive, extractDir)
+	}
+	if err != nil {
+		return g.Error(err, "could not extract %s", name)
+	}
+
+	// the binary is at the root (zip) or in a sub-folder (tar.gz)
+	binName := filepath.Base(binPath)
+	var extracted string
+	filepath.WalkDir(extractDir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == binName {
+			extracted = p
+			return fs.SkipAll
+		}
+		return nil
+	})
+	if extracted == "" {
+		return g.Error("no %s in %s", binName, name)
+	}
+
+	outDir := filepath.Join(tmpDir, "out")
+	if err = os.MkdirAll(outDir, 0755); err != nil {
+		return g.Error(err, "could not create uv folder")
+	}
+	if err = os.Rename(extracted, filepath.Join(outDir, binName)); err != nil {
+		return g.Error(err, "could not move uv binary")
+	}
+	if err = os.Chmod(filepath.Join(outDir, binName), 0755); err != nil {
+		return g.Error(err, "could not set the mode of the uv binary")
+	}
+	if err = os.Rename(outDir, verDir); err != nil && !g.PathExists(binPath) {
+		return g.Error(err, "could not install uv to %s", verDir)
+	}
+	return nil
 }
