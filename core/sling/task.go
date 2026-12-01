@@ -51,6 +51,7 @@ type TaskExecution struct {
 	ProcStatsStart g.ProcStats        `json:"-"` // process stats at beginning
 	cleanupFuncs   []func()
 	cleanedUp      bool
+	cdcTruncate    bool // WriteToDb empties the target table first
 }
 
 // ExecutionStatus is an execution status object

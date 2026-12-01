@@ -1,4 +1,6 @@
 core:
+  cdc_truncate: null
+  cdc_truncate_soft: null
   drop_table: drop stream if exists {table}
   drop_view: drop view if exists {view}
   create_schema: create database {schema}

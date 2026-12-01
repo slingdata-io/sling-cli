@@ -1,7 +1,9 @@
 package sling
 
 import (
+	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -9,7 +11,9 @@ import (
 	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/slingdata-io/sling-cli/core/dbio/connection"
+	"github.com/slingdata-io/sling-cli/core/dbio/database"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
+	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -198,5 +202,93 @@ func TestReadFromDBMissingUpdateKey(t *testing.T) {
 		assert.Contains(t, err.Error(), "did not find update_key: updated_at")
 		assert.NotNil(t, task.Df())
 		assert.Equal(t, ExecStatusError, task.StatusSnapshot().Status)
+	})
+}
+
+func TestCDCTruncateSQL(t *testing.T) {
+	tmplOf := func(ty dbio.Type, key string) string {
+		v := strings.TrimSpace(ty.GetTemplateValue(key))
+		if v == "null" {
+			return ""
+		}
+		return v
+	}
+
+	t.Run("hard_truncate", func(t *testing.T) {
+		for _, ty := range []dbio.Type{
+			dbio.TypeDbPostgres, dbio.TypeDbMySQL, dbio.TypeDbMariaDB, dbio.TypeDbSnowflake,
+			dbio.TypeDbSQLServer, dbio.TypeDbOracle, dbio.TypeDbRedshift, dbio.TypeDbBigQuery,
+			dbio.TypeDbClickhouse, dbio.TypeDbDatabricks,
+		} {
+			sql := g.R(tmplOf(ty, "core.cdc_truncate"), "table", "s.t")
+			assert.Equal(t, "truncate table s.t", sql, ty)
+		}
+		for _, ty := range []dbio.Type{
+			dbio.TypeDbSQLite, dbio.TypeDbDuckDb, dbio.TypeDbMotherDuck,
+			dbio.TypeDbDuckLake, dbio.TypeDbD1,
+		} {
+			sql := g.R(tmplOf(ty, "core.cdc_truncate"), "table", "s.t")
+			assert.Equal(t, "delete from s.t", sql, ty)
+		}
+	})
+
+	t.Run("soft_truncate_marks_rows_null_safe", func(t *testing.T) {
+		for _, ty := range []dbio.Type{dbio.TypeDbPostgres, dbio.TypeDbMySQL, dbio.TypeDbSnowflake, dbio.TypeDbSQLite} {
+			sql := g.R(tmplOf(ty, "core.cdc_truncate_soft"), "table", "s.t")
+			assert.True(t, strings.HasPrefix(sql, "update s.t set "), ty)
+			assert.Contains(t, sql, "_sling_synced_op = 'D'", ty)
+			assert.Contains(t, sql, "coalesce(_sling_synced_op, '') != 'D'", ty)
+			assert.NotContains(t, sql, "{", ty)
+		}
+
+		sql := g.R(tmplOf(dbio.TypeDbClickhouse, "core.cdc_truncate_soft"), "table", "s.t")
+		assert.True(t, strings.HasPrefix(sql, "alter table s.t update "))
+		assert.Contains(t, sql, "now64(6)")
+		assert.Contains(t, sql, "mutations_sync = 1")
+	})
+
+	t.Run("unsupported_targets_have_no_template", func(t *testing.T) {
+		for _, ty := range []dbio.Type{dbio.TypeDbProton, dbio.TypeDbAthena} {
+			assert.Empty(t, tmplOf(ty, "core.cdc_truncate"), ty)
+			assert.Empty(t, tmplOf(ty, "core.cdc_truncate_soft"), ty)
+		}
+	})
+
+	t.Run("sqlite_empties_the_table", func(t *testing.T) {
+		t.Setenv("SLING_TEMP_DIR", t.TempDir())
+		t.Cleanup(connection.CloseAll)
+		url := "sqlite://" + filepath.Join(t.TempDir(), "cdc_truncate.db")
+		conn, err := connection.NewConnection("CDC_TRUNCATE_TGT", dbio.TypeDbSQLite, g.M("url", url))
+		require.NoError(t, err)
+		db, err := conn.AsDatabase()
+		require.NoError(t, err)
+		require.NoError(t, db.Connect())
+		_, err = db.Exec("create table main.t (id integer, _sling_synced_at text, _sling_synced_op text)")
+		require.NoError(t, err)
+		_, err = db.Exec("insert into main.t values (1, null, null), (2, null, 'I')")
+		require.NoError(t, err)
+		table, err := database.ParseTableName("main.t", dbio.TypeDbSQLite)
+		require.NoError(t, err)
+
+		count := func(where string) (n int64) {
+			data, err := db.Query("select count(*) from main.t " + where)
+			require.NoError(t, err)
+			return cast.ToInt64(data.Rows[0][0])
+		}
+
+		// soft delete marks the rows
+		cfg := &Config{Target: Target{Options: &TargetOptions{}}}
+		soft := database.MergeStrategyChangeCaptureSoft
+		cfg.Target.Options.MergeStrategy = &soft
+		task := &TaskExecution{}
+		require.NoError(t, task.cdcEmptyTarget(context.Background(), cfg, db, table))
+		assert.Equal(t, int64(2), count(""))
+		assert.Equal(t, int64(2), count("where _sling_synced_op = 'D'"))
+
+		// hard delete removes them
+		hard := database.MergeStrategyChangeCapture
+		cfg.Target.Options.MergeStrategy = &hard
+		require.NoError(t, task.cdcEmptyTarget(context.Background(), cfg, db, table))
+		assert.Equal(t, int64(0), count(""))
 	})
 }
