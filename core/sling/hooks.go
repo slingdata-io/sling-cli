@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -968,7 +969,8 @@ func downloadUV(binPath string) error {
 
 // UVCacheLimit is the size limit of the uv folders (SLING_UV_CACHE_MAX_MB).
 // The cloud pool sets it. NewUVCacheLimit reads the env of the process, so a
-// step env cannot change it.
+// step env cannot change it. The limit needs UV_CACHE_DIR, so that Sling never
+// clears the default uv cache, which other tools of the host can use.
 type UVCacheLimit struct {
 	MaxMB int64
 	Dirs  []string // the uv binary, Python and package folders
@@ -978,6 +980,9 @@ var uvCacheLimit = NewUVCacheLimit()
 
 func NewUVCacheLimit() UVCacheLimit {
 	l := UVCacheLimit{MaxMB: cast.ToInt64(os.Getenv("SLING_UV_CACHE_MAX_MB"))}
+	if os.Getenv("UV_CACHE_DIR") == "" {
+		return l
+	}
 	for _, k := range []string{"UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "SLING_UV_DIR"} {
 		if v := os.Getenv(k); v != "" {
 			l.Dirs = append(l.Dirs, v)
@@ -987,6 +992,17 @@ func NewUVCacheLimit() UVCacheLimit {
 }
 
 func (l UVCacheLimit) Enabled() bool { return l.MaxMB > 0 && len(l.Dirs) > 0 }
+
+var uvCacheLimitWarn sync.Once
+
+// WarnIgnored warns one time when the limit is set without UV_CACHE_DIR.
+func (l UVCacheLimit) WarnIgnored() {
+	if l.MaxMB > 0 && len(l.Dirs) == 0 {
+		uvCacheLimitWarn.Do(func() {
+			g.Warn("SLING_UV_CACHE_MAX_MB is set, but UV_CACHE_DIR is not set. No limit applies.")
+		})
+	}
+}
 
 func (l UVCacheLimit) SizeMB() int64 {
 	var total int64

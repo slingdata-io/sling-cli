@@ -386,6 +386,13 @@ func TestUVCacheLimit(t *testing.T) {
 	write(py, "python2", 3)
 	assert.ErrorContains(t, l.Check(uv), "over the limit of 3 MB, also after Sling cleared the uv cache")
 
+	// without UV_CACHE_DIR, no limit: Sling never clears the default uv cache
+	t.Setenv("UV_CACHE_DIR", "")
+	l = NewUVCacheLimit()
+	assert.False(t, l.Enabled())
+	assert.Empty(t, l.Dirs)
+	l.WarnIgnored()
+
 	t.Setenv("SLING_UV_CACHE_MAX_MB", "")
 	assert.False(t, NewUVCacheLimit().Enabled())
 }
