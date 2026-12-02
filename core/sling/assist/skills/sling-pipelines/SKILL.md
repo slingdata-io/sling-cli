@@ -84,6 +84,7 @@ See [STEPS.md](STEPS.md) for full syntax and options of each type.
 | `query` | Execute SQL |
 | `http` | HTTP requests |
 | `command` | Shell commands |
+| `python` | Run a Python script with its packages (uv) |
 | `check` | Validate conditions |
 | `copy` | Copy files |
 | `delete` | Delete files |

@@ -150,6 +150,28 @@ streams:
     MY_VAR: "value"
 ```
 
+### python
+Runs a Python script with its packages through uv (Sling downloads uv when it is missing). Use `script` or `code`, not both.
+```yaml
+- type: python
+  code: |                    # or script: scripts/transform.py
+    import json, os
+    state = json.load(open(os.environ["SLING_STATE_FILE"]))
+    json.dump({"n": 3}, open(os.environ["SLING_OUTPUT_FILE"], "w"))
+  version: "3.12"            # optional (default: project setting, else 3.12)
+  packages: ["pandas>=2"]    # optional PEP 508 strings; no URLs, paths or VCS refs
+  id: count
+  # optional:
+  # requirements: requirements.txt
+  # args: ["{run.stream.name}"]   # sys.argv[1:]
+  # env: { MY_VAR: value }
+  # timeout: 600                  # seconds
+  # print: true
+  # capture: true                 # keep stdout/stderr in state
+```
+
+The JSON that the script writes to `SLING_OUTPUT_FILE` lands in `state.<id>.output` (for example `{state.count.output.n}`). A PEP 723 `# /// script` block in the code also declares packages.
+
 ### copy
 ```yaml
 - type: copy
