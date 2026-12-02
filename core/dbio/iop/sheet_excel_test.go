@@ -1,11 +1,14 @@
 package iop
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -580,4 +583,46 @@ func TestNewExcelDatasetRowRangeWidth(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewExcelDatasetInvalidRowIndex(t *testing.T) {
+	f := excelize.NewFile()
+	t.Cleanup(func() { _ = f.Close() })
+	for _, cell := range []string{"A1", "A2", "A3", "A4"} {
+		assert.NoError(t, f.SetCellStr("Sheet1", cell, cell))
+	}
+	src, err := f.WriteToBuffer()
+	assert.NoError(t, err)
+
+	// rewrite the sheet XML so that row 3 carries an invalid index
+	rewrite := func(old, replacement string) []byte {
+		zr, err := zip.NewReader(bytes.NewReader(src.Bytes()), int64(src.Len()))
+		assert.NoError(t, err)
+		var dst bytes.Buffer
+		zw := zip.NewWriter(&dst)
+		for _, part := range zr.File {
+			r, err := part.Open()
+			assert.NoError(t, err)
+			body, err := io.ReadAll(r)
+			r.Close()
+			assert.NoError(t, err)
+			if part.Name == "xl/worksheets/sheet1.xml" && old != "" {
+				assert.Contains(t, string(body), old)
+				body = []byte(strings.Replace(string(body), old, replacement, 1))
+			}
+			w, err := zw.Create(part.Name)
+			assert.NoError(t, err)
+			_, err = w.Write(body)
+			assert.NoError(t, err)
+		}
+		assert.NoError(t, zw.Close())
+		return dst.Bytes()
+	}
+
+	data, err := NewExcelDataset(bytes.NewReader(rewrite("", "")), map[string]string{})
+	assert.NoError(t, err)
+	assert.Len(t, data.Rows, 4)
+
+	_, err = NewExcelDataset(bytes.NewReader(rewrite(`<row r="3">`, `<row r="bad">`)), map[string]string{})
+	assert.Error(t, err)
 }
