@@ -454,11 +454,16 @@ func processEnv() map[string]any {
 
 // MergeDeclaredEnv starts from the process environment and overlays
 // declared pipeline/replication env keys. Bare {env.X} then renders
-// even when the YAML has no env: block.
+// even when the YAML has no env: block. Platform secrets are left out.
 func MergeDeclaredEnv(declared map[string]any) map[string]any {
 	out := processEnv()
 	for k, v := range declared {
 		out[k] = v
+	}
+	for k := range out {
+		if isChildEnvDropped(k) {
+			delete(out, k)
+		}
 	}
 	return out
 }

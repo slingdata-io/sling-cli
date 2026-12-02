@@ -4763,6 +4763,22 @@
   output_contains:
     - 'is not in the allow list'
 
+# SLING-715: platform secrets do not render in {env.X} or reach the python state file
+- id: 997
+  name: 'platform secrets are absent from state.env and the python state file'
+  run: sling run -d -p tests/pipelines/p.70.env_secrets_hidden.yaml
+  env:
+    SLING_AGENT_KEY: 'fake-agent-123'
+    MASTER_FAKE: 'fake-master-456'
+    MY_VAR: 'mine-1'
+  output_contains:
+    - 'agent=[{env.SLING_AGENT_KEY}] master=[{env.MASTER_FAKE}] mine=[mine-1]'
+    - 'state_has_secret=False'
+    - 'state_has_mine=True'
+  output_does_not_contain:
+    - 'fake-agent-123'
+    - 'fake-master-456'
+
 # A source TRUNCATE must empty the target table (hard delete) or mark its rows
 # as deleted (soft delete). Rows written after the TRUNCATE stay.
 - id: 996
