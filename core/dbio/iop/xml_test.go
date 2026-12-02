@@ -33,3 +33,25 @@ func TestXMLDecoderTextValuesStayStrings(t *testing.T) {
 		t.Errorf("off: expected bool false, got %T (%v)", rec["off"], rec["off"])
 	}
 }
+
+func TestXMLDecoderZeroPrefixAndLargeIntsStayStrings(t *testing.T) {
+	xmlData := `<root><row><zip>02134</zip><code>007</code><id>12345678901234567891</id><frac>0.5</frac><zero>0</zero><qty>42</qty></row></root>`
+	xd := NewXMLDecoder(strings.NewReader(xmlData))
+
+	var obj interface{}
+	if err := xd.Decode(&obj); err != nil {
+		t.Fatal(err)
+	}
+	rec := obj.(map[string]interface{})
+
+	for k, want := range map[string]string{"zip": "02134", "code": "007", "id": "12345678901234567891"} {
+		if got, ok := rec[k].(string); !ok || got != want {
+			t.Errorf("%s: expected string %q, got %T (%v)", k, want, rec[k], rec[k])
+		}
+	}
+	for k, want := range map[string]float64{"frac": 0.5, "zero": 0, "qty": 42} {
+		if got, ok := rec[k].(float64); !ok || got != want {
+			t.Errorf("%s: expected float64 %v, got %T (%v)", k, want, rec[k], rec[k])
+		}
+	}
+}

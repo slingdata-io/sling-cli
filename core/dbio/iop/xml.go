@@ -2,6 +2,7 @@ package iop
 
 import (
 	"encoding/xml"
+	"errors"
 	"io"
 	"math"
 	"strconv"
@@ -167,7 +168,11 @@ func (xd *xmlDecoder) parseRecord(start *xml.StartElement) (map[string]interface
 			// Text such as "Nan", "Inf" or "Infinity" (names, codes) and single
 			// letters such as "F" or "t" must stay strings, so only finite
 			// numbers and true/false literals are converted.
-			if f, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			// Zero-prefixed values ("02134", "007") and integers that do not fit
+			// exactly in a float64 are kept as strings so no digits are lost.
+			if xmlKeepNumberAsString(text) {
+				m[childKey] = text
+			} else if f, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 				m[childKey] = f
 			} else if b, err := strconv.ParseBool(text); err == nil && len(text) > 1 {
 				m[childKey] = b
@@ -177,4 +182,20 @@ func (xd *xmlDecoder) parseRecord(start *xml.StartElement) (map[string]interface
 		}
 		// Ignore other tokens (e.g., comments).
 	}
+}
+
+// xmlKeepNumberAsString reports whether a numeric-looking text value must stay
+// a string: zero-prefixed codes such as "0400" (same rule as
+// StreamProcessor.hasZeroPrefix) or integers beyond float64's exact range.
+func xmlKeepNumberAsString(text string) bool {
+	n := strings.TrimLeft(text, "+-")
+	if len(n) >= 2 && n[0] == '0' && n[1] >= '0' && n[1] <= '9' {
+		return true
+	}
+	if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return i > 1<<53 || i < -(1<<53)
+	} else if errors.Is(err, strconv.ErrRange) {
+		return true
+	}
+	return false
 }
