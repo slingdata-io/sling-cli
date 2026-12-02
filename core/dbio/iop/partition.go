@@ -200,7 +200,7 @@ func MatchedPartitionMask(mask, path string) (matches bool) {
 
 	// Add regex patterns to match template variables
 	timeTemplatePattern := regexp.MustCompile(`{(YYYY|YY|MMM|MM|DD|DDD|HH|hh|mm|ss)}`)
-	partTemplatePattern := regexp.MustCompile(`{part_(minute|hour|day|week|year_month|month|year)}`)
+	partTemplatePattern := regexp.MustCompile(`{part_(second|minute|hour|day|week|year_month|month|year)}`)
 
 	// Compare each part
 	for i, maskPart := range maskParts {
@@ -264,11 +264,12 @@ func ExtractPartitionTimeValue(mask, path string) (timestamp time.Time, err erro
 		TimeLevelHour12:    0, // Hour
 		TimeLevelHour24:    0, // Hour
 		TimeLevelMinute:    0, // Minute
+		TimeLevelSecond:    0, // Second
 	}
 
 	// Add regex pattern to match template variables
 	timeTemplatePattern := regexp.MustCompile(`{(YYYY|YY|MMM|MM|DD|DDD|HH|hh|mm|ss)}`)
-	partTemplatePattern := regexp.MustCompile(`{part_(minute|hour|day|week|year_month|month|year)}`)
+	partTemplatePattern := regexp.MustCompile(`{part_(second|minute|hour|day|week|year_month|month|year)}`)
 
 	// Compare each part and extract time components
 	var weekNum int
@@ -421,7 +422,8 @@ func ExtractPartitionTimeValue(mask, path string) (timestamp time.Time, err erro
 		timeComponents[TimeLevelDay],
 		timeComponents[TimeLevelHour24],
 		timeComponents[TimeLevelMinute],
-		0, 0, time.UTC,
+		timeComponents[TimeLevelSecond],
+		0, time.UTC,
 	)
 
 	return timestamp, nil
