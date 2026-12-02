@@ -3916,6 +3916,7 @@
     - 'CDC PG key test: orders=3 events=2 items=1'
     - 'CDC PG key test PASSED'
     - 'CDC PG no-key test PASSED'
+    - 'CDC PG truncate PASSED'
 
 # CDC from MySQL: a value must land the same from the snapshot and from the
 # binlog merge. Each entry tests one column type. The binlog path does no
@@ -4302,6 +4303,9 @@
   output_contains:
     - 'CDC continuous test:'
     - 'state saved'
+    - 'truncate PASSED'
+    - 'large transaction PASSED'
+    - 'large transaction session PASSED'
 
 # An Excel number cell with a thousands format (#,##0) must load the stored
 # number (3000), not the shown text (3,000, read as 3).
@@ -4758,3 +4762,20 @@
   err: true
   output_contains:
     - 'is not in the allow list'
+
+# A source TRUNCATE must empty the target table (hard delete) or mark its rows
+# as deleted (soft delete). Rows written after the TRUNCATE stay.
+- id: 996
+  name: 'CDC one-shot TRUNCATE MySQL to PG (hard and soft delete)'
+  group: cdc_value_fidelity
+  run: |
+    set -e
+    P=tests/pipelines/cdc/p.42.cdc_truncate.yaml
+    PHASE=setup sling run -d -p $P
+    PHASE=run sling run -d -p $P
+    PHASE=check sling run -d -p $P
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_trunc
+  output_contains:
+    - 'CDC truncate MySQL PASSED'
+    - 'CDC truncate soft PASSED'
