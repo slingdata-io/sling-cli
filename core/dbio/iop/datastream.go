@@ -1450,6 +1450,7 @@ func (ds *Datastream) ConsumeJsonReader(reader io.Reader) (err error) {
 	}
 
 	decoder := json.NewDecoder(reader2)
+	decoder.UseNumber()
 	js := NewJSONStream(ds, decoder, ds.Sp.Config.Flatten, ds.Sp.Config.Jmespath, ds.Sp.Config.Jq)
 	ds.it = ds.NewIterator(ds.Columns, js.NextFunc)
 
@@ -1687,7 +1688,9 @@ func (ds *Datastream) ConsumeJsonReaderChl(readerChn chan *ReaderReady, isXML bo
 		if isXML {
 			decoder = xml.NewDecoder(reader2)
 		} else {
-			decoder = json.NewDecoder(reader2)
+			jd := json.NewDecoder(reader2)
+			jd.UseNumber()
+			decoder = jd
 		}
 		jsNew := NewJSONStream(ds, decoder, ds.Sp.Config.Flatten, ds.Sp.Config.Jmespath, ds.Sp.Config.Jq)
 

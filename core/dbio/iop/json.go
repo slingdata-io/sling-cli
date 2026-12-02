@@ -156,18 +156,20 @@ func (js *jsonStream) NextFunc(it *Iterator) bool {
 		}
 		if js.HasMapPayload {
 			m := g.M()
-			if err = json.Unmarshal(raw, &m); err != nil {
+			if err = unmarshalUseNumber(raw, &m); err != nil {
 				it.Context.CaptureErr(g.Error(err, "could not decode JSON body"))
 				return false
 			}
 			payload = m
 		} else {
-			if err = json.Unmarshal(raw, &payload); err != nil {
+			if err = unmarshalUseNumber(raw, &payload); err != nil {
 				it.Context.CaptureErr(g.Error(err, "could not decode JSON body"))
 				return false
 			}
 		}
 	}
+
+	payload = normalizeJSONNumbers(payload, js.jmespath != "" || js.jq != "")
 
 	if js.jmespath != "" {
 		payload, err = jmespath.Search(js.jmespath, payload)
@@ -580,3 +582,33 @@ func FirstObjectKeysInOrder(b []byte) ([]string, error) {
 	return keys, nil
 }
 
+func unmarshalUseNumber(b []byte, v any) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.UseNumber()
+	return d.Decode(v)
+}
+
+func normalizeJSONNumbers(v any, floatOnly bool) any {
+	switch t := v.(type) {
+	case json.Number:
+		s := string(t)
+		if !floatOnly && !strings.ContainsAny(s, ".eE") {
+			if i, err := t.Int64(); err == nil && (i > 1<<53 || i < -(1<<53)) {
+				return i
+			} else if err != nil {
+				return s
+			}
+		}
+		f, _ := t.Float64()
+		return f
+	case map[string]any:
+		for k, e := range t {
+			t[k] = normalizeJSONNumbers(e, floatOnly)
+		}
+	case []any:
+		for i, e := range t {
+			t[i] = normalizeJSONNumbers(e, floatOnly)
+		}
+	}
+	return v
+}
