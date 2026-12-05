@@ -2,6 +2,9 @@ module github.com/slingdata-io/sling-cli
 
 go 1.26.0
 
+// Do not raise: Go 1.26.11+ rejects the .llvmbc section in the zerobus-sdk Windows lib.
+toolchain go1.26.10
+
 require (
 	cloud.google.com/go v0.123.0
 	cloud.google.com/go/bigquery v1.74.0
