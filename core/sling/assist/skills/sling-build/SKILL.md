@@ -138,7 +138,7 @@ When the warehouse stores an authoritative total (for example `o_totalprice`), a
 | Run a model + downstream            | `sling build run -s +stg_users`                            |
 | Run models by tag                   | `sling build run -s tag:daily`                             |
 | List selected models (no execute)   | `sling build list -s tag:daily`                            |
-| Path glob                           | `sling build list -s analytics/plausible/*`                |
+| Path glob                           | `sling build list -s 'analytics/plausible/*'`              |
 | Force full-refresh on incrementals  | `sling build run --full-refresh`                           |
 | Dev mode override                   | `sling build run --schema dev_alice`                       |
 | Force prod mode                     | `sling build run --prod`                                   |

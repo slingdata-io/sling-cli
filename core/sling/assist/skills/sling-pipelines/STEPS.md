@@ -251,6 +251,8 @@ Sets values in the `store.*` scope. (`store` is the legacy alias for this type.)
 ```
 An inline config can be given via `replication:` instead of `path`.
 
+Output: `state.<id>.status`, `.path`, `.range`, `.streams` (the `streams:` value of the step), `.rows` and `.bytes` (totals of the run).
+
 ### build
 Runs a Sling Build project (SQL models). Completes load → transform in one pipeline. `command` matches the CLI verbs: `run` (default), `test`, `compile`, `list`.
 

@@ -309,7 +309,7 @@ steps:
     url: "{env.SLACK_WEBHOOK}"
     method: POST
     payload: |
-      {"text": "Pipeline completed: {state.main_sync.total_rows} rows"}
+      {"text": "Pipeline completed: {state.main_sync.rows} rows"}
 
   - type: log
     message: "Pipeline finished"
