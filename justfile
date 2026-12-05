@@ -64,7 +64,7 @@ test-core:
     (cd core/sling && go test -run 'TestCheck')
     (cd core/sling && go test -v -run 'TestArrowLane|TestCompactText|TestCreateTableIfNotExists|TestCreateSchemaIfNotExists|TestProcessWildcardsSchemaless|TestDatasetToCompact|TestErrorHelper|TestExpandSelectColumns|TestGetFormatMapAPISourceStreamTable|TestFormatTargetObjectNameSchemaless|TestFormatMapKeepsConfig|TestFormatMapConcurrentStreamID|TestMarkdownLines|TestPrepareLegacySQLHooks|TestStateSetConcurrentTasks|TestStateSetConcurrentStatusWrites|TestTaskStatusSnapshot|TestTaskDfConcurrentAccess|TestIsFullRefreshCDC|TestValidateFileTargetLimits|TestValidateIncrementalFileTarget|TestCheckIncrementalFileUpdateKey|TestUnmarshalTaskEnv|TestContinuous|TestCDCGroupRunnerSnapshotStreams|TestCDCStreamUnitCopy|TestCDCGroupRunnerKillHook|TestCDCGroupRunnerTaskContexts|TestCDCWriteContextCancel|TestCDCStateCommitFails|TestCDCGroupRunnerTruncate|TestCDCCycleCaughtUp|TestCDCTruncateSQL|TestTaskSetDfKeepsDataflow|TestReadFromDBMissingUpdateKey|TestPythonRequirement|TestPythonSettings|TestPythonPolicy')
     (cd core/sling && go test -race -run 'TestFormatMapKeepsConfig|TestFormatMapConcurrentStreamID|TestTaskDfConcurrentAccess|TestStateSetConcurrentTasks|TestStateSetConcurrentStatusWrites|TestTaskStatusSnapshot|TestRuntimeStateConcurrentAccess|TestContinuousLeaseDuckDbState')
-    (cd core/store && go test -v -run 'TestSyncReplicationExecStatus')
+    (cd core/store && go test -v -run 'TestSyncReplicationExecStatus|TestStoreSetReplicationExecKeepsConfigEnv')
     (cd core/env && go test -v)
     (cd core/secrets && go test -v)
     (cd core/sling/assist && go test -v)
