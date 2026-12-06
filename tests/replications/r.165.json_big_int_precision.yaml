@@ -1,0 +1,80 @@
+source: LOCAL
+target: postgres
+
+defaults:
+  mode: full-refresh
+
+hooks:
+  start:
+    - type: command
+      command: |
+        cat > /tmp/sling_json_big_int.ndjson << 'EOF'
+        {"id": 1152921504606846977, "qty": 1, "price": 1.5, "meta": {"ref": 9007199254740993}}
+        {"id": -9007199254740993, "qty": 2, "price": 0.1234567890123456, "meta": {"ref": 9223372036854775807}}
+        {"id": 9223372036854775807, "qty": -3, "price": 3, "meta": {"ref": 9007199254740995}}
+        EOF
+
+    - type: query
+      connection: '{target.name}'
+      query: DROP TABLE IF EXISTS public.json_big_int_test;
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        SELECT id::text as id, meta__ref::text as ref, qty::text as qty, price::text as price
+        FROM public.json_big_int_test
+        ORDER BY json_big_int_test.qty
+      into: rows
+
+    - type: log
+      message: '{ pretty_table(store.rows) }'
+
+    - type: check
+      check: length(store.rows) == 3
+      success_message: '✓ JSON big int: 3 rows'
+
+    - type: check
+      check: >
+        store.rows[0].id == "9223372036854775807" && store.rows[0].ref == "9007199254740995" &&
+        store.rows[1].id == "1152921504606846977" && store.rows[1].ref == "9007199254740993" &&
+        store.rows[2].id == "-9007199254740993" && store.rows[2].ref == "9223372036854775807"
+      success_message: '✓ JSON big int: exact values'
+
+    # big integer columns are bigint, the other number columns stay decimal
+    - type: query
+      connection: '{target.name}'
+      query: |
+        SELECT column_name, data_type
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'json_big_int_test'
+          AND column_name in ('id', 'meta__ref', 'qty', 'price')
+        ORDER BY column_name
+      into: types
+
+    - type: log
+      message: '{ pretty_table(store.types) }'
+
+    - type: check
+      check: >
+        store.types[0].data_type == "bigint" && store.types[1].data_type == "bigint" &&
+        store.types[2].data_type == "numeric" && store.types[3].data_type == "numeric"
+      success_message: '✓ JSON big int: column types'
+
+    - type: command
+      command: rm -f /tmp/sling_json_big_int.ndjson
+
+    - type: query
+      connection: '{target.name}'
+      query: DROP TABLE IF EXISTS public.json_big_int_test;
+
+streams:
+  file:///tmp/sling_json_big_int.ndjson:
+    object: public.json_big_int_test
+    source_options:
+      format: jsonlines
+      flatten: true

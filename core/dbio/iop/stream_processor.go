@@ -893,6 +893,9 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 		nVal = iVal
 	case col.Type.IsInteger():
 		iVal, err := cast.ToInt64E(val)
+		if f, ok := val.(float64); ok && f != math.Trunc(f) && !col.Sourced {
+			err = g.Error("%v has a fraction", f) // widen to decimal, as for a string
+		}
 		if err != nil {
 			if nVal, ok := normalizedNumberText(val); ok {
 				iVal, err = cast.ToInt64E(nVal)

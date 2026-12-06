@@ -4808,3 +4808,15 @@
   output_contains:
     - 'oracle timestamp tz PASSED'
     - 'execution succeeded'
+
+# JSON integers beyond 2^53 keep all digits (PR #871)
+- id: 1148
+  name: 'JSON big integers keep precision into PostgreSQL'
+  run: 'sling run -d -r tests/replications/r.165.json_big_int_precision.yaml'
+  streams: 1
+  rows: 3
+  output_contains:
+    - 'execution succeeded'
+    - '✓ JSON big int: 3 rows'
+    - '✓ JSON big int: exact values'
+    - '✓ JSON big int: column types'
