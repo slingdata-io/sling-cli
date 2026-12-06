@@ -303,7 +303,8 @@ func (b *Batch) Push(row []any) {
 		b.flush()
 	}
 
-	if b.Limit > 0 && b.Count == b.Limit {
+	// >= because SetBatchLimit can lower the limit below the current count
+	if b.Limit > 0 && b.Count >= b.Limit {
 		b.Close()
 	} else if b.MaxDuration > 0 && time.Since(b.started) >= b.MaxDuration {
 		if !b.ds.NoDebug {

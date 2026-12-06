@@ -1114,6 +1114,21 @@ func TestDatastreamBatchReleasesRows(t *testing.T) {
 	assert.LessOrEqual(t, aliveBatches, 2, "consumed batches stay in memory")
 }
 
+// SetBatchLimit can set a limit lower than the rows already in the current batch.
+func TestBatchClosesWhenLimitIsBelowCount(t *testing.T) {
+	cols := NewColumnsFromFields("a")
+	ds := NewDatastream(cols)
+	batch := ds.NewBatch(cols)
+	for i := range 5 {
+		batch.Push([]any{i})
+	}
+	require.False(t, batch.Closed())
+
+	batch.Limit = 2
+	batch.Push([]any{5})
+	require.True(t, batch.Closed())
+}
+
 func shapeBatch(t *testing.T, src, tgt []string, row []any) (*Batch, []any, error) {
 	t.Helper()
 	srcCols := NewColumnsFromFields(src...)
