@@ -365,7 +365,7 @@ func (conn *PrometheusConn) StreamRowsContext(ctx context.Context, query string,
 	data := iop.NewDataset(iop.Columns{})
 	fieldMap := data.Columns.FieldMap(true)
 
-	index := func(k string) int { return fieldMap[strings.ToLower(k)] }
+	index := func(k string) int { return promColumnIndex(fieldMap, k) }
 
 	if matrix, ok := result.(model.Matrix); ok {
 		for _, sample := range matrix {
@@ -435,7 +435,9 @@ func (conn *PrometheusConn) StreamRowsContext(ctx context.Context, query string,
 			for _, value := range sample.Values {
 				row := make([]any, len(data.Columns))
 				for k, v := range metricMap {
-					row[index(k)] = v
+					if i := index(k); i >= 0 {
+						row[i] = v
+					}
 				}
 				row[index("timestamp")] = value.Timestamp.Unix()
 				row[index("value")] = conn.toFloat(value.Value)
@@ -446,7 +448,9 @@ func (conn *PrometheusConn) StreamRowsContext(ctx context.Context, query string,
 				for _, bucket := range value.Histogram.Buckets {
 					row := make([]any, len(data.Columns))
 					for k, v := range metricMap {
-						row[index(k)] = v
+						if i := index(k); i >= 0 {
+							row[i] = v
+						}
 					}
 					row[index("timestamp")] = value.Timestamp.Unix()
 					row[index("count")] = conn.toFloat(value.Histogram.Count)
@@ -528,7 +532,9 @@ func (conn *PrometheusConn) StreamRowsContext(ctx context.Context, query string,
 
 			row := make([]any, len(data.Columns))
 			for k, v := range metricMap {
-				row[index(k)] = v
+				if i := index(k); i >= 0 {
+					row[i] = v
+				}
 			}
 
 			if sample.Histogram != nil {
@@ -911,12 +917,14 @@ func (r *promChunkReader) Read() (rows [][]any, err error) {
 			}
 
 			fieldMap := r.columns.FieldMap(true)
-			index := func(k string) int { return fieldMap[strings.ToLower(k)] }
+			index := func(k string) int { return promColumnIndex(fieldMap, k) }
 
 			for _, value := range sample.Values {
 				row := make([]any, len(r.columns))
 				for k, v := range metricMap {
-					row[index(k)] = v
+					if i := index(k); i >= 0 {
+						row[i] = v
+					}
 				}
 				row[index("timestamp")] = value.Timestamp.Unix()
 				row[index("value")] = r.conn.toFloat(value.Value)
@@ -927,7 +935,9 @@ func (r *promChunkReader) Read() (rows [][]any, err error) {
 				for i, bucket := range hist.Histogram.Buckets {
 					row := make([]any, len(r.columns))
 					for k, v := range metricMap {
-						row[index(k)] = v
+						if i := index(k); i >= 0 {
+							row[i] = v
+						}
 					}
 					row[index("timestamp")] = hist.Timestamp.Unix()
 					row[index("count")] = r.conn.toFloat(hist.Histogram.Count)
@@ -950,11 +960,13 @@ func (r *promChunkReader) Read() (rows [][]any, err error) {
 			}
 
 			fieldMap := r.columns.FieldMap(true)
-			index := func(k string) int { return fieldMap[strings.ToLower(k)] }
+			index := func(k string) int { return promColumnIndex(fieldMap, k) }
 
 			row := make([]any, len(r.columns))
 			for k, v := range metricMap {
-				row[index(k)] = v
+				if i := index(k); i >= 0 {
+					row[i] = v
+				}
 			}
 
 			if sample.Histogram != nil {
@@ -977,6 +989,15 @@ func (r *promChunkReader) Read() (rows [][]any, err error) {
 	}
 
 	return rows, nil
+}
+
+// promColumnIndex returns the position of a column, or -1 if there is none
+// (e.g. a label that was not in the first series, which fixed the columns).
+func promColumnIndex(fieldMap map[string]int, k string) int {
+	if i, ok := fieldMap[strings.ToLower(k)]; ok {
+		return i
+	}
+	return -1
 }
 
 // Helper function to create columns for matrix data
