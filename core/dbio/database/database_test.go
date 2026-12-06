@@ -4970,6 +4970,26 @@ func TestQueryContextCancelsChildren(t *testing.T) {
 	assert.Zero(t, parent.live.Load())
 }
 
+// A Databricks DDL statement gives one column "Result" and no rows.
+func TestQueryContextMultiStatementColumns(t *testing.T) {
+	conn, err := NewConn("sqlite://" + filepath.Join(t.TempDir(), "m.db"))
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	data, err := conn.Query("select 1 as result where 1 = 0; select 1 as a, 2 as b; select 3 as result where 1 = 0")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, data.Columns.Names())
+	assert.Len(t, data.Rows, 1)
+
+	data, err = conn.Query("select 1 as a; select 2 as a")
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, 2)
+
+	_, err = conn.Query("select 1 as a, 2 as b; select 3 as c")
+	assert.ErrorContains(t, err, "different number of columns")
+}
+
 func TestSQLColumnsODBCTextAsNumeric(t *testing.T) {
 	newConn := func(connType dbio.Type) Connection {
 		bc := &BaseConn{Type: connType}

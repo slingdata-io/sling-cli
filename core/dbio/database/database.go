@@ -1489,18 +1489,19 @@ func (conn *BaseConn) QueryContext(ctx context.Context, sql string, options ...m
 			return iop.Dataset{SQL: sql}, err
 		}
 
-		if len(data.Columns) == 0 {
-			data, err = ds.Collect(0)
-			if err != nil {
-				return iop.Dataset{SQL: sql}, err
-			}
-		} else if len(data.Columns) == len(ds.Columns) {
-			dataNew, err := ds.Collect(0)
-			if err != nil {
-				return iop.Dataset{SQL: sql}, err
-			}
+		dataNew, err := ds.Collect(0)
+		if err != nil {
+			return iop.Dataset{SQL: sql}, err
+		}
+
+		// a result with no rows (such as the "Result" column of a Databricks DDL) does not block other columns
+		switch {
+		case len(data.Columns) == 0 || (len(data.Rows) == 0 && len(dataNew.Columns) > 0):
+			data = dataNew
+		case len(data.Columns) == len(dataNew.Columns):
 			data.Append(dataNew.Rows...)
-		} else {
+		case len(dataNew.Rows) == 0:
+		default:
 			return iop.Dataset{SQL: sql}, g.Error("Multi-statement queries returned different number of columns")
 		}
 

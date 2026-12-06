@@ -1,6 +1,7 @@
 # Schema Migration Test: Databricks basic (accept identity limitation)
-# Tests: Basic column migration works without identity metadata errors
+# Tests: Basic column migration works without identity metadata errors, primary key is migrated
 # Phase 3: Databricks doesn't expose identity metadata via information_schema
+# A Databricks DDL statement gives a "Result" column, an INSERT gives row counts (one query step)
 
 env:
   SOURCE: databricks
@@ -22,10 +23,11 @@ steps:
     connection: '{env.SOURCE}'
     query: |
       CREATE TABLE default.sm_databricks_basic_fix (
-        id BIGINT,
+        id BIGINT NOT NULL,
         name STRING NOT NULL,
         value DOUBLE,
-        created_at TIMESTAMP
+        created_at TIMESTAMP,
+        CONSTRAINT sm_databricks_basic_fix_pk PRIMARY KEY (id)
       );
       INSERT INTO default.sm_databricks_basic_fix VALUES (1, 'Test1', 1.5, current_timestamp());
 
@@ -60,6 +62,24 @@ steps:
   - type: check
     check: int_parse(store.columns_count[0].cnt) == 4
     message: "Expected 4 columns, got {store.columns_count[0].cnt}"
+
+  # Validate primary key was migrated
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      SELECT count(*) as cnt
+      FROM information_schema.table_constraints
+      WHERE table_schema = 'public'
+        AND table_name = 'sm_databricks_basic_fix'
+        AND constraint_type = 'PRIMARY KEY'
+    into: pk_count
+
+  - type: log
+    message: "Primary keys migrated: {store.pk_count[0].cnt}"
+
+  - type: check
+    check: int_parse(store.pk_count[0].cnt) == 1
+    message: "Expected 1 primary key, got {store.pk_count[0].cnt}"
 
   # Validate data migrated correctly
   - type: query

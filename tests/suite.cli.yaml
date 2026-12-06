@@ -1885,6 +1885,7 @@
 #   streams: 1
 #   output_contains:
 #     - 'Columns migrated: 4'
+#     - 'Primary keys migrated: 1'
 #     - 'Migrated rows: 1'
 #     - 'execution succeeded'
 

@@ -563,11 +563,22 @@ func (conn *DatabricksConn) BulkImportStream(tableFName string, ds *iop.Datastre
 func (conn *DatabricksConn) BulkExportFlow(table Table) (df *iop.Dataflow, err error) {
 	df = iop.NewDataflowContext(conn.Context().Ctx)
 
+	// keep the metadata of the given columns (schema migration)
+	srcColumns := table.Columns
+	keepMetadata := func(cols iop.Columns) {
+		for i, col := range cols {
+			if c := srcColumns.GetColumn(col.Name); c != nil && len(c.Metadata) > 0 {
+				cols[i].Metadata = c.Metadata
+			}
+		}
+	}
+
 	columns, err := conn.GetSQLColumns(table)
 	if err != nil {
 		err = g.Error(err, "Could not get columns.")
 		return
 	}
+	keepMetadata(columns)
 	table.Columns = columns
 
 	filePath := ""
@@ -659,6 +670,7 @@ func (conn *DatabricksConn) BulkExportFlow(table Table) (df *iop.Dataflow, err e
 	}
 
 	df.MergeColumns(columns, true) // overwrite types so we don't need to infer
+	keepMetadata(df.Columns)
 	df.Defer(func() {
 		if !cast.ToBool(os.Getenv("SLING_KEEP_TEMP")) {
 			filesys.Delete(fs, filePath)
