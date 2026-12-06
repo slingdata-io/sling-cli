@@ -100,9 +100,9 @@ steps:
         CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES dbo.sm_customers(customer_id)
       );
 
-      -- Table 5: sm_order_items (FKs to sm_orders and sm_products)
+      -- Table 5: sm_order_items (FKs to sm_orders and sm_products), descending identity
       CREATE TABLE dbo.sm_order_items (
-        item_id INT IDENTITY(1,1) PRIMARY KEY,
+        item_id INT IDENTITY(-1,-1) PRIMARY KEY,
         order_id INT NOT NULL,
         product_id INT NOT NULL,
         quantity INT DEFAULT 1,
@@ -226,6 +226,36 @@ steps:
   - type: check
     check: int_parse(store.identity_count[0].cnt) >= 5
     message: "Expected at least 5 identity columns, got {store.identity_count[0].cnt}"
+
+  # Inserts without an id must not collide with the loaded ids
+  - type: query
+    connection: '{env.TARGET}'
+    query: INSERT INTO {env.SCHEMA}.SM_CUSTOMERS (EMAIL) VALUES ('seq@example.com')
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: INSERT INTO {env.SCHEMA}.SM_ORDERS (CUSTOMER_ID, STATUS) VALUES (1, 'seq')
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: INSERT INTO {env.SCHEMA}.SM_ORDER_ITEMS (ORDER_ID, PRODUCT_ID, QUANTITY) VALUES (1000, 100, 99)
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      SELECT
+        (SELECT CUSTOMER_ID FROM {env.SCHEMA}.SM_CUSTOMERS WHERE EMAIL = 'seq@example.com') AS customer_id,
+        (SELECT ORDER_ID FROM {env.SCHEMA}.SM_ORDERS WHERE STATUS = 'seq') AS order_id,
+        (SELECT ITEM_ID FROM {env.SCHEMA}.SM_ORDER_ITEMS WHERE QUANTITY = 99) AS item_id
+      FROM dual
+    into: next_ids
+
+  - type: log
+    message: "Next identity values: {store.next_ids[0]}"
+
+  - type: check
+    check: int_parse(store.next_ids[0].customer_id) == 3 && int_parse(store.next_ids[0].order_id) == 1020 && int_parse(store.next_ids[0].item_id) == -3
+    message: "Expected next ids 3, 1020, -3, got {store.next_ids[0]}"
 
   # Validate column comments count
   - type: query

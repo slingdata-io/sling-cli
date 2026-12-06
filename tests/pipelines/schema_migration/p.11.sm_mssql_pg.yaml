@@ -64,9 +64,9 @@ steps:
         CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES dbo.sm_customers(customer_id)
       );
 
-      -- Table 5: sm_order_items (FKs to sm_orders and sm_products)
+      -- Table 5: sm_order_items (FKs to sm_orders and sm_products), descending identity
       CREATE TABLE dbo.sm_order_items (
-        item_id INT IDENTITY(1,1) PRIMARY KEY,
+        item_id INT IDENTITY(-1,-1) PRIMARY KEY,
         order_id INT NOT NULL,
         product_id INT NOT NULL,
         quantity INT DEFAULT 1,
@@ -186,6 +186,23 @@ steps:
   - type: check
     check: int_parse(store.identity_count[0].cnt) >= 5
     message: "Expected at least 5 identity columns, got {store.identity_count[0].cnt}"
+
+  # Inserts without an id must not collide with the loaded ids
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      WITH c AS (INSERT INTO public.sm_customers (email) VALUES ('seq@example.com') RETURNING customer_id),
+           o AS (INSERT INTO public.sm_orders (customer_id) VALUES (1) RETURNING order_id),
+           i AS (INSERT INTO public.sm_order_items (order_id, product_id) VALUES (1000, 100) RETURNING item_id)
+      SELECT c.customer_id, o.order_id, i.item_id FROM c, o, i
+    into: next_ids
+
+  - type: log
+    message: "Next identity values: {store.next_ids[0]}"
+
+  - type: check
+    check: int_parse(store.next_ids[0].customer_id) == 3 && int_parse(store.next_ids[0].order_id) == 1020 && int_parse(store.next_ids[0].item_id) == -3
+    message: "Expected next ids 3, 1020, -3, got {store.next_ids[0]}"
 
   # Validate column descriptions count
   - type: query
