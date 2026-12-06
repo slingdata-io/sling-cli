@@ -588,6 +588,9 @@ native_type_map:
   datetimeoffset: timestampz
   decimal: decimal
   float: float
+  geography: geometry
+  geometry: geometry
+  hierarchyid: text
   image: binary
   int: integer
   money: decimal

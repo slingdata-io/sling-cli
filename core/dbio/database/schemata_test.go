@@ -675,6 +675,61 @@ func TestTableFinalizeAggregateFields(t *testing.T) {
 	assert.Equal(t, "select `id`, finalizeAggregation(`min_ts`) as `min_ts`, finalizeAggregation(`cnt`) as `cnt`, `mx` from `db`.`agg`", sql)
 }
 
+func TestTableSelectCastColumns(t *testing.T) {
+	// SQL Server (issue #856): spatial columns as hex WKB, hierarchyid as text
+	for _, dialect := range []dbio.Type{dbio.TypeDbSQLServer, dbio.TypeDbAzure} {
+		table := Table{
+			Name:    "t",
+			Schema:  "dbo",
+			Dialect: dialect,
+			Columns: iop.Columns{
+				{Name: "id", Type: iop.IntegerType, DbType: "int"},
+				{Name: "Shape", Type: iop.GeometryType, DbType: "geometry"},
+				{Name: "geo", Type: iop.GeometryType, DbType: "geography"},
+				{Name: "node", Type: iop.TextType, DbType: "hierarchyid"},
+			},
+		}
+
+		sql := table.Select(SelectOptions{Fields: table.GeometryWKBFields([]string{"*"})})
+		assert.Equal(t, `select "id", convert(varchar(max), "Shape".AsBinaryZM(), 2) as "Shape", convert(varchar(max), "geo".AsBinaryZM(), 2) as "geo", "node".ToString() as "node" from "dbo"."t"`, sql, dialect)
+
+		// a table stream with no field list
+		assert.Equal(t, `select "id", "Shape", "geo", "node".ToString() as "node" from "dbo"."t"`, table.Select(), dialect)
+
+		sql = table.Select(SelectOptions{Fields: table.GeometryWKBFields([]string{"id", "SHAPE as s", "node as path"})})
+		assert.Equal(t, `select "id", convert(varchar(max), "Shape".AsBinaryZM(), 2) as "s", "node".ToString() as "path" from "dbo"."t"`, sql, dialect)
+	}
+
+	// a custom SQL stream keeps `*`
+	query, err := ParseTableName("select id, node from dbo.t", dbio.TypeDbSQLServer)
+	assert.NoError(t, err)
+	query.Columns = iop.Columns{{Name: "id", DbType: "int"}, {Name: "node", DbType: "hierarchyid"}}
+	assert.Equal(t, "select id, node from dbo.t", query.Select(SelectOptions{Fields: []string{"*"}}))
+
+	// other dialects do not cast hierarchyid
+	pg := Table{Name: "t", Schema: "public", Dialect: dbio.TypeDbPostgres, Columns: iop.Columns{{Name: "node", DbType: "hierarchyid"}}}
+	assert.Equal(t, `select * from "public"."t"`, pg.Select())
+
+	// Oracle XMLTYPE as CLOB
+	ora := Table{
+		Name:    "T",
+		Schema:  "S",
+		Dialect: dbio.TypeDbOracle,
+		Columns: iop.Columns{{Name: "ID", DbType: "NUMBER"}, {Name: "DOC", DbType: "XMLTYPE"}},
+	}
+	assert.Equal(t, `select "ID", ("DOC").getclobval() as "DOC" from "S"."T"`, ora.Select())
+	assert.Equal(t, `select ("DOC").getclobval() as "X" from "S"."T"`, ora.Select(SelectOptions{Fields: []string{"doc as X"}}))
+
+	// MySQL and BigQuery geometry
+	my := Table{Name: "t", Schema: "db", Dialect: dbio.TypeDbMySQL, Columns: iop.Columns{{Name: "id"}, {Name: "g", Type: iop.GeometryType}}}
+	assert.Equal(t, []string{"id", "hex(st_aswkb(`g`)) as `g`"}, my.GeometryWKBFields(nil))
+	assert.Equal(t, []string{"-id"}, my.GeometryWKBFields([]string{"-id"}))
+	bq := Table{Name: "t", Schema: "ds", Dialect: dbio.TypeDbBigQuery, Columns: iop.Columns{{Name: "id"}, {Name: "g", Type: iop.GeometryType}}}
+	assert.Equal(t, []string{"* replace(to_hex(st_asbinary(`g`)) as `g`)"}, bq.GeometryWKBFields([]string{"*"}))
+	bq.Columns = bq.Columns[:1]
+	assert.Equal(t, []string{"*"}, bq.GeometryWKBFields([]string{"*"}))
+}
+
 func TestSelectFirebirdLimit(t *testing.T) {
 	fb := dbio.Type("firebird")
 

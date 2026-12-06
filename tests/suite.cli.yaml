@@ -4853,6 +4853,26 @@
   output_does_not_contain:
     - 'ORA-01465'
 
+# SQL Server geometry, geography and hierarchyid columns (issue #856).
+# The CLR bytes were written as text: corrupt in Snowflake, encoding errors in Postgres and DuckDB.
+- id: 1150
+  name: 'SQL Server spatial columns load as hex WKB, hierarchyid as text'
+  env:
+    DUCK_856: 'duckdb:///tmp/sling_856/spatial.duckdb'
+  run: |
+    rm -rf /tmp/sling_856 && mkdir -p /tmp/sling_856
+    sling run -d -p tests/pipelines/p.135.sqlserver_spatial_wkb.yaml
+  conns:
+    - mssql
+    - duckdb
+    - postgres
+    - snowflake
+  output_contains:
+    - 'sqlserver spatial to hex WKB PASSED'
+  output_does_not_contain:
+    - 'invalid byte sequence'
+    - 'Invalid unicode'
+
 # DuckDB `extensions` connection property (#866): a core and a community extension
 # load for a replication source and over ADBC. An unsafe name fails before any SQL runs.
 - id: 1151

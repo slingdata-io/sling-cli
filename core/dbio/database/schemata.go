@@ -424,6 +424,22 @@ func (t *Table) Select(Opts ...SelectOptions) (sql string) {
 		return true
 	}
 
+	// cast columns that the driver cannot read to text.
+	// a custom SQL stream keeps `*` (its columns come from the query).
+	if allFields := len(fields) == 0 || (len(fields) == 1 && fields[0] == "*"); !t.IsQuery() || !allFields {
+		fields, _ = t.castFields(fields, func(col iop.Column, quoted string) string {
+			switch {
+			case t.Dialect == dbio.TypeDbOracle && strings.EqualFold(col.DbType, "xmltype"):
+				// go-ora hangs on XMLTYPE, see https://github.com/sijms/go-ora/issues/562
+				return g.F("(%s).getclobval()", quoted)
+			case g.In(t.Dialect, dbio.TypeDbSQLServer, dbio.TypeDbAzure) && strings.EqualFold(col.DbType, "hierarchyid"):
+				// the driver sends the CLR bytes
+				return g.F("%s.ToString()", quoted)
+			}
+			return ""
+		})
+	}
+
 	fields = lo.Map(fields, func(f string, i int) string {
 		q := GetQualifierQuote(t.Dialect)
 		f = strings.TrimSpace(f)
@@ -457,48 +473,6 @@ func (t *Table) Select(Opts ...SelectOptions) (sql string) {
 	// auto convert complex types as needed
 	{
 		switch t.Dialect {
-		case dbio.TypeDbOracle:
-			// XMLTYPE columns cause the go-ora driver to hang when reading directly.
-			// Cast to CLOB to extract XML content as text.
-			// See: https://github.com/sijms/go-ora/issues/562
-			var xmlTypeCols iop.Columns
-			for _, col := range t.Columns {
-				if strings.EqualFold(col.DbType, "xmltype") {
-					xmlTypeCols = append(xmlTypeCols, col)
-				}
-			}
-
-			if len(xmlTypeCols) > 0 {
-				if len(fields) == 0 || (len(fields) == 1 && fields[0] == "*") {
-					// Need to explicitly list all columns with XMLTYPE casted
-					fieldExprs := []string{}
-					for _, col := range t.Columns {
-						colQ := t.Dialect.Quote(col.Name)
-						if xmlTypeCols.GetColumn(col.Name) != nil {
-							// Cast XMLTYPE to CLOB using getclobval()
-							expr := g.F("(%s).getclobval() as %s", colQ, colQ)
-							fieldExprs = append(fieldExprs, expr)
-						} else {
-							fieldExprs = append(fieldExprs, colQ)
-						}
-					}
-					fieldsStr = strings.Join(fieldExprs, ", ")
-				} else {
-					fieldExprs := []string{}
-					for _, field := range opts.Fields {
-						field = strings.TrimSpace(field)
-						colQ := t.Dialect.Quote(field)
-						if xmlTypeCols.GetColumn(field) != nil {
-							expr := g.F("(%s).getclobval() as %s", colQ, colQ)
-							fieldExprs = append(fieldExprs, expr)
-						} else {
-							fieldExprs = append(fieldExprs, colQ)
-						}
-					}
-					fieldsStr = strings.Join(fieldExprs, ", ")
-				}
-			}
-
 		case dbio.TypeDbBigQuery:
 			var toJsonCols iop.Columns
 
@@ -608,65 +582,89 @@ func (t *Table) Select(Opts ...SelectOptions) (sql string) {
 	return
 }
 
+// castFields maps each field that names a column to "<cast> as <name>".
+// cast returns the expression for the quoted column, or "" for no cast.
+// An empty or "*" field list expands to all columns. It returns fields
+// unchanged with no cast column, and the names of the cast fields.
+func (t *Table) castFields(fields []string, cast func(col iop.Column, quoted string) string) (mapped, names []string) {
+	type colCast struct{ quoted, expr string }
+	casts := map[string]colCast{} // lower name -> cast
+	for _, col := range t.Columns {
+		quoted := t.Dialect.Quote(col.Name)
+		if expr := cast(col, quoted); expr != "" {
+			casts[strings.ToLower(col.Name)] = colCast{quoted, expr}
+		}
+	}
+	if len(casts) == 0 {
+		return fields, nil
+	}
+
+	if len(fields) == 0 || (len(fields) == 1 && fields[0] == "*") {
+		fields = lo.Map(t.Columns, func(col iop.Column, _ int) string { return col.Name })
+	}
+
+	mapped = make([]string, 0, len(fields))
+	for _, field := range fields {
+		original, alias, isExclude, _ := iop.ParseSelectExpr(field)
+		c, ok := casts[strings.ToLower(t.Dialect.Unquote(original))]
+		if isExclude || !ok {
+			mapped = append(mapped, field)
+			continue
+		}
+		name := c.quoted
+		if alias != "" {
+			name = t.Dialect.Quote(alias)
+		}
+		names = append(names, t.Dialect.Unquote(original))
+		mapped = append(mapped, g.F("%s as %s", c.expr, name))
+	}
+	return mapped, names
+}
+
 // GeometryWKBFields maps geometry columns of fields to hex WKB expressions.
-// MySQL, MariaDB and BigQuery deliver spatial columns unusable through their
-// drivers; the expression makes the source return hex-encoded plain WKB.
-// DuckDB and DuckLake export WKT through csv, so they use the same transport.
-// Returns fields unchanged for other dialects or with no geometry column.
+// MySQL, MariaDB, SQL Server and BigQuery deliver spatial columns unusable
+// through their drivers; the expression makes the source return hex-encoded
+// plain WKB. DuckDB and DuckLake export WKT through csv, so they use the same
+// transport. Returns fields unchanged for other dialects or with no geometry
+// column.
 func (t *Table) GeometryWKBFields(fields []string) []string {
 	var expr func(string) string
 	switch t.Dialect {
 	case dbio.TypeDbMySQL, dbio.TypeDbMariaDB, dbio.TypeDbDuckDb, dbio.TypeDbDuckLake:
 		// st_aswkb drops the SRID and normalizes axis order to lon-lat
 		expr = func(col string) string { return g.F("hex(st_aswkb(%s))", col) }
+	case dbio.TypeDbSQLServer, dbio.TypeDbAzure:
+		// AsBinaryZM keeps Z and M and drops the SRID
+		expr = func(col string) string { return g.F("convert(varchar(max), %s.AsBinaryZM(), 2)", col) }
 	case dbio.TypeDbBigQuery:
 		expr = func(col string) string { return g.F("to_hex(st_asbinary(%s))", col) }
 	default:
 		return fields
 	}
 
-	spatial := map[string]string{} // lower name -> quoted name
-	for _, col := range t.Columns {
+	cast := func(col iop.Column, quoted string) string {
 		if col.Type.IsGeometry() {
-			spatial[strings.ToLower(col.Name)] = t.Dialect.Quote(col.Name)
+			return expr(quoted)
 		}
-	}
-	if len(spatial) == 0 {
-		return fields
+		return ""
 	}
 
-	if len(fields) == 0 || (len(fields) == 1 && fields[0] == "*") {
-		if t.Dialect == dbio.TypeDbBigQuery {
-			// bigquery can replace columns in place, keeping `select *`
-			replaceExprs := make([]string, 0, len(spatial))
-			for _, col := range t.Columns {
-				if quoted, ok := spatial[strings.ToLower(col.Name)]; ok {
-					replaceExprs = append(replaceExprs, g.F("%s as %s", expr(quoted), quoted))
-				}
+	if t.Dialect == dbio.TypeDbBigQuery && (len(fields) == 0 || (len(fields) == 1 && fields[0] == "*")) {
+		// bigquery can replace columns in place, keeping `select *`
+		replaceExprs := []string{}
+		for _, col := range t.Columns {
+			quoted := t.Dialect.Quote(col.Name)
+			if colExpr := cast(col, quoted); colExpr != "" {
+				replaceExprs = append(replaceExprs, g.F("%s as %s", colExpr, quoted))
 			}
-			return []string{g.F("* replace(%s)", strings.Join(replaceExprs, ", "))}
 		}
-		fields = lo.Map(t.Columns, func(col iop.Column, _ int) string { return col.Name })
+		if len(replaceExprs) == 0 {
+			return fields
+		}
+		return []string{g.F("* replace(%s)", strings.Join(replaceExprs, ", "))}
 	}
 
-	mapped := make([]string, 0, len(fields))
-	for _, field := range fields {
-		original, alias, isExclude, _ := iop.ParseSelectExpr(field)
-		if isExclude {
-			mapped = append(mapped, field)
-			continue
-		}
-		quoted, ok := spatial[strings.ToLower(t.Dialect.Unquote(original))]
-		if !ok {
-			mapped = append(mapped, field)
-			continue
-		}
-		name := quoted
-		if alias != "" {
-			name = t.Dialect.Quote(alias)
-		}
-		mapped = append(mapped, g.F("%s as %s", expr(quoted), name))
-	}
+	mapped, _ := t.castFields(fields, cast)
 	return mapped
 }
 
@@ -679,40 +677,12 @@ func (t *Table) FinalizeAggregateFields(fields []string) []string {
 		return fields
 	}
 
-	aggs := map[string]string{} // lower name -> quoted name
-	for _, col := range t.Columns {
+	mapped, names := t.castFields(fields, func(col iop.Column, quoted string) string {
 		if strings.HasPrefix(col.DbType, "AggregateFunction(") {
-			aggs[strings.ToLower(col.Name)] = t.Dialect.Quote(col.Name)
+			return g.F("finalizeAggregation(%s)", quoted)
 		}
-	}
-	if len(aggs) == 0 {
-		return fields
-	}
-
-	if len(fields) == 0 || (len(fields) == 1 && fields[0] == "*") {
-		fields = lo.Map(t.Columns, func(col iop.Column, _ int) string { return col.Name })
-	}
-
-	names := []string{}
-	mapped := make([]string, 0, len(fields))
-	for _, field := range fields {
-		original, alias, isExclude, _ := iop.ParseSelectExpr(field)
-		if isExclude {
-			mapped = append(mapped, field)
-			continue
-		}
-		quoted, ok := aggs[strings.ToLower(t.Dialect.Unquote(original))]
-		if !ok {
-			mapped = append(mapped, field)
-			continue
-		}
-		name := quoted
-		if alias != "" {
-			name = t.Dialect.Quote(alias)
-		}
-		names = append(names, t.Dialect.Unquote(original))
-		mapped = append(mapped, g.F("finalizeAggregation(%s) as %s", quoted, name))
-	}
+		return ""
+	})
 
 	if len(names) == 0 {
 		return mapped

@@ -1,0 +1,145 @@
+# SQL Server geometry, geography and hierarchyid columns (issue #856).
+# The driver sent the CLR binary format, and Sling wrote the bytes as text:
+# corrupt text in Snowflake, an encoding error in Postgres and DuckDB.
+# Now spatial columns come as hex WKB with Z and M (AsBinaryZM), and
+# hierarchyid comes as its text path (ToString).
+# DUCK_856 is a separate DuckDB file (env var of the CLI case).
+
+steps:
+  - connection: MSSQL
+    query: |
+      if object_id('dbo.test_spatial_856') is not null drop table dbo.test_spatial_856;
+      create table dbo.test_spatial_856 (id int, shape geometry, geo geography, node hierarchyid);
+      insert into dbo.test_spatial_856 values
+        (1, geometry::STGeomFromText('POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))', 4326), geography::Point(47.65, -122.34, 4326), hierarchyid::Parse('/1/2/')),
+        (2, geometry::STGeomFromText('POINT(1 2 3)', 0), null, hierarchyid::GetRoot()),
+        (3, null, null, null);
+
+  - connection: POSTGRES
+    query: drop table if exists public.test_spatial_856
+
+  - connection: SNOWFLAKE
+    query: drop table if exists public.test_spatial_856
+
+  - type: replication
+    id: to_duck
+    on_failure: abort
+    replication:
+      source: MSSQL
+      target: DUCK_856
+      defaults:
+        mode: full-refresh
+      streams:
+        dbo.test_spatial_856:
+          object: main.test_spatial_856
+
+  # DuckDB stores native geometry
+  - connection: DUCK_856
+    query: |
+      select id, typeof(shape) as shape_type, st_astext(shape) as shape, st_astext(geo) as geo, node
+      from main.test_spatial_856 order by id
+    into: duck
+
+  - type: log
+    message: 'duckdb => {store.duck}'
+
+  - type: check
+    check: store.duck[0].shape_type == "GEOMETRY" && store.duck[0].shape == "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))"
+    failure_message: 'wrong duckdb polygon: {store.duck}'
+  - type: check
+    check: store.duck[1].shape == "POINT Z (1 2 3)"
+    failure_message: 'duckdb lost the Z value: {store.duck}'
+  - type: check
+    check: store.duck[0].geo == "POINT (-122.34 47.65)" && store.duck[1].geo == nil
+    failure_message: 'wrong duckdb geography: {store.duck}'
+  - type: check
+    check: store.duck[0].node == "/1/2/" && store.duck[1].node == "/" && store.duck[2].node == nil
+    failure_message: 'wrong duckdb hierarchyid: {store.duck}'
+  - type: check
+    check: store.duck[2].shape == nil && store.duck[2].geo == nil
+    failure_message: 'nulls are lost in duckdb: {store.duck}'
+
+  # Snowflake has no geometry mapping: it stores the hex WKB as text
+  - type: replication
+    id: to_snowflake
+    on_failure: abort
+    replication:
+      source: MSSQL
+      target: SNOWFLAKE
+      defaults:
+        mode: full-refresh
+      streams:
+        dbo.test_spatial_856:
+          object: public.test_spatial_856
+
+  - connection: SNOWFLAKE
+    query: |
+      select id, shape, st_aswkt(to_geometry(shape)) as shape_wkt,
+        st_aswkt(to_geography(geo)) as geo_wkt, node
+      from public.test_spatial_856 order by id
+    into: snow
+
+  - type: log
+    message: 'snowflake => {store.snow}'
+
+  - type: check
+    check: store.snow[1].shape == "01E9030000000000000000F03F00000000000000400000000000000840"
+    failure_message: 'wrong snowflake hex WKB: {store.snow}'
+  - type: check
+    check: store.snow[0].shape_wkt == "POLYGON((0 0,1 0,1 1,0 1,0 0))" && store.snow[1].shape_wkt == "POINTZ(1 2 3)"
+    failure_message: 'snowflake cannot parse the geometry: {store.snow}'
+  - type: check
+    check: store.snow[0].geo_wkt == "POINT(-122.34 47.65)" && store.snow[0].node == "/1/2/"
+    failure_message: 'wrong snowflake geography or hierarchyid: {store.snow}'
+  - type: check
+    check: store.snow[2].shape == nil && store.snow[2].geo_wkt == nil && store.snow[2].node == nil
+    failure_message: 'nulls are lost in snowflake: {store.snow}'
+
+  # explicit select with an alias. This Postgres has no PostGIS: store text.
+  - type: replication
+    id: to_postgres
+    on_failure: abort
+    replication:
+      source: MSSQL
+      target: POSTGRES
+      defaults:
+        mode: full-refresh
+      streams:
+        dbo.test_spatial_856:
+          object: public.test_spatial_856
+          select: [id, shape, geo as geo_wkb, node as node_path]
+          columns:
+            shape: text
+            geo_wkb: text
+
+  - connection: POSTGRES
+    query: select id, shape, geo_wkb, node_path from public.test_spatial_856 order by id
+    into: pg
+
+  - type: log
+    message: 'postgres => {store.pg}'
+
+  - type: check
+    check: store.pg[0].shape == "0103000000010000000500000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000F03F00000000000000000000000000000000"
+    failure_message: 'wrong postgres polygon: {store.pg}'
+  - type: check
+    check: store.pg[1].shape == "01E9030000000000000000F03F00000000000000400000000000000840"
+    failure_message: 'wrong postgres 3D point: {store.pg}'
+  - type: check
+    check: store.pg[0].geo_wkb == "0101000000F6285C8FC2955EC03333333333D34740" && store.pg[1].geo_wkb == nil
+    failure_message: 'wrong postgres geography: {store.pg}'
+  - type: check
+    check: store.pg[0].node_path == "/1/2/" && store.pg[2].node_path == nil && store.pg[2].shape == nil
+    failure_message: 'wrong postgres hierarchyid or nulls: {store.pg}'
+
+  - type: log
+    message: 'sqlserver spatial to hex WKB PASSED'
+
+  - connection: MSSQL
+    query: drop table dbo.test_spatial_856
+
+  - connection: POSTGRES
+    query: drop table if exists public.test_spatial_856
+
+  - connection: SNOWFLAKE
+    query: drop table if exists public.test_spatial_856
