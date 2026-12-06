@@ -84,6 +84,7 @@ See [STEPS.md](STEPS.md) for full syntax and options of each type.
 | `query` | Execute SQL |
 | `http` | HTTP requests |
 | `command` | Shell commands |
+| `python` | Run a Python script with its packages (uv) |
 | `check` | Validate conditions |
 | `copy` | Copy files |
 | `delete` | Delete files |
@@ -308,7 +309,7 @@ steps:
     url: "{env.SLACK_WEBHOOK}"
     method: POST
     payload: |
-      {"text": "Pipeline completed: {state.main_sync.total_rows} rows"}
+      {"text": "Pipeline completed: {state.main_sync.rows} rows"}
 
   - type: log
     message: "Pipeline finished"

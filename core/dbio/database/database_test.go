@@ -4998,3 +4998,56 @@ func TestODBCTemplateTypeDetect(t *testing.T) {
 		})
 	}
 }
+
+// SQL Anywhere through ODBC with the sqlserver template rejects
+// "order by ... offset 0 rows" (native error -131).
+func TestODBCSQLServerTemplateOrderByOffset(t *testing.T) {
+	query := "SELECT WRK_PK AS k1, WRK_CPK AS k2\nFROM ecrs.Worksheets ORDER BY WRK_PK, WRK_CPK"
+
+	cases := []struct {
+		name       string
+		props      map[string]string
+		wantOffset bool
+	}{
+		{
+			name:  "sql anywhere driver",
+			props: map[string]string{"conn_template": "sqlserver", "conn_string": "Driver={SQL Anywhere 17};Host=ecrs:2638;DatabaseName=ecrs"},
+		},
+		{
+			name:  "dsn only",
+			props: map[string]string{"conn_template": "sqlserver", "conn_string": "DSN=ecrs_hq"},
+		},
+		{
+			name:       "microsoft driver",
+			props:      map[string]string{"conn_string": "Driver={ODBC Driver 18 for SQL Server};Server=x;Database=db"},
+			wantOffset: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &ODBCConn{}
+			conn.BaseConn.context = g.NewContext(context.Background())
+			for k, v := range tc.props {
+				conn.SetProp(k, v)
+			}
+			conn.templateType = conn.GetODBCTemplateType()
+			require.Equal(t, dbio.TypeDbSQLServer, conn.GetType())
+			require.NoError(t, conn.LoadTemplates())
+
+			table, err := ParseConnTableName(query, conn)
+			require.NoError(t, err)
+
+			// as GetSQLColumns and ReadFromDB wrap the custom SQL
+			for _, opts := range []SelectOptions{{Limit: g.Ptr(0)}, {Fields: []string{"k1"}}} {
+				sql := table.Select(opts)
+				assert.Equal(t, tc.wantOffset, strings.Contains(sql, "offset 0 rows"), sql)
+			}
+		})
+	}
+
+	// the cached sqlserver template stays unchanged for native connections
+	tpl, err := dbio.TypeDbSQLServer.Template()
+	require.NoError(t, err)
+	assert.Empty(t, tpl.Variable["skip_order_by_offset"])
+}

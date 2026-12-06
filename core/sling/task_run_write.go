@@ -452,6 +452,17 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 		}
 	}
 
+	// a source TRUNCATE empties the target first. It runs in the final transaction
+	// for PG-like targets and soft delete. Other targets auto-commit a TRUNCATE.
+	inTx := tgtConn.GetType().IsPostgresLike() || t.cdcSoftDelete(cfg)
+	if t.cdcTruncate && !inTx {
+		if exists, _ := tgtConn.TableExists(targetTable); exists {
+			if err := t.cdcEmptyTarget(df.Context.Ctx, cfg, tgtConn, targetTable); err != nil {
+				return 0, err
+			}
+		}
+	}
+
 	// need to contain the final write in a transcation after data is loaded
 	txOptions = determineTxOptions(cfg, tgtConn.GetType())
 	if err := tgtConn.BeginContext(df.Context.Ctx, &txOptions); err != nil {
@@ -473,6 +484,12 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 	if err = t.ExecuteHooks(HookStagePreMerge); err != nil {
 		err = g.Error(err, "error executing pre-merge hooks")
 		return 0, err
+	}
+
+	if t.cdcTruncate && inTx {
+		if err := t.cdcEmptyTarget(df.Context.Ctx, cfg, tgtConn, targetTable); err != nil {
+			return 0, err
+		}
 	}
 
 	// Put data from tmp to final
@@ -510,6 +527,48 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 	setStage("6 - closing")
 
 	return cnt, nil
+}
+
+// cdcSoftDelete is true when the CDC target marks deletes instead of removing rows.
+func (t *TaskExecution) cdcSoftDelete(cfg *Config) bool {
+	ms := cfg.Target.Options.MergeStrategy
+	return ms != nil && *ms == database.MergeStrategyChangeCaptureSoft
+}
+
+// cdcTruncateTemplate returns the SQL template that applies a source TRUNCATE.
+// It is empty when the target cannot apply it.
+func (t *TaskExecution) cdcTruncateTemplate(cfg *Config, tgtConn database.Connection) string {
+	key := "core.cdc_truncate"
+	if t.cdcSoftDelete(cfg) {
+		key = "core.cdc_truncate_soft"
+	}
+	tmpl := strings.TrimSpace(tgtConn.GetTemplateValue(key))
+	if tmpl == "null" {
+		return ""
+	}
+	return tmpl
+}
+
+// cdcCanTruncate is true when a source TRUNCATE applies to the target.
+// The direct write targets have no temp table merge to hold it.
+func (t *TaskExecution) cdcCanTruncate(cfg *Config, tgtConn database.Connection) bool {
+	switch tgtConn.GetType() {
+	case dbio.TypeDbIceberg, dbio.TypeDbMongoDB, dbio.TypeDbElasticsearch, dbio.TypeDbOpenSearch,
+		dbio.TypeDbAzureTable, dbio.TypeDbScyllaDB, dbio.TypeDbDynamoDB:
+		return false
+	}
+	return !cfg.Target.Options.IsDirectInsert() && t.cdcTruncateTemplate(cfg, tgtConn) != ""
+}
+
+// cdcEmptyTarget applies a source TRUNCATE to the target table.
+// It removes the rows, or marks them as deleted in soft delete mode.
+func (t *TaskExecution) cdcEmptyTarget(ctx context.Context, cfg *Config, tgtConn database.Connection, table database.Table) error {
+	sql := g.R(t.cdcTruncateTemplate(cfg, tgtConn), "table", table.FullName())
+	if _, err := tgtConn.ExecContext(ctx, sql); err != nil {
+		return g.Error(err, "could not apply the source TRUNCATE to %s", table.FullName())
+	}
+	g.Info("applied the source TRUNCATE to %s", table.FullName())
+	return nil
 }
 
 func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn database.Connection) (cnt uint64, err error) {

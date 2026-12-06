@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -193,5 +194,84 @@ func TestLogBufferSetupFilesLogsWithoutDeadlock(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("captured logs missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func saveTelMap(t *testing.T) {
+	orig := TelMapSnapshot()
+	t.Cleanup(func() {
+		TelMux.Lock()
+		TelMap = orig
+		TelMux.Unlock()
+	})
+}
+
+func TestTelMapSnapshotRace(t *testing.T) {
+	saveTelMap(t)
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				key := fmt.Sprintf("k%d_%d", id, n%10)
+				SetTelVal(key, n)
+				UnsetTelVal(key)
+				if n%20 == 0 {
+					ResetTelMap("begin_time", n)
+				}
+			}
+		}(i)
+	}
+
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = g.Marshal(TelMapSnapshot())
+				_ = GetTelVal("begin_time")
+			}
+		}()
+	}
+
+	time.Sleep(200 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+}
+
+func TestTelMapSnapshotIsCopy(t *testing.T) {
+	saveTelMap(t)
+	SetTelVal("copy_key", "old")
+	snap := TelMapSnapshot()
+	snap["copy_key"] = "changed"
+	if got := GetTelVal("copy_key"); got != "old" {
+		t.Fatalf("want old, got %v", got)
+	}
+
+	SetTelVal("new_key", 1)
+	if _, ok := snap["new_key"]; ok {
+		t.Fatal("snapshot must not see later writes")
+	}
+}
+
+func TestResetTelMap(t *testing.T) {
+	saveTelMap(t)
+	ResetTelMap("a", 1)
+	snap := TelMapSnapshot()
+	if len(snap) != 1 || snap["a"] != 1 {
+		t.Fatalf("want {a:1}, got %v", snap)
 	}
 }

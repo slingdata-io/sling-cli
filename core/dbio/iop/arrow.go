@@ -148,7 +148,7 @@ func NewArrowReader(reader io.Reader, selected []string) (a *ArrowReader, err er
 }
 
 func (a *ArrowReader) Columns() Columns {
-	if len(a.selectedColIndices) > 0 && len(a.selectedColIndices) < len(a.columns) {
+	if len(a.selectedColIndices) > 0 {
 		newCols := make(Columns, len(a.selectedColIndices))
 		for i, ci := range a.selectedColIndices {
 			newCols[i] = a.columns[ci]
