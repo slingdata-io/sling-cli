@@ -7,6 +7,7 @@ core:
   create_table: create table if not exists {table} ({col_types})
   replace: replace into {table} ({names}) values({values})
   truncate_table: delete from {table}
+  cdc_truncate: delete from {table}
   insert_option: ""
   modify_column: 'alter {column} type {type}'
   add_column_comment: COMMENT ON COLUMN {table}."{column}" IS {comment}

@@ -771,7 +771,7 @@ func replicationRun(cfgPath string, cfgOverwrite *sling.Config, selectStreams ..
 			g.Info("[%d / %d] running stream %s", counter, streamCnt, env.BlueString(cfg.StreamName))
 		}
 
-		env.TelMap = g.M("begin_time", time.Now().UnixMicro(), "run_mode", "replication") // reset map
+		env.ResetTelMap("begin_time", time.Now().UnixMicro(), "run_mode", "replication") // reset map
 		env.SetTelVal("replication_md5", replication.MD5())
 		err = runTask(cfg, &replication)
 		if err != nil {
@@ -849,7 +849,7 @@ func runPipeline(pipelineCfgPath string, overlay map[string]string) (err error) 
 			env.SetTelVal("error", getErrString(err))
 		} else {
 			// a step error that on_failure handled is not a pipeline error
-			delete(env.TelMap, "error")
+			env.UnsetTelVal("error")
 		}
 		env.SetTelVal("pipeline", g.Marshal(pipelineMap))
 

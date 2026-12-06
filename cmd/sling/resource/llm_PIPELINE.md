@@ -274,6 +274,22 @@ Executes a shell command.
 
 [Command Hook Documentation](https://docs.slingdata.io/concepts/hooks/command)
 
+### `python`
+
+Runs a Python script with its packages through uv. Use `script` or `code`, not both.
+
+```yaml
+- type: python
+  code: | # Or script: scripts/transform.py
+    import json, os
+    json.dump({"n": 3}, open(os.environ["SLING_OUTPUT_FILE"], "w"))
+  version: "3.12" # Optional (default: project setting, else 3.12)
+  packages: ["pandas>=2"] # Optional: PEP 508 requirement strings
+  id: count # JSON from SLING_OUTPUT_FILE in {state.count.output.n}
+```
+
+[Python Hook Documentation](https://docs.slingdata.io/concepts/hooks/python)
+
 ### `check`
 
 Evaluates a condition and fails the pipeline if the condition is not met.

@@ -1,4 +1,5 @@
 core:
+  cdc_truncate_soft: alter table {table} update _sling_synced_at = now64(6), _sling_synced_op = 'D' where coalesce(_sling_synced_op, '') != 'D' settings mutations_sync = 1
   drop_table: drop table if exists {table}
   drop_view: drop view if exists {view}
   drop_index: "select 'indexes not implemented for clickhouse'"

@@ -51,6 +51,7 @@ type TaskExecution struct {
 	ProcStatsStart g.ProcStats        `json:"-"` // process stats at beginning
 	cleanupFuncs   []func()
 	cleanedUp      bool
+	cdcTruncate    bool // WriteToDb empties the target table first
 }
 
 // ExecutionStatus is an execution status object
@@ -220,12 +221,11 @@ func (t *TaskExecution) setLogDetails() {
 func (t *TaskExecution) GetSourceTable(srcConn ...database.Connection) (sTable database.Table, err error) {
 	// Use connection's GetType() if available (allows ODBC/ADBC to use driver-specific SQL syntax)
 	// Otherwise fall back to configured connection type
-	dialectType := t.Config.SrcConn.Type
 	if len(srcConn) > 0 && srcConn[0] != nil {
-		dialectType = srcConn[0].GetType()
+		sTable, err = database.ParseConnTableName(t.Config.Source.Stream, srcConn[0])
+	} else {
+		sTable, err = database.ParseTableName(t.Config.Source.Stream, t.Config.SrcConn.Type)
 	}
-
-	sTable, err = database.ParseTableName(t.Config.Source.Stream, dialectType)
 	if err != nil {
 		err = g.Error(err, "Could not parse source stream text")
 	} else if !sTable.IsQuery() && sTable.Schema == "" {
@@ -349,8 +349,12 @@ func (t *TaskExecution) Df() *iop.Dataflow {
 	return t.df
 }
 
-// setDf sets the dataflow object
+// setDf sets the dataflow object. A nil df keeps the current one:
+// the callers set the read result before they check its error.
 func (t *TaskExecution) setDf(df *iop.Dataflow) {
+	if df == nil {
+		return
+	}
 	t.dfMu.Lock()
 	t.df = df
 	t.dfMu.Unlock()
