@@ -4796,6 +4796,31 @@
     - 'CDC truncate MySQL PASSED'
     - 'CDC truncate soft PASSED'
 
+# PR #865: Oracle TIMESTAMP(n) WITH [LOCAL] TIME ZONE keeps the instant in Postgres,
+# also into an existing timestamptz(3) target
+- id: 1048
+  name: 'Oracle timestamp with time zone to Postgres (PR #865)'
+  run: 'sling run -d -r tests/replications/r.164.oracle_timestamp_tz.yaml'
+  conns:
+    - oracle
+    - postgres
+  streams: 2
+  output_contains:
+    - 'oracle timestamp tz PASSED'
+    - 'execution succeeded'
+
+# JSON integers beyond 2^53 keep all digits (PR #871)
+- id: 1148
+  name: 'JSON big integers keep precision into PostgreSQL'
+  run: 'sling run -d -r tests/replications/r.165.json_big_int_precision.yaml'
+  streams: 1
+  rows: 3
+  output_contains:
+    - 'execution succeeded'
+    - '✓ JSON big int: 3 rows'
+    - '✓ JSON big int: exact values'
+    - '✓ JSON big int: column types'
+
 # https://github.com/slingdata-io/sling-cli/issues/854
 # A late value that does not fit the integer type of the first rows was written as 0.
 # The run must fail on the DuckDB path (Arrow IPC writer) and on the Go Parquet writer.

@@ -2,6 +2,7 @@ package iop
 
 import (
 	"encoding/xml"
+	"errors"
 	"io"
 	"math"
 	"strconv"
@@ -17,6 +18,7 @@ type xmlDecoder struct {
 	discovered bool
 	rootTag    string
 	recordTag  string
+	floatInts  bool // jmespath/jq: big integers become float64, as in JSON
 }
 
 func NewXMLDecoder(reader io.Reader) *xmlDecoder {
@@ -163,18 +165,34 @@ func (xd *xmlDecoder) parseRecord(start *xml.StartElement) (map[string]interface
 				continue // Empty element.
 			}
 
-			// Type conversion like mxj: try float64, then bool, else string.
-			// Text such as "Nan", "Inf" or "Infinity" (names, codes) and single
-			// letters such as "F" or "t" must stay strings, so only finite
-			// numbers and true/false literals are converted.
-			if f, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-				m[childKey] = f
-			} else if b, err := strconv.ParseBool(text); err == nil && len(text) > 1 {
-				m[childKey] = b
-			} else {
-				m[childKey] = text
-			}
+			m[childKey] = xd.parseValue(text)
 		}
 		// Ignore other tokens (e.g., comments).
 	}
+}
+
+// parseValue converts text like mxj: number, then bool, else string.
+// Text such as "Nan", "Inf" or single letters ("F", "t") stays a string.
+// Zero-prefixed codes ("02134") stay strings, with the CSV rule. Integers
+// beyond ±2^53 are int64, or strings if they do not fit int64 (as in JSON).
+func (xd *xmlDecoder) parseValue(text string) any {
+	if hasZeroPrefix(text) {
+		return text
+	}
+	if !xd.floatInts {
+		if i, err := strconv.ParseInt(text, 10, 64); err == nil {
+			if i > 1<<53 || i < -(1<<53) {
+				return i
+			}
+		} else if errors.Is(err, strconv.ErrRange) {
+			return text
+		}
+	}
+	if f, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return f
+	}
+	if b, err := strconv.ParseBool(text); err == nil && len(text) > 1 {
+		return b
+	}
+	return text
 }

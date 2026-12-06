@@ -456,6 +456,18 @@ func TestStreamProcessorCastThousands(t *testing.T) {
 	assert.Equal(t, "1.5", sp.CastVal(1, "1,5", decCol))
 }
 
+func TestStreamProcessorCastFractionToInt(t *testing.T) {
+	ds := NewDatastream(Columns{{Name: "n", Type: BigIntType, Position: 1}})
+	assert.Equal(t, int64(3), ds.Sp.CastVal(0, float64(3), &ds.Columns[0]))
+	assert.Equal(t, 2.5, ds.Sp.CastVal(0, 2.5, &ds.Columns[0]))
+	assert.Equal(t, DecimalType, ds.Columns[0].Type)
+
+	// a typed column keeps its type
+	ds = NewDatastream(Columns{{Name: "n", Type: BigIntType, Position: 1, Sourced: true}})
+	assert.Equal(t, int64(2), ds.Sp.CastVal(0, 2.5, &ds.Columns[0]))
+	assert.Equal(t, BigIntType, ds.Columns[0].Type)
+}
+
 func TestNormalizeNumberText(t *testing.T) {
 	tests := []struct{ in, out string }{
 		{"3000", "3000"},
