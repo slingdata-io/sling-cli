@@ -664,3 +664,30 @@ func TestNewExcelDatasetInvalidRowIndex(t *testing.T) {
 	_, err = NewExcelDataset(bytes.NewReader(rewrite(`<row r="3">`, `<row r="bad">`)), map[string]string{})
 	assert.Error(t, err)
 }
+
+func TestNewExcelDatasetReversedColumnRange(t *testing.T) {
+	f := excelize.NewFile()
+	t.Cleanup(func() { _ = f.Close() })
+	for row := 1; row <= 5; row++ {
+		cell, err := excelize.CoordinatesToCellName(1, row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := []interface{}{"a", "b", "c"}
+		if err := f.SetSheetRow("Sheet1", cell, &values); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf, err := f.WriteToBuffer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = NewExcelDataset(bytes.NewReader(buf.Bytes()), map[string]string{"sheet": "Sheet1!C1:A5"})
+	if err == nil {
+		t.Fatal("expected an error for a reversed column range, got nil")
+	}
+	if !strings.Contains(err.Error(), "reversed") {
+		t.Fatalf("expected a 'reversed' error, got: %v", err)
+	}
+}
