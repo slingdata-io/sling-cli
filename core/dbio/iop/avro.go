@@ -1,10 +1,12 @@
 package iop
 
 import (
+	"bytes"
 	"io"
 	"strings"
 
 	"github.com/flarco/g"
+	"github.com/flarco/g/json"
 	"github.com/jmespath/go-jmespath"
 	"github.com/linkedin/goavro/v2"
 	"github.com/samber/lo"
@@ -113,7 +115,17 @@ func (a *Avro) nextFunc(it *Iterator) bool {
 		return false
 	}
 
-	rec, err := g.JSONUnmarshalToMap(buf)
+	// decode numbers as json.Number so that longs beyond 2^53 are not rounded
+	// through float64, then normalize them as the JSON reader does
+	rec := map[string]any{}
+	dec := json.NewDecoder(bytes.NewReader(buf))
+	dec.UseNumber()
+	if err = dec.Decode(&rec); err == nil {
+		var norm any
+		if norm, err = normalizeNumbers(rec); err == nil {
+			rec = norm.(map[string]any)
+		}
+	}
 	if err != nil {
 		it.Context.CaptureErr(g.Error(err, "could not unmarshal Avro record"))
 		return false

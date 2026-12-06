@@ -50,3 +50,27 @@ func TestAvroScanEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestAvroLongKeepsPrecision(t *testing.T) {
+	var buf bytes.Buffer
+	writer, err := goavro.NewOCFWriter(goavro.OCFConfig{
+		W:      &buf,
+		Schema: `{"type":"record","name":"row","fields":[{"name":"id","type":"long"},{"name":"small","type":"long"},{"name":"score","type":"double"},{"name":"opt","type":["null","long"]}]}`,
+	})
+	require.NoError(t, err)
+	const big = int64(9007199254740993) // 2^53 + 1, not representable as float64
+	require.NoError(t, writer.Append([]any{map[string]any{"id": big, "small": int64(42), "score": 1.5, "opt": map[string]any{"long": big}}}))
+
+	avro, err := NewAvroStream(bytes.NewReader(buf.Bytes()), nil)
+	require.NoError(t, err)
+	ds := NewDatastream(avro.Columns())
+	defer ds.Close()
+	it := ds.NewIterator(ds.Columns, avro.nextFunc)
+
+	require.True(t, avro.nextFunc(it))
+	require.NoError(t, it.Context.Err())
+	require.Equal(t, big, it.Row[0])
+	require.Equal(t, float64(42), it.Row[1]) // small longs stay float64
+	require.Equal(t, 1.5, it.Row[2])
+	require.Equal(t, `{"long":9007199254740993}`, it.Row[3]) // nested union value
+}
