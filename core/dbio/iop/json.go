@@ -39,6 +39,8 @@ type jsonStream struct {
 	// an external producer via SetOrderedKeys (1-buffered, first-write-wins).
 	OrderedKeys   []string
 	orderedKeysCh chan []string
+
+	numbers *numberReader // nil when the decoder never uses json.Number
 }
 
 func NewJSONStream(ds *Datastream, decoder decoderLike, flatten int, jmespath string, jq string) *jsonStream {
@@ -156,20 +158,25 @@ func (js *jsonStream) NextFunc(it *Iterator) bool {
 		}
 		if js.HasMapPayload {
 			m := g.M()
-			if err = unmarshalUseNumber(raw, &m); err != nil {
+			if err = js.unmarshal(raw, &m); err != nil {
 				it.Context.CaptureErr(g.Error(err, "could not decode JSON body"))
 				return false
 			}
 			payload = m
 		} else {
-			if err = unmarshalUseNumber(raw, &payload); err != nil {
+			if err = js.unmarshal(raw, &payload); err != nil {
 				it.Context.CaptureErr(g.Error(err, "could not decode JSON body"))
 				return false
 			}
 		}
 	}
 
-	payload = normalizeJSONNumbers(payload, js.jmespath != "" || js.jq != "")
+	if js.numbers != nil && js.numbers.found {
+		if payload, err = normalizeNumbers(payload); err != nil {
+			it.Context.CaptureErr(g.Error(err, "could not decode JSON body"))
+			return false
+		}
+	}
 
 	if js.jmespath != "" {
 		payload, err = jmespath.Search(js.jmespath, payload)
@@ -582,33 +589,98 @@ func FirstObjectKeysInOrder(b []byte) ([]string, error) {
 	return keys, nil
 }
 
-func unmarshalUseNumber(b []byte, v any) error {
-	d := json.NewDecoder(bytes.NewReader(b))
+// numberReader watches the JSON input for a run of 16 or more integer
+// digits, because such an integer can be beyond 2^53. At the first run, it
+// sets UseNumber on the decoder. The decoder reads a full value before it
+// parses it, so the value with the run is parsed with UseNumber.
+type numberReader struct {
+	io.Reader
+	decoder  *json.Decoder
+	digits   int
+	fraction bool // the digits come after a '.'
+	found    bool
+}
+
+func (nr *numberReader) Read(p []byte) (n int, err error) {
+	n, err = nr.Reader.Read(p)
+	if nr.found {
+		return
+	}
+	for _, b := range p[:n] {
+		if b < '0' || b > '9' {
+			nr.digits = 0
+			nr.fraction = b == '.'
+			continue
+		}
+		if nr.fraction {
+			continue
+		}
+		if nr.digits++; nr.digits >= 16 {
+			nr.found = true
+			nr.decoder.UseNumber()
+			break
+		}
+	}
+	return
+}
+
+// newJSONStream returns a jsonStream that decodes reader. It keeps the
+// precision of integers beyond 2^53, except with jmespath or jq.
+func (ds *Datastream) newJSONStream(reader io.Reader) *jsonStream {
+	cfg := ds.Sp.Config
+	if cfg.Jmespath != "" || cfg.Jq != "" {
+		return NewJSONStream(ds, json.NewDecoder(reader), cfg.Flatten, cfg.Jmespath, cfg.Jq)
+	}
+	nr := &numberReader{Reader: reader}
+	nr.decoder = json.NewDecoder(nr)
+	js := NewJSONStream(ds, nr.decoder, cfg.Flatten, cfg.Jmespath, cfg.Jq)
+	js.numbers = nr
+	return js
+}
+
+// unmarshal decodes a raw value the same way as js.decoder.
+func (js *jsonStream) unmarshal(raw []byte, v any) error {
+	if js.numbers == nil || !js.numbers.found {
+		return json.Unmarshal(raw, v)
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
 	return d.Decode(v)
 }
 
-func normalizeJSONNumbers(v any, floatOnly bool) any {
+// normalizeNumbers changes each json.Number in v to a float64, as a decode
+// without UseNumber does. An integer beyond ±2^53 stays exact: an int64, or
+// the digit text when it does not fit an int64.
+func normalizeNumbers(v any) (any, error) {
+	var err error
 	switch t := v.(type) {
 	case json.Number:
 		s := string(t)
-		if !floatOnly && !strings.ContainsAny(s, ".eE") {
-			if i, err := t.Int64(); err == nil && (i > 1<<53 || i < -(1<<53)) {
-				return i
-			} else if err != nil {
-				return s
+		if !strings.ContainsAny(s, ".eE") {
+			i, err := t.Int64()
+			if err != nil {
+				return s, nil
+			} else if i > 1<<53 || i < -(1<<53) {
+				return i, nil
 			}
 		}
-		f, _ := t.Float64()
-		return f
+		f, err := t.Float64()
+		if err != nil {
+			return nil, g.Error("cannot unmarshal number %s into Go value of type float64", s)
+		}
+		return f, nil
 	case map[string]any:
 		for k, e := range t {
-			t[k] = normalizeJSONNumbers(e, floatOnly)
+			if t[k], err = normalizeNumbers(e); err != nil {
+				return nil, err
+			}
 		}
 	case []any:
 		for i, e := range t {
-			t[i] = normalizeJSONNumbers(e, floatOnly)
+			if t[i], err = normalizeNumbers(e); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return v
+	return v, nil
 }
