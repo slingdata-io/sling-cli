@@ -62,7 +62,8 @@ func TestXMLDecoderZeroPrefixAndLargeIntsStayStrings(t *testing.T) {
 
 func TestXMLDecoderParseValue(t *testing.T) {
 	cases := map[string]any{
-		"02134": "02134", "007": "007", "-007": "-007", "+007": "+007", "00.5": "00.5",
+		"02134": "02134", "007": "007", "00.5": "00.5",
+		"-007": -7.0, "+007": 7.0, // signed values are numbers, as in CSV
 		"0e5": "0e5", "0x1Fp0": "0x1Fp0", // hasZeroPrefix keeps these as text too
 		"0": 0.0, "-0": 0.0, "+0": 0.0, "0.5": 0.5, "-0.5": -0.5, "0.": 0.0, "42": 42.0, "+5": 5.0,
 		"9007199254740992": 9007199254740992.0, "-9007199254740992": -9007199254740992.0, // ±2^53 is exact

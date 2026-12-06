@@ -173,10 +173,10 @@ func (xd *xmlDecoder) parseRecord(start *xml.StartElement) (map[string]interface
 
 // parseValue converts text like mxj: number, then bool, else string.
 // Text such as "Nan", "Inf" or single letters ("F", "t") stays a string.
-// Zero-prefixed codes ("02134", "-007") stay strings. Integers beyond ±2^53
-// are int64, or strings if they do not fit int64 (same as the JSON reader).
+// Zero-prefixed codes ("02134") stay strings, with the CSV rule. Integers
+// beyond ±2^53 are int64, or strings if they do not fit int64 (as in JSON).
 func (xd *xmlDecoder) parseValue(text string) any {
-	if hasZeroPrefix(strings.TrimLeft(text, "+-")) {
+	if hasZeroPrefix(text) {
 		return text
 	}
 	if !xd.floatInts {
