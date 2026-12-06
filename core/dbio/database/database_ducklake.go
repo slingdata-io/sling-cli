@@ -64,6 +64,10 @@ func (conn *DuckLakeConn) Init() error {
 		conn.duck.SetProp("duckdb_version", iop.DuckDbVersionDuckLake)
 	}
 
+	if err := conn.initExtensions(); err != nil {
+		return err
+	}
+
 	instance := Connection(conn)
 	conn.BaseConn.instance = &instance
 

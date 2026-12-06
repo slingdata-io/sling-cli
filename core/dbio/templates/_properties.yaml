@@ -684,6 +684,10 @@ duckdb:
       type: text
       description: 'Storage version for new database files, for example v1.5.6. Needs DuckDB 2.0 or later.'
       examples: ['v1.5.6', 'latest']
+    extensions:
+      type: text
+      description: 'DuckDB extensions to install and load in each session: a list or comma-separated names. Use `<name> from community` for a community extension.'
+      examples: ['spatial', 'spatial, h3 from community']
 
 motherduck:
   title: 'MotherDuck'
@@ -710,6 +714,10 @@ motherduck:
       type: text
       description: 'Default schema name'
       examples: ['main', 'staging']
+    extensions:
+      type: text
+      description: 'DuckDB extensions to install and load in each session: a list or comma-separated names. Use `<name> from community` for a community extension.'
+      examples: ['spatial', 'spatial, h3 from community']
 
 sqlite:
   title: 'SQLite'
@@ -1337,6 +1345,10 @@ ducklake:
       type: text
       description: 'Data format'
       examples: ['parquet', 'delta', 'iceberg']
+    extensions:
+      type: text
+      description: 'DuckDB extensions to install and load in each session: a list or comma-separated names. Use `<name> from community` for a community extension.'
+      examples: ['spatial', 'spatial, h3 from community']
 
 lancedb:
   title: 'LanceDB'

@@ -823,6 +823,45 @@ func TestDuckDbHttpTimeout(t *testing.T) {
 	})
 }
 
+// The 'extensions' connection property (#866) accepts a list or a comma-separated
+// string, and rejects a name that is not a plain identifier.
+func TestDuckDbParseExtensions(t *testing.T) {
+	valid := []struct {
+		value string
+		want  []string
+	}{
+		{"", nil},
+		{"spatial", []string{"spatial"}},
+		{"spatial, h3 FROM Community ,", []string{"spatial", "h3 from community"}},
+		{`["Spatial", "h3   from community", "spatial"]`, []string{"spatial", "h3 from community"}},
+		{"[]", nil},
+	}
+	for _, tt := range valid {
+		got, err := ParseDuckDbExtensions(tt.value)
+		require.NoError(t, err, tt.value)
+		assert.Equal(t, tt.want, got, tt.value)
+	}
+
+	invalid := []string{
+		"spatial; select 1",
+		"h3 from core_nightly",
+		"'h3'",
+		"my-ext",
+		"/tmp/ext.duckdb_extension",
+		`["spatial", "x from community; drop table t"]`,
+		`["spatial"`,
+	}
+	for _, value := range invalid {
+		_, err := ParseDuckDbExtensions(value)
+		require.Error(t, err, value)
+		assert.Contains(t, err.Error(), "'extensions' property", value)
+	}
+
+	assert.Equal(t, "INSTALL h3 from community; LOAD h3;", DuckDbExtensionSQL("h3 from community"))
+	t.Setenv("DUCKDB_USE_INSTALLED_EXTENSIONS", "true")
+	assert.Equal(t, "LOAD spatial;", DuckDbExtensionSQL("spatial"))
+}
+
 // The session time zone must be UTC, not the local OS zone. Otherwise a
 // TIMESTAMPTZ to TIMESTAMP cast (read_arrow into a timestamp column) shifts values.
 func TestDuckDbSessionTimeZone(t *testing.T) {

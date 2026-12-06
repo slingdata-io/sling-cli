@@ -1475,3 +1475,35 @@
   output_contains:
     - 'support mutations'
     - 'chk:2'
+
+# DuckDB `extensions` connection property (#866). The model uses a core extension
+# (spatial, no autoload) and a community extension (h3). It runs with no CLI Pro token.
+- id: 128
+  name: 'sling build duckdb model uses the extensions connection property'
+  group: build
+  env:
+    DUCK_NOEXT: '{type: duckdb, instance: "temp/duckdb_extensions/noext.duckdb"}'
+    DUCK_EXT: '{type: duckdb, instance: "temp/duckdb_extensions/ext.duckdb", extensions: [spatial, "h3 from community"]}'
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+  run: |
+    rm -rf temp/duckdb_extensions && mkdir -p temp/duckdb_extensions
+    sling build run tests/build/duckdb_extensions_project --target DUCK_NOEXT --full-refresh || echo 'no extensions failed'
+    sling build run tests/build/duckdb_extensions_project --target DUCK_EXT --full-refresh
+    sling conns exec DUCK_EXT "select point_wkt || '|' || h3_cell as c from staging.stg_geo_cells"
+    rm -rf temp/duckdb_extensions
+  output_contains:
+    - 'it exists in the spatial extension'
+    - 'no extensions failed'
+    - 'Build Completed'
+    - 'POINT (1 2)|617700169970876415'
+
+- id: 129
+  name: 'sling build duckdb rejects an unsafe extension name'
+  group: build
+  err: true
+  env:
+    DUCK_BAD_EXT: '{type: duckdb, instance: "temp/duckdb_extensions_bad/bad.duckdb", extensions: "spatial, h3 from community; select 1"}'
+  run: 'sling build run tests/build/duckdb_extensions_project --target DUCK_BAD_EXT --full-refresh'
+  output_contains:
+    - 'invalid duckdb extension name in the ''extensions'' property: "h3 from community; select 1"'

@@ -1,0 +1,43 @@
+# DuckDB `extensions` connection property (#866). spatial is a core extension that
+# does not autoload, h3 is a community extension. Both load for a replication
+# source, and over ADBC (use_adbc). The suite entry defines the connections.
+
+steps:
+  - type: replication
+    id: geo
+    on_failure: abort
+    replication:
+      source: DUCK_EXT_136
+      target: DUCK_TGT_136
+      defaults:
+        mode: full-refresh
+      streams:
+        geo_cells:
+          sql: |
+            select 1 as id,
+              ST_AsText(ST_Point(1, 2)) as point_wkt,
+              h3_latlng_to_cell(37.77, -122.41, 9)::varchar as h3_cell
+          object: main.geo_cells_136
+
+  - type: query
+    connection: DUCK_TGT_136
+    query: select point_wkt, h3_cell from main.geo_cells_136
+    into: tgt
+
+  - type: check
+    check: store.tgt[0].point_wkt == "POINT (1 2)" && store.tgt[0].h3_cell == "617700169970876415"
+    failure_message: 'replication with duckdb extensions returned {store.tgt}'
+
+  - type: query
+    connection: DUCK_ADBC_136
+    query: |
+      select ST_AsText(ST_Point(3, 4)) as point_wkt,
+        h3_latlng_to_cell(37.77, -122.41, 9)::varchar as h3_cell
+    into: adbc
+
+  - type: check
+    check: store.adbc[0].point_wkt == "POINT (3 4)" && store.adbc[0].h3_cell == "617700169970876415"
+    failure_message: 'ADBC with duckdb extensions returned {store.adbc}'
+
+  - type: log
+    message: 'duckdb extensions PASSED'

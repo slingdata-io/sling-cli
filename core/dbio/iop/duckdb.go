@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -272,7 +273,7 @@ func (duck *DuckDb) SessionFormat() (format dbio.FileType, err error) {
 	}
 
 	duck.arrowOnce.Do(func() {
-		_, duck.arrowLoadErr = duck.Exec(duckExtensionSQL(duckArrowExtension) + env.NoDebugKey)
+		_, duck.arrowLoadErr = duck.Exec(DuckDbExtensionSQL(duckArrowExtension) + env.NoDebugKey)
 		if duck.arrowLoadErr != nil {
 			if !explicit {
 				g.Warn("duckdb could not load the arrow extension, using csv to move data (set copy_format: csv to skip this check): %s", duck.arrowLoadErr)
@@ -701,7 +702,7 @@ func (duck *DuckDb) AddSessionSQL(sql string) {
 // getLoadExtensionSQL generates SQL statements to load extensions
 func (duck *DuckDb) getLoadExtensionSQL() (sql string) {
 	for _, extension := range duck.extensions {
-		sql += duckExtensionSQL(extension)
+		sql += DuckDbExtensionSQL(extension)
 	}
 	return
 }
@@ -709,8 +710,42 @@ func (duck *DuckDb) getLoadExtensionSQL() (sql string) {
 // duckArrowExtension gives the ARROWS copy format and the arrow stream reader.
 const duckArrowExtension = "arrow from community"
 
-// duckExtensionSQL installs and loads an extension.
-func duckExtensionSQL(extension string) string {
+// duckExtensionNameRegex allows a plain name (no SQL), optionally from the community repository.
+var duckExtensionNameRegex = regexp.MustCompile(`(?i)^([a-z0-9_]+)(\s+from\s+community)?$`)
+
+// ParseDuckDbExtensions parses the `extensions` connection property: a JSON/YAML
+// list or a comma-separated string. A community extension is "<name> from community".
+func ParseDuckDbExtensions(value string) (extensions []string, err error) {
+	value = strings.TrimSpace(value)
+	items := strings.Split(value, ",")
+	if strings.HasPrefix(value, "[") {
+		if err = g.Unmarshal(value, &items); err != nil {
+			return nil, g.Error(err, "could not parse the 'extensions' property as a list: %s", value)
+		}
+	}
+
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		match := duckExtensionNameRegex.FindStringSubmatch(item)
+		if match == nil {
+			return nil, g.Error("invalid duckdb extension name in the 'extensions' property: %q (use a name such as \"spatial\" or \"h3 from community\")", item)
+		}
+		extension := strings.ToLower(match[1])
+		if match[2] != "" {
+			extension += " from community"
+		}
+		if !lo.Contains(extensions, extension) {
+			extensions = append(extensions, extension)
+		}
+	}
+	return extensions, nil
+}
+
+// DuckDbExtensionSQL installs and loads an extension.
+func DuckDbExtensionSQL(extension string) string {
 	name := strings.TrimSpace(strings.TrimSuffix(extension, "from community"))
 	if cast.ToBool(os.Getenv("DUCKDB_USE_INSTALLED_EXTENSIONS")) {
 		return fmt.Sprintf("LOAD %s;", name)

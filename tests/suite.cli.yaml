@@ -4852,3 +4852,23 @@
     - 'postgres bytea to oracle blob PASSED'
   output_does_not_contain:
     - 'ORA-01465'
+
+# DuckDB `extensions` connection property (#866): a core and a community extension
+# load for a replication source and over ADBC. An unsafe name fails before any SQL runs.
+- id: 1151
+  name: 'DuckDB extensions property loads core and community extensions'
+  group: duckdb
+  env:
+    DUCK_EXT_136: '{type: duckdb, instance: "temp/sling_1151/src.duckdb", extensions: [spatial, "h3 from community"]}'
+    DUCK_TGT_136: '{type: duckdb, instance: "temp/sling_1151/tgt.duckdb"}'
+    DUCK_ADBC_136: '{type: duckdb, instance: "temp/sling_1151/adbc.duckdb", use_adbc: true, extensions: "spatial, h3 from community"}'
+    DUCK_BAD_136: '{type: duckdb, instance: "temp/sling_1151/bad.duckdb", extensions: ["spatial; select 1"]}'
+  run: |
+    rm -rf temp/sling_1151 && mkdir -p temp/sling_1151
+    sling run -d -p tests/pipelines/p.136.duckdb_extensions.yaml
+    sling conns exec DUCK_BAD_136 "select 1" || echo 'invalid extension name failed'
+    rm -rf temp/sling_1151
+  output_contains:
+    - 'duckdb extensions PASSED'
+    - 'invalid duckdb extension name in the ''extensions'' property: "spatial; select 1"'
+    - 'invalid extension name failed'

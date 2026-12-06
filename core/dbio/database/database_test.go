@@ -4511,6 +4511,51 @@ func TestDuckDbConnQuackVersionGate(t *testing.T) {
 	assert.Contains(t, err.Error(), "quack connections need DuckDB 2.0 or later (duckdb_version is 1.5.5)")
 }
 
+// The 'extensions' property loads core and community extensions (#866).
+func TestDuckDbConnExtensions(t *testing.T) {
+	t.Run("invalid name", func(t *testing.T) {
+		_, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "x.duckdb"), `extensions=["spatial; select 1"]`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `invalid duckdb extension name in the 'extensions' property: "spatial; select 1"`)
+
+		_, err = NewConn("ducklake://", "catalog_conn_string="+filepath.Join(t.TempDir(), "c.ducklake"), "extensions=h3 from core")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `"h3 from core"`)
+	})
+
+	t.Run("loads in each session", func(t *testing.T) {
+		conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "ext.duckdb"), "extensions=spatial, h3 from community")
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.Connect())
+
+		sql := "select ST_AsText(ST_Point(1, 2)) as p, h3_latlng_to_cell(37.77, -122.41, 9)::varchar as c"
+		check := func(data iop.Dataset, err error) {
+			require.NoError(t, err)
+			require.Len(t, data.Rows, 1)
+			assert.Equal(t, "POINT (1 2)", cast.ToString(data.Rows[0][0]))
+			assert.Equal(t, "617700169970876415", cast.ToString(data.Rows[0][1]))
+		}
+		check(conn.Query(sql))
+
+		// a new sidecar session loads the extensions again
+		duck := conn.(*DuckDbConn).DuckDb()
+		require.NoError(t, duck.Close())
+		check(duck.Query(sql))
+	})
+
+	t.Run("load error names the property", func(t *testing.T) {
+		conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "bad.duckdb"), "extensions=no_such_ext_866")
+		require.NoError(t, err)
+		defer conn.Close()
+		t.Setenv("DUCKDB_USE_INSTALLED_EXTENSIONS", "true") // no download
+		err = conn.Connect()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "could not load duckdb extension 'no_such_ext_866' from the 'extensions' property")
+		assert.Contains(t, err.Error(), "no_such_ext_866")
+	})
+}
+
 // startQuackServer starts a DuckDB 2.0 Quack server on a free local port. It
 // returns the instance URI. The server stops at the end of the test.
 func startQuackServer(t *testing.T, token string) string {
