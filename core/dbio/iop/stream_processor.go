@@ -803,7 +803,8 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 			return sVal
 		}
 
-		if looksLikeJson(sVal) {
+		// binary bytes can start and end with `"`, `{` or `[`
+		if col.Type != BinaryType && looksLikeJson(sVal) {
 			cs.JsonCnt++
 			sp.rowChecksum[i] = uint64(len(strings.ReplaceAll(sVal, " ", "")))
 			cs.TotalCnt++

@@ -1,0 +1,138 @@
+# Postgres bytea to Oracle BLOB, with direct insert and with sqlldr (use_bulk).
+# Oracle had no "varbinary" type, so the table DDL failed.
+# Values that start and end with `"`, `{` or `[` were bound as strings (ORA-01465).
+# A second replication reads the BLOBs back to Postgres to compare all bytes.
+
+steps:
+  - connection: POSTGRES
+    query: |
+      drop table if exists public.test_bytea_blob_src;
+      drop table if exists public.test_bytea_blob_back_direct;
+      drop table if exists public.test_bytea_blob_back_bulk;
+      create table public.test_bytea_blob_src (id integer primary key, payload bytea);
+      insert into public.test_bytea_blob_src
+      select g, case
+        when g % 10 = 0 then null
+        when g = 1 then '\x22'::bytea || decode(md5(g::text), 'hex') || '\x22'::bytea
+        when g = 2 then '\x7b'::bytea || decode(md5(g::text), 'hex') || '\x7d'::bytea
+        when g = 3 then '\x5b'::bytea || decode(md5(g::text), 'hex') || '\x5d'::bytea
+        when g = 4 then '\x22227b7d'::bytea
+        when g = 5 then decode(repeat(md5(g::text), 313), 'hex')
+        when g = 6 then decode(repeat('00ff0a2c22' || md5(g::text), 1905), 'hex')
+        else decode('00ff0a0d2c22' || md5(g::text), 'hex')
+      end
+      from generate_series(1, 1200) g;
+
+  - connection: ORACLE
+    query: |
+      BEGIN
+        FOR t IN (SELECT table_name FROM all_tables WHERE owner = 'ORACLE'
+                  AND table_name IN ('TEST_BYTEA_BLOB_DIRECT', 'TEST_BYTEA_BLOB_BULK')) LOOP
+          EXECUTE IMMEDIATE 'DROP TABLE ORACLE.' || t.table_name || ' PURGE';
+        END LOOP;
+      END;
+
+  - type: replication
+    id: to_oracle
+    on_failure: abort
+    replication:
+      source: POSTGRES
+      target: ORACLE
+      defaults:
+        mode: full-refresh
+      streams:
+        public.test_bytea_blob_src:
+          object: ORACLE.TEST_BYTEA_BLOB_DIRECT
+          target_options:
+            use_bulk: false
+        test_bytea_blob_bulk:
+          sql: select * from public.test_bytea_blob_src
+          object: ORACLE.TEST_BYTEA_BLOB_BULK
+          target_options:
+            use_bulk: true
+
+  - connection: ORACLE
+    query: |
+      SELECT
+        (SELECT data_type FROM all_tab_columns WHERE owner = 'ORACLE'
+          AND table_name = 'TEST_BYTEA_BLOB_DIRECT' AND column_name = 'PAYLOAD') AS direct_type,
+        (SELECT data_type FROM all_tab_columns WHERE owner = 'ORACLE'
+          AND table_name = 'TEST_BYTEA_BLOB_BULK' AND column_name = 'PAYLOAD') AS bulk_type,
+        (SELECT COUNT(*) FROM ORACLE.TEST_BYTEA_BLOB_DIRECT) AS direct_cnt,
+        (SELECT COUNT(*) FROM ORACLE.TEST_BYTEA_BLOB_BULK) AS bulk_cnt,
+        (SELECT SUM(dbms_lob.getlength(payload)) FROM ORACLE.TEST_BYTEA_BLOB_DIRECT) AS direct_len,
+        (SELECT SUM(dbms_lob.getlength(payload)) FROM ORACLE.TEST_BYTEA_BLOB_BULK) AS bulk_len,
+        (SELECT rawtohex(dbms_lob.substr(payload, 2000, 1)) FROM ORACLE.TEST_BYTEA_BLOB_DIRECT WHERE id = 4) AS direct_hex_4,
+        (SELECT rawtohex(dbms_lob.substr(payload, 2000, 1)) FROM ORACLE.TEST_BYTEA_BLOB_BULK WHERE id = 4) AS bulk_hex_4
+      FROM dual
+    into: ora
+
+  - type: log
+    message: 'oracle => {store.ora}'
+
+  - type: check
+    check: store.ora[0].direct_type == "BLOB" && store.ora[0].bulk_type == "BLOB"
+    failure_message: 'payload is not a BLOB: {store.ora}'
+  - type: check
+    check: int_parse(store.ora[0].direct_cnt) == 1200 && int_parse(store.ora[0].bulk_cnt) == 1200
+    failure_message: 'wrong row count: {store.ora}'
+  - type: check
+    check: int_parse(store.ora[0].direct_len) == 68699 && int_parse(store.ora[0].bulk_len) == 68699
+    failure_message: 'wrong total BLOB length: {store.ora}'
+  - type: check
+    check: store.ora[0].direct_hex_4 == "22227B7D" && store.ora[0].bulk_hex_4 == "22227B7D"
+    failure_message: 'wrong bytes for id 4: {store.ora}'
+
+  - type: replication
+    id: read_back
+    on_failure: abort
+    replication:
+      source: ORACLE
+      target: POSTGRES
+      defaults:
+        mode: full-refresh
+      streams:
+        ORACLE.TEST_BYTEA_BLOB_DIRECT:
+          object: public.test_bytea_blob_back_direct
+        ORACLE.TEST_BYTEA_BLOB_BULK:
+          object: public.test_bytea_blob_back_bulk
+
+  # rows with bytes that changed on the way to Oracle and back
+  - connection: POSTGRES
+    query: |
+      select
+        (select count(*) from public.test_bytea_blob_back_direct) as direct_cnt,
+        (select count(*) from public.test_bytea_blob_back_bulk) as bulk_cnt,
+        (select count(*) from public.test_bytea_blob_src s
+          left join public.test_bytea_blob_back_direct b on b.id = s.id
+          where b.payload is distinct from s.payload) as direct_bad,
+        (select count(*) from public.test_bytea_blob_src s
+          left join public.test_bytea_blob_back_bulk b on b.id = s.id
+          where b.payload is distinct from s.payload) as bulk_bad
+    into: back
+
+  - type: log
+    message: 'round trip => {store.back}'
+
+  - type: check
+    check: int_parse(store.back[0].direct_cnt) == 1200 && int_parse(store.back[0].bulk_cnt) == 1200
+    failure_message: 'wrong read-back row count: {store.back}'
+  - type: check
+    check: int_parse(store.back[0].direct_bad) == 0 && int_parse(store.back[0].bulk_bad) == 0
+    failure_message: 'bytes changed: {store.back}'
+
+  - type: log
+    message: 'postgres bytea to oracle blob PASSED'
+
+  - connection: ORACLE
+    query: |
+      BEGIN
+        EXECUTE IMMEDIATE 'DROP TABLE ORACLE.TEST_BYTEA_BLOB_DIRECT PURGE';
+        EXECUTE IMMEDIATE 'DROP TABLE ORACLE.TEST_BYTEA_BLOB_BULK PURGE';
+      END;
+
+  - connection: POSTGRES
+    query: |
+      drop table if exists public.test_bytea_blob_src;
+      drop table if exists public.test_bytea_blob_back_direct;
+      drop table if exists public.test_bytea_blob_back_bulk;

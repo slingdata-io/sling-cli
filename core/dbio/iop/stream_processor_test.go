@@ -468,6 +468,26 @@ func TestStreamProcessorCastFractionToInt(t *testing.T) {
 	assert.Equal(t, BigIntType, ds.Columns[0].Type)
 }
 
+// Binary bytes that look like JSON must stay []byte. A string makes Oracle
+// read the BLOB value as hex (ORA-01465).
+func TestStreamProcessorCastBinaryLikeJson(t *testing.T) {
+	ds := NewDatastream(Columns{{Name: "b", Type: BinaryType, Position: 1, Sourced: true}})
+	for _, val := range [][]byte{
+		{'"', 0x00, 0xff, '"'},
+		{'{', 0x0a, '}'},
+		{'[', 0x2c, ']'},
+		[]byte(`{"a":1}`),
+		{0x00, 0xff},
+	} {
+		assert.Equal(t, val, ds.Sp.CastVal(0, val, &ds.Columns[0]))
+	}
+	assert.Equal(t, BinaryType, ds.Columns[0].Type)
+
+	// a string column keeps the JSON text as a string
+	ds = NewDatastream(Columns{{Name: "s", Type: StringType, Position: 1, Sourced: true}})
+	assert.Equal(t, `{"a":1}`, ds.Sp.CastVal(0, []byte(`{"a":1}`), &ds.Columns[0]))
+}
+
 func TestNormalizeNumberText(t *testing.T) {
 	tests := []struct{ in, out string }{
 		{"3000", "3000"},

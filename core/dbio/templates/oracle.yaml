@@ -530,7 +530,7 @@ native_type_map:
 
 general_type_map:
   bigint: "number(19)"
-  binary: "varbinary()"
+  binary: blob
   bool: "varchar(5)"
   date: date
   datetime: "timestamp(9)"

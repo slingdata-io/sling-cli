@@ -4839,3 +4839,16 @@
     - 'go writer path failed'
     - 'value 2.5 of column qty does not fit int64. Set a wider type for the column, for example with `columns: {qty: decimal}`'
     - '2000,2.500000,19.990000'
+
+# Postgres bytea to Oracle BLOB, direct insert and use_bulk (sqlldr falls back to insert).
+# The DDL used "varbinary", and values that look like JSON were bound as strings (ORA-01465).
+- id: 1149
+  name: 'Postgres bytea to Oracle BLOB keeps all bytes'
+  run: 'sling run -d -p tests/pipelines/p.134.postgres_bytea_oracle_blob.yaml'
+  conns:
+    - oracle
+    - postgres
+  output_contains:
+    - 'postgres bytea to oracle blob PASSED'
+  output_does_not_contain:
+    - 'ORA-01465'
