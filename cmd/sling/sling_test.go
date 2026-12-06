@@ -944,9 +944,6 @@ func runOneTask(t *testing.T, ctx context.Context, file g.FileItem, connType dbi
 				if correctType == iop.BoolType {
 					correctType = iop.StringType // oracle doesn't have bool
 				}
-				if correctType == iop.TimestampzType {
-					correctType = iop.TimestampType // oracle uses timestampz
-				}
 				if correctType == iop.JsonType {
 					correctType = iop.TextType // oracle uses clob for json
 				}
@@ -1002,10 +999,6 @@ func runOneTask(t *testing.T, ctx context.Context, file g.FileItem, connType dbi
 			case srcType == dbio.TypeDbBigQuery && tgtType == dbio.TypeDbPostgres:
 				if correctType == iop.TimestampzType {
 					correctType = iop.TimestampType // bigquery doesn't have timestampz
-				}
-			case tgtType == dbio.TypeDbTrino:
-				if correctType == iop.TimestampzType {
-					correctType = iop.TimestampType // trino doesn't have timestampz
 				}
 			case tgtType == dbio.TypeDbClickhouse:
 				if correctType == iop.TimestampType || correctType == iop.TimestampzType {
@@ -1081,9 +1074,6 @@ func runOneTask(t *testing.T, ctx context.Context, file g.FileItem, connType dbi
 					correctType = iop.TextType // we're using text for json in databricks
 				}
 			case tgtType == dbio.TypeDbExasol:
-				if correctType == iop.TimestampzType {
-					correctType = iop.TimestampType // exasol uses timestamp
-				}
 				if correctType == iop.JsonType {
 					correctType = iop.StringType // we're using string for json in exasol
 				}
