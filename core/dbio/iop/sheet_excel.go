@@ -189,8 +189,33 @@ func (xls *Excel) readRows(sheet string) ([][]string, error) {
 	}
 	defer restore()
 
-	rows, err := xls.File.GetRows(sheet)
+	// excelize's GetRows discards the error of Columns, so a malformed row
+	// silently truncates the sheet. Iterate to propagate it. Interior blank
+	// rows are kept and trailing ones dropped, as GetRows does.
+	iter, err := xls.File.Rows(sheet)
 	if err != nil {
+		return nil, g.Error(err, "could not get rows for sheet %s", sheet)
+	}
+	var rows, blanks [][]string
+	for iter.Next() {
+		row, err := iter.Columns()
+		if err != nil {
+			iter.Close()
+			return nil, g.Error(err, "could not get rows for sheet %s", sheet)
+		}
+		if len(row) == 0 {
+			blanks = append(blanks, nil)
+			continue
+		}
+		rows = append(rows, blanks...)
+		blanks = blanks[:0]
+		rows = append(rows, row)
+	}
+	if err := iter.Error(); err != nil {
+		iter.Close()
+		return nil, g.Error(err, "could not get rows for sheet %s", sheet)
+	}
+	if err := iter.Close(); err != nil {
 		return nil, g.Error(err, "could not get rows for sheet %s", sheet)
 	}
 	return rows, nil
