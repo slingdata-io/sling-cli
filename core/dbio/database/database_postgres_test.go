@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
 	"github.com/stretchr/testify/assert"
@@ -84,6 +85,88 @@ func TestOpenPgxTunnelVerifyFull(t *testing.T) {
 			} else {
 				assert.Error(t, res.err, "client must reject a certificate without the 127.0.0.1 IP SAN")
 			}
+		})
+	}
+}
+
+// TestOpenPgxOneRoundTrip checks that the first query batch has a Bind before the
+// Sync, so a pooler in transaction mode cannot split the unnamed statement.
+func TestOpenPgxOneRoundTrip(t *testing.T) {
+	// firstBatch serves one connection and records the messages up to the first Sync
+	firstBatch := func(ln net.Listener) (msgs []pgproto3.FrontendMessage) {
+		c, err := ln.Accept()
+		if err != nil {
+			return nil
+		}
+		defer c.Close()
+
+		be := pgproto3.NewBackend(c, c)
+		if _, err = be.ReceiveStartupMessage(); err != nil {
+			return nil
+		}
+		be.Send(&pgproto3.AuthenticationOk{})
+		be.Send(&pgproto3.ParameterStatus{Name: "TimeZone", Value: "UTC"})
+		be.Send(&pgproto3.BackendKeyData{ProcessID: 1, SecretKey: []byte{0, 0, 0, 1}})
+		be.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+		if err = be.Flush(); err != nil {
+			return nil
+		}
+
+		for {
+			msg, err := be.Receive()
+			if err != nil {
+				return msgs
+			}
+			msgs = append(msgs, msg)
+			if _, ok := msg.(*pgproto3.Sync); ok {
+				return msgs
+			}
+		}
+	}
+
+	hasBind := func(msgs []pgproto3.FrontendMessage) bool {
+		for _, m := range msgs {
+			if _, ok := m.(*pgproto3.Bind); ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, tt := range []struct {
+		name     string
+		query    string
+		wantBind bool
+	}{
+		{"default", "", true},
+		{"url override describe_exec", "&default_query_exec_mode=describe_exec", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer ln.Close()
+
+			done := make(chan []pgproto3.FrontendMessage, 1)
+			go func() { done <- firstBatch(ln) }()
+
+			connURL := "postgresql://u:p@" + ln.Addr().String() + "/db?sslmode=disable&connect_timeout=5" + tt.query
+			db, err := openPgx(connURL, "")
+			require.NoError(t, err)
+			defer db.Close()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if rows, err := db.QueryContext(ctx, "select $1::int", 1); err == nil {
+				rows.Close()
+			}
+
+			msgs := <-done
+			require.NotEmpty(t, msgs)
+			names := make([]string, len(msgs))
+			for i, m := range msgs {
+				names[i] = fmt.Sprintf("%T", m)
+			}
+			assert.Equal(t, tt.wantBind, hasBind(msgs), "messages before Sync: %v", names)
 		})
 	}
 }

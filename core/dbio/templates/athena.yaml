@@ -1,4 +1,6 @@
 core:
+  cdc_truncate: null
+  cdc_truncate_soft: null
   create_table: |
     create table {table} (
       {col_types}

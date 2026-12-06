@@ -105,7 +105,7 @@ func NewParquetArrowReader(reader *os.File, selected []string) (p *ParquetArrowR
 }
 
 func (p *ParquetArrowReader) Columns() Columns {
-	if len(p.selectedColIndices) > 0 && len(p.selectedColIndices) < len(p.columns) {
+	if len(p.selectedColIndices) > 0 {
 		newCols := make(Columns, len(p.selectedColIndices))
 		for i, ci := range p.selectedColIndices {
 			newCols[i] = p.columns[ci]

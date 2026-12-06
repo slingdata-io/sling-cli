@@ -8,6 +8,7 @@ core:
   create_index_full: create {unique} index if not exists {index} on {table} ({cols}) {where}
   replace: replace into {table} ({names}) values({values})
   truncate_table: delete from {table}
+  cdc_truncate: delete from {table}
   insert_option: ""
 
   # SQLite supports all 4 merge strategies

@@ -538,7 +538,7 @@ The full `Job` JSON shape accepted by `save` and returned by `get`:
     "policy": "queue",
     "retry": false,
     "retries": 2,
-    "timeout": 3600,
+    "timeout": 60,
     "binary_channel": "stable"
   },
 
@@ -570,7 +570,7 @@ The full `Job` JSON shape accepted by `save` and returned by `get`:
 | `project_id` | string | Set by server from token; you do not need to provide. |
 | `file_name` | string | Path to the YAML file in the project (e.g. `replications/foo.yaml`). Must exist via `sync` first. |
 | `name` | string | Human-readable job name. |
-| `type` | enum | `replication` \| `pipeline` \| `query` \| `monitor`. Required. |
+| `type` | enum | `replication` \| `pipeline` \| `query` \| `monitor` \| `build`. Required. |
 | `description` | string | Optional. |
 | `status` | string | `OK` \| `Error` \| `Failing`. Defaults to `OK` on create. |
 | `active` | bool | If true, runs on `schedules`. Requires paid plan. |
@@ -584,7 +584,7 @@ The full `Job` JSON shape accepted by `save` and returned by `get`:
 | `config.mode` | string | `full-refresh` \| `incremental` \| `truncate` \| `snapshot` \| `backfill`. |
 | `config.threads` | int | Parallelism. `>1` requires paid plan. |
 | `config.retries` | int | Retry count on failure. |
-| `config.timeout` | float | Seconds. |
+| `config.timeout` | float | Minutes. `0` or unset = no limit. |
 | `config.policy` | enum | `cancel` \| `queue` \| `skip` — what to do when a new run starts while one is running. |
 | `config.variables` | `[{key,val}]` | Runtime env vars. `SLING_AGENT_ID` here pins the job to an agent. |
 | `config.binary_channel` | enum | `stable` \| `development`. |

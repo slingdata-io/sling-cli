@@ -2,6 +2,7 @@
 #   - src.orders:    key with two columns, read as a role with only SELECT.
 #   - src.events_ri: no primary key, REPLICA IDENTITY USING INDEX.
 #   - src.items_alt: primary key id, but the replica identity is the code index.
+# A last part checks that a source TRUNCATE empties the target table.
 #
 # Connections (exported by run_docker_test.sh):
 #   POSTGRES_CDC_PK_RO : source, role cdc_reader (REPLICATION + SELECT)
@@ -89,3 +90,47 @@ steps:
 
   - type: log
     message: 'CDC PG key test PASSED'
+
+  # TRUNCATE with rows after it, and a TRUNCATE alone
+  - connection: '{env.TARGET}'
+    query: |
+      TRUNCATE src.orders;
+      INSERT INTO src.orders (tenant_id, order_id, name) VALUES (7, 70, 'z');
+      TRUNCATE src.events_ri;
+
+  - replication:
+      source: '{env.SOURCE}'
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: 'tgt.{stream_table}'
+        change_capture_options:
+          change_feed: sling_cdc_pk
+          run_max_events: 100000
+          run_max_duration: 30s
+      streams:
+        src.orders:
+        src.events_ri:
+        src.items_alt:
+      env:
+        SLING_THREADS: 1
+    on_failure: abort
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      SELECT
+        (SELECT count(*) FROM tgt.orders) AS orders,
+        (SELECT name FROM tgt.orders WHERE tenant_id = 7 AND order_id = 70) AS orders_name,
+        (SELECT count(*) FROM tgt.events_ri) AS events,
+        (SELECT count(*) FROM tgt.items_alt) AS items
+    into: res2
+
+  - type: check
+    check: >
+      int_parse(store.res2[0].orders) == 1 && store.res2[0].orders_name == "z" &&
+      int_parse(store.res2[0].events) == 0 && int_parse(store.res2[0].items) == 1
+    failure_message: 'unexpected target state after TRUNCATE: {store.res2}'
+
+  - type: log
+    message: 'CDC PG truncate PASSED'

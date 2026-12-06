@@ -1,11 +1,14 @@
 package iop
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -170,6 +173,44 @@ func TestNewExcelDatasetMissingSheet(t *testing.T) {
 	_, err = NewExcelDataset(bytes.NewReader(buf.Bytes()), map[string]string{"sheet": "Sheet_typo"})
 	if err == nil {
 		t.Fatal("expected an error for a sheet that does not exist, got nil")
+	}
+}
+
+func TestNewExcelDatasetSheetNameWithBang(t *testing.T) {
+	f := excelize.NewFile()
+	f.NewSheet("Sales!Current")
+	for _, sheet := range []string{"Sheet1", "Sales!Current"} {
+		f.SetCellValue(sheet, "A1", "id")
+		f.SetCellValue(sheet, "B1", "name")
+		f.SetCellValue(sheet, "A2", 1)
+		f.SetCellValue(sheet, "B2", "a")
+		f.SetCellValue(sheet, "A3", 2)
+		f.SetCellValue(sheet, "B3", "b")
+	}
+	buf, err := f.WriteToBuffer()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// the number of rows returned includes the header row unless it is detected
+	read := func(sheet string) int {
+		data, err := NewExcelDataset(bytes.NewReader(buf.Bytes()), map[string]string{"sheet": sheet})
+		if err != nil {
+			t.Fatalf("unexpected error for sheet %q: %v", sheet, err)
+		}
+		return len(data.Rows)
+	}
+
+	full := read("Sheet1")
+	ranged := read("Sheet1!A1:B2")
+	if ranged >= full {
+		t.Fatalf("expected range to return fewer than %d rows, got %d", full, ranged)
+	}
+	if got := read("Sales!Current"); got != full {
+		t.Fatalf("expected %d rows for literal sheet name, got %d", full, got)
+	}
+	if got := read("Sales!Current!A1:B2"); got != ranged {
+		t.Fatalf("expected %d rows for range on sheet name with '!', got %d", ranged, got)
 	}
 }
 
@@ -580,4 +621,46 @@ func TestNewExcelDatasetRowRangeWidth(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewExcelDatasetInvalidRowIndex(t *testing.T) {
+	f := excelize.NewFile()
+	t.Cleanup(func() { _ = f.Close() })
+	for _, cell := range []string{"A1", "A2", "A3", "A4"} {
+		assert.NoError(t, f.SetCellStr("Sheet1", cell, cell))
+	}
+	src, err := f.WriteToBuffer()
+	assert.NoError(t, err)
+
+	// rewrite the sheet XML so that row 3 carries an invalid index
+	rewrite := func(old, replacement string) []byte {
+		zr, err := zip.NewReader(bytes.NewReader(src.Bytes()), int64(src.Len()))
+		assert.NoError(t, err)
+		var dst bytes.Buffer
+		zw := zip.NewWriter(&dst)
+		for _, part := range zr.File {
+			r, err := part.Open()
+			assert.NoError(t, err)
+			body, err := io.ReadAll(r)
+			r.Close()
+			assert.NoError(t, err)
+			if part.Name == "xl/worksheets/sheet1.xml" && old != "" {
+				assert.Contains(t, string(body), old)
+				body = []byte(strings.Replace(string(body), old, replacement, 1))
+			}
+			w, err := zw.Create(part.Name)
+			assert.NoError(t, err)
+			_, err = w.Write(body)
+			assert.NoError(t, err)
+		}
+		assert.NoError(t, zw.Close())
+		return dst.Bytes()
+	}
+
+	data, err := NewExcelDataset(bytes.NewReader(rewrite("", "")), map[string]string{})
+	assert.NoError(t, err)
+	assert.Len(t, data.Rows, 4)
+
+	_, err = NewExcelDataset(bytes.NewReader(rewrite(`<row r="3">`, `<row r="bad">`)), map[string]string{})
+	assert.Error(t, err)
 }

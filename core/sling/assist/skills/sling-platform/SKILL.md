@@ -86,10 +86,10 @@ Same vocabulary as the CLI. `jobs trigger` in the shell is `jobs.trigger` over M
 ```
 
 - **Omit `id` to create** — the server assigns a `job_...` ID. Include the existing `id` to update.
-- `type`: `replication` | `pipeline` | `query` | `monitor`.
+- `type`: `replication` | `pipeline` | `query` | `monitor` | `build`.
 - `schedules` is an **array of cron expressions** (multiple allowed), paired with `timezone`. `active` controls whether they fire.
 - `streams: []` means all streams; list names to restrict.
-- `config` (optional): `mode`, `threads`, `retries`, `timeout`, `range`, `variables` (list of `{NAME: value}` maps — set `SLING_AGENT_ID` to pin an agent).
+- `config` (optional): `mode`, `threads`, `retries`, `timeout` (minutes), `range`, `variables` (list of `{"key": NAME, "val": value}` maps — set `SLING_AGENT_ID` to pin an agent).
 - Free-plan projects cannot save `active: true`, `threads > 1`, or retries — the server rejects with an upgrade message; monitors need the Advanced plan.
 
 ## Common workflows
