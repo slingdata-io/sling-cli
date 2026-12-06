@@ -28,6 +28,7 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 		err = g.Error(err, "Could not parse source stream text")
 		return t.df, err
 	}
+	isCustomSQL := sTable.IsQuery()
 
 	// get source columns
 	st := sTable
@@ -151,6 +152,9 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 	// geometry columns of some sources are unusable through their drivers;
 	// make them return hex WKB so duckdb can parse them at export
 	selectFields = sTable.GeometryWKBFields(selectFields)
+
+	// some drivers cannot read Oracle XMLTYPE or SQL Server hierarchyid
+	selectFields = sTable.TextCastFields(selectFields)
 
 	// the driver cannot read AggregateFunction columns; read final values
 	selectFields = sTable.FinalizeAggregateFields(selectFields)
@@ -323,6 +327,10 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 			// If sTable.SQL is already a query (e.g. from incremental template or custom SQL),
 			// it means the field selection (cfg.Source.Select) is assumed to be handled by its construction.
 			selectFields = []string{"*"}
+			if isCustomSQL {
+				// still cast the columns of the query that the driver cannot read
+				selectFields = sTable.TextCastFields(sTable.GeometryWKBFields(selectFields))
+			}
 		}
 
 		sTable.SQL = sTable.Select(database.SelectOptions{

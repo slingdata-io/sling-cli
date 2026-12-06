@@ -424,20 +424,9 @@ func (t *Table) Select(Opts ...SelectOptions) (sql string) {
 		return true
 	}
 
-	// cast columns that the driver cannot read to text.
-	// a custom SQL stream keeps `*` (its columns come from the query).
+	// a query keeps `*`: the SQL can come from an earlier Select
 	if allFields := len(fields) == 0 || (len(fields) == 1 && fields[0] == "*"); !t.IsQuery() || !allFields {
-		fields, _ = t.castFields(fields, func(col iop.Column, quoted string) string {
-			switch {
-			case t.Dialect == dbio.TypeDbOracle && strings.EqualFold(col.DbType, "xmltype"):
-				// go-ora hangs on XMLTYPE, see https://github.com/sijms/go-ora/issues/562
-				return g.F("(%s).getclobval()", quoted)
-			case g.In(t.Dialect, dbio.TypeDbSQLServer, dbio.TypeDbAzure) && strings.EqualFold(col.DbType, "hierarchyid"):
-				// the driver sends the CLR bytes
-				return g.F("%s.ToString()", quoted)
-			}
-			return ""
-		})
+		fields = t.TextCastFields(fields)
 	}
 
 	fields = lo.Map(fields, func(f string, i int) string {
@@ -621,6 +610,24 @@ func (t *Table) castFields(fields []string, cast func(col iop.Column, quoted str
 	return mapped, names
 }
 
+// TextCastFields maps the columns of fields that the driver cannot read to
+// text expressions: Oracle XMLTYPE and SQL Server hierarchyid.
+func (t *Table) TextCastFields(fields []string) []string {
+	mapped, _ := t.castFields(fields, func(col iop.Column, quoted string) string {
+		switch {
+		case t.Dialect == dbio.TypeDbOracle && strings.EqualFold(col.DbType, "xmltype"):
+			// go-ora hangs on XMLTYPE, see https://github.com/sijms/go-ora/issues/562
+			return g.F("(%s).getclobval()", quoted)
+		case g.In(t.Dialect, dbio.TypeDbSQLServer, dbio.TypeDbAzure) && strings.EqualFold(col.DbType, "hierarchyid"):
+			// the driver sends the CLR bytes. the parentheses make the
+			// method call valid on a column of a derived table too.
+			return g.F("(%s).ToString()", quoted)
+		}
+		return ""
+	})
+	return mapped
+}
+
 // GeometryWKBFields maps geometry columns of fields to hex WKB expressions.
 // MySQL, MariaDB, SQL Server and BigQuery deliver spatial columns unusable
 // through their drivers; the expression makes the source return hex-encoded
@@ -635,7 +642,7 @@ func (t *Table) GeometryWKBFields(fields []string) []string {
 		expr = func(col string) string { return g.F("hex(st_aswkb(%s))", col) }
 	case dbio.TypeDbSQLServer, dbio.TypeDbAzure:
 		// AsBinaryZM keeps Z and M and drops the SRID
-		expr = func(col string) string { return g.F("convert(varchar(max), %s.AsBinaryZM(), 2)", col) }
+		expr = func(col string) string { return g.F("convert(varchar(max), (%s).AsBinaryZM(), 2)", col) }
 	case dbio.TypeDbBigQuery:
 		expr = func(col string) string { return g.F("to_hex(st_asbinary(%s))", col) }
 	default:

@@ -59,6 +59,36 @@ steps:
     check: store.duck[2].shape == nil && store.duck[2].geo == nil
     failure_message: 'nulls are lost in duckdb: {store.duck}'
 
+  # custom SQL is wrapped with the same casts (before: null geometry, no error)
+  - type: replication
+    id: to_duck_sql
+    on_failure: abort
+    replication:
+      source: MSSQL
+      target: DUCK_856
+      defaults:
+        mode: full-refresh
+      streams:
+        spatial_sql:
+          sql: select id, shape as shp, geo, node from dbo.test_spatial_856 where id <= 2 order by id
+          object: main.test_spatial_856_sql
+
+  - connection: DUCK_856
+    query: |
+      select id, typeof(shp) as shp_type, st_astext(shp) as shp, st_astext(geo) as geo, node
+      from main.test_spatial_856_sql order by id
+    into: duck_sql
+
+  - type: log
+    message: 'duckdb custom sql => {store.duck_sql}'
+
+  - type: check
+    check: store.duck_sql[0].shp_type == "GEOMETRY" && store.duck_sql[0].shp == "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))" && store.duck_sql[1].shp == "POINT Z (1 2 3)"
+    failure_message: 'wrong duckdb custom sql geometry: {store.duck_sql}'
+  - type: check
+    check: store.duck_sql[0].geo == "POINT (-122.34 47.65)" && store.duck_sql[0].node == "/1/2/" && store.duck_sql[1].node == "/"
+    failure_message: 'wrong duckdb custom sql geography or hierarchyid: {store.duck_sql}'
+
   # Snowflake has no geometry mapping: it stores the hex WKB as text
   - type: replication
     id: to_snowflake

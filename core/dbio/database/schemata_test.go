@@ -691,20 +691,27 @@ func TestTableSelectCastColumns(t *testing.T) {
 		}
 
 		sql := table.Select(SelectOptions{Fields: table.GeometryWKBFields([]string{"*"})})
-		assert.Equal(t, `select "id", convert(varchar(max), "Shape".AsBinaryZM(), 2) as "Shape", convert(varchar(max), "geo".AsBinaryZM(), 2) as "geo", "node".ToString() as "node" from "dbo"."t"`, sql, dialect)
+		assert.Equal(t, `select "id", convert(varchar(max), ("Shape").AsBinaryZM(), 2) as "Shape", convert(varchar(max), ("geo").AsBinaryZM(), 2) as "geo", ("node").ToString() as "node" from "dbo"."t"`, sql, dialect)
 
 		// a table stream with no field list
-		assert.Equal(t, `select "id", "Shape", "geo", "node".ToString() as "node" from "dbo"."t"`, table.Select(), dialect)
+		assert.Equal(t, `select "id", "Shape", "geo", ("node").ToString() as "node" from "dbo"."t"`, table.Select(), dialect)
 
 		sql = table.Select(SelectOptions{Fields: table.GeometryWKBFields([]string{"id", "SHAPE as s", "node as path"})})
-		assert.Equal(t, `select "id", convert(varchar(max), "Shape".AsBinaryZM(), 2) as "s", "node".ToString() as "path" from "dbo"."t"`, sql, dialect)
+		assert.Equal(t, `select "id", convert(varchar(max), ("Shape").AsBinaryZM(), 2) as "s", ("node").ToString() as "path" from "dbo"."t"`, sql, dialect)
 	}
 
-	// a custom SQL stream keeps `*`
-	query, err := ParseTableName("select id, node from dbo.t", dbio.TypeDbSQLServer)
+	// a custom SQL stream is wrapped with the casts of the task
+	query, err := ParseTableName("select id, shape, node from dbo.t", dbio.TypeDbSQLServer)
 	assert.NoError(t, err)
-	query.Columns = iop.Columns{{Name: "id", DbType: "int"}, {Name: "node", DbType: "hierarchyid"}}
-	assert.Equal(t, "select id, node from dbo.t", query.Select(SelectOptions{Fields: []string{"*"}}))
+	query.Columns = iop.Columns{
+		{Name: "id", DbType: "int"},
+		{Name: "shape", Type: iop.GeometryType, DbType: "geometry"},
+		{Name: "node", DbType: "hierarchyid"},
+	}
+	fields := query.TextCastFields(query.GeometryWKBFields([]string{"*"}))
+	assert.Equal(t, "select \"id\", convert(varchar(max), (\"shape\").AsBinaryZM(), 2) as \"shape\", (\"node\").ToString() as \"node\" from (\nselect id, shape, node from dbo.t\n) t", query.Select(SelectOptions{Fields: fields}))
+	// a query keeps `*`, so the SQL of an earlier Select is not cast twice
+	assert.Equal(t, "select id, shape, node from dbo.t", query.Select(SelectOptions{Fields: []string{"*"}}))
 
 	// other dialects do not cast hierarchyid
 	pg := Table{Name: "t", Schema: "public", Dialect: dbio.TypeDbPostgres, Columns: iop.Columns{{Name: "node", DbType: "hierarchyid"}}}
@@ -719,6 +726,9 @@ func TestTableSelectCastColumns(t *testing.T) {
 	}
 	assert.Equal(t, `select "ID", ("DOC").getclobval() as "DOC" from "S"."T"`, ora.Select())
 	assert.Equal(t, `select ("DOC").getclobval() as "X" from "S"."T"`, ora.Select(SelectOptions{Fields: []string{"doc as X"}}))
+	ora.SQL = "select id, doc from S.T"
+	assert.Equal(t, "select \"ID\", (\"DOC\").getclobval() as \"DOC\" from (\nselect id, doc from S.T\n) t", ora.Select(SelectOptions{Fields: ora.TextCastFields(nil)}))
+	assert.Equal(t, "select id, doc from S.T", ora.Select())
 
 	// MySQL and BigQuery geometry
 	my := Table{Name: "t", Schema: "db", Dialect: dbio.TypeDbMySQL, Columns: iop.Columns{{Name: "id"}, {Name: "g", Type: iop.GeometryType}}}
