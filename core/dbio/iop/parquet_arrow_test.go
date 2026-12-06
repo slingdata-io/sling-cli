@@ -481,23 +481,46 @@ func TestParquetArrowWriterRejectsLateIntegerValues(t *testing.T) {
 	require.NoError(t, pw.WriteRow([]any{int64(1), int64(0), int16(2)}))
 
 	for _, tc := range []struct {
-		row    []any
-		column string
+		row  []any
+		hint string
 	}{
-		{[]any{int64(2), "19.99", int16(2)}, "price"},
-		{[]any{int64(2), "A-1", int16(2)}, "price"},
-		{[]any{int64(2), 2.5, int16(2)}, "price"},
-		{[]any{int64(2), int64(0), int64(32768)}, "qty"},
+		{[]any{int64(2), "19.99", int16(2)}, "{price: decimal}"},
+		{[]any{int64(2), "A-1", int16(2)}, "{price: string}"},
+		{[]any{int64(2), 2.5, int16(2)}, "{price: decimal}"},
+		{[]any{int64(2), int64(0), int64(32768)}, "{qty: bigint}"},
 	} {
 		err := pw.WriteRow(tc.row)
-		require.ErrorContains(t, err, "column "+tc.column)
 		require.ErrorContains(t, err, "Set a wider type")
+		require.ErrorContains(t, err, tc.hint)
 	}
 	for _, builder := range pw.builders {
 		require.Equal(t, 1, builder.Len())
 	}
 	require.NoError(t, pw.WriteRow([]any{int64(3), "49", nil}))
 	require.NoError(t, pw.Close())
+}
+
+// go test -run '^$' -bench BenchmarkParquetArrowWriterIntegers -benchmem ./core/dbio/iop
+func BenchmarkParquetArrowWriterIntegers(b *testing.B) {
+	columns := NewColumns(Columns{
+		{Name: "a", Type: BigIntType},
+		{Name: "b", Type: BigIntType},
+		{Name: "c", Type: IntegerType},
+		{Name: "d", Type: SmallIntType},
+		{Name: "e", Type: StringType},
+	}...)
+	pw, err := NewParquetArrowWriter(io.Discard, columns, compress.Codecs.Snappy)
+	require.NoError(b, err)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		n := int64(i)
+		if err := pw.WriteRow([]any{n, n * 7, int32(i % 1000), int16(i % 100), "x"}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+	require.NoError(b, pw.Close())
 }
 
 func TestParquetArrowWriterTimeAndUUID(t *testing.T) {

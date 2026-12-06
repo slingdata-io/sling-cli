@@ -4795,3 +4795,22 @@
   output_contains:
     - 'CDC truncate MySQL PASSED'
     - 'CDC truncate soft PASSED'
+
+# https://github.com/slingdata-io/sling-cli/issues/854
+# A late value that does not fit the integer type of the first rows was written as 0.
+# The run must fail on the DuckDB path (Arrow IPC writer) and on the Go Parquet writer.
+- id: 998
+  name: 'CSV to Parquet fails on a late value that does not fit an integer column'
+  run: |
+    mkdir -p /tmp/sling_998
+    awk 'BEGIN{print "id,qty,price"; for(i=0;i<2000;i++) print i","i%7","i%50; print "2000,2.5,19.99"}' > /tmp/sling_998/late.csv
+    sling run --src-stream file:///tmp/sling_998/late.csv --tgt-object file:///tmp/sling_998/duck.parquet || echo 'duckdb path failed'
+    SLING_DUCKDB_COMPUTE=false sling run --src-stream file:///tmp/sling_998/late.csv --tgt-object file:///tmp/sling_998/go.parquet || echo 'go writer path failed'
+    sling run --src-stream file:///tmp/sling_998/late.csv --tgt-object file:///tmp/sling_998/fixed.parquet --columns '{qty: decimal, price: decimal}'
+    sling run --src-stream file:///tmp/sling_998/fixed.parquet --stdout | grep '^2000,'
+    rm -rf /tmp/sling_998
+  output_contains:
+    - 'duckdb path failed'
+    - 'go writer path failed'
+    - 'value 2.5 of column qty does not fit int64. Set a wider type for the column, for example with `columns: {qty: decimal}`'
+    - '2000,2.500000,19.990000'
