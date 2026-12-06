@@ -41,7 +41,7 @@ The Sling Platform (hosted at `api.slingdata.io`, UI at `platform.slingdata.io`)
 - **Project token**: A scoped API token (36-character UUID) that authenticates requests for one project. Created in `Settings > API Tokens` on the platform UI.
 - **Project file**: A YAML/SQL file stored in the project (e.g. `replications/hackernews.yaml`). Synced from local disk via `sling platform sync`.
 - **Job**: A scheduled or triggerable definition pointing at a project file, with its own `schedules`, `streams`, `config`, `notification_settings`, etc. Job IDs have the prefix `job_`.
-- **Execution**: One run of a job. Execution IDs have the prefix `exec_`.
+- **Execution**: One run of a job. Execution IDs are 27-character KSUIDs (for example `3N2QQvYAT7vxtMY94eyfeEqemtl`). They have no prefix.
 
 ### Relationship to the rest of the CLI
 
@@ -204,7 +204,7 @@ Flags:
 - `--streams <s1,s2,...>` — comma-separated list of streams to run. Overrides the job's configured streams for this run.
 - `--full-refresh` — run with `mode: full-refresh`. Overrides the job's configured mode for this run.
 
-The positional argument must begin with `job_` or the CLI rejects it as invalid. On start, prints `Started Job (exec_id=exec_...)`.
+The positional argument must begin with `job_` or the CLI rejects it as invalid. On start, prints `Started Job (exec_id=<exec-id>)`.
 
 ---
 
@@ -322,8 +322,8 @@ Columns (table): `Name`, `Exec ID`, `Job ID`, `Start Time`, `Rows`, `Bytes`, `St
 Fetch the full server-side status record for one execution as pretty-printed JSON.
 
 ```bash
-sling platform executions status exec_abc123
-sling platform executions status exec_abc123 | jq '.status_map'
+sling platform executions status 3N2QQvYAT7vxtMY94eyfeEqemtl
+sling platform executions status 3N2QQvYAT7vxtMY94eyfeEqemtl | jq '.status_map'
 ```
 
 Uses `GET /execution/list?filters=%7B%22exec_id%22%3A%22...%22%7D`.
@@ -333,7 +333,7 @@ Uses `GET /execution/list?filters=%7B%22exec_id%22%3A%22...%22%7D`.
 Cancel a running execution.
 
 ```bash
-sling platform executions cancel exec_abc123
+sling platform executions cancel 3N2QQvYAT7vxtMY94eyfeEqemtl
 ```
 
 Uses `POST /execution/cancel` with body `{"exec_id": "<id>"}`.
