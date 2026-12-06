@@ -151,6 +151,36 @@ func SetTelVal(key string, value any) {
 	TelMux.Unlock()
 }
 
+// TelMapSnapshot returns a shallow copy of TelMap.
+func TelMapSnapshot() map[string]any {
+	TelMux.Lock()
+	defer TelMux.Unlock()
+	snap := make(map[string]any, len(TelMap))
+	for k, v := range TelMap {
+		snap[k] = v
+	}
+	return snap
+}
+
+func GetTelVal(key string) any {
+	TelMux.Lock()
+	defer TelMux.Unlock()
+	return TelMap[key]
+}
+
+func UnsetTelVal(key string) {
+	TelMux.Lock()
+	delete(TelMap, key)
+	TelMux.Unlock()
+}
+
+// ResetTelMap replaces TelMap with the given key/value pairs.
+func ResetTelMap(keyValues ...any) {
+	TelMux.Lock()
+	TelMap = g.M(keyValues...)
+	TelMux.Unlock()
+}
+
 func NewExecID() string {
 	uid, err := ksuid.NewRandom()
 	execID := g.NewTsID("exec")

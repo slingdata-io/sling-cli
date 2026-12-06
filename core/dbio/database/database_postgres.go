@@ -919,9 +919,9 @@ func openPgx(connURL, tlsHost string) (*sqlx.DB, error) {
 		}
 	}
 
-	// no named prepared statements, as with lib/pq (PgBouncer in transaction mode)
+	// one round trip for each query, no named prepared statements (PgBouncer in transaction mode)
 	if !strings.Contains(connURL, "default_query_exec_mode") {
-		config.DefaultQueryExecMode = pgx.QueryExecModeDescribeExec
+		config.DefaultQueryExecMode = pgx.QueryExecModeExec
 	}
 
 	keepSessionZone := func(ctx context.Context, c *pgx.Conn) error {

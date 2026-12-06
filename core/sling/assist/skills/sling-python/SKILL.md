@@ -141,7 +141,7 @@ Pipeline(
 ).run()
 ```
 
-Step classes (aliases of `Hook*`): `StepQuery`, `StepHTTP`, `StepCheck`, `StepRead`, `StepWrite`, `StepCopy`, `StepDelete`, `StepLog`, `StepInspect`, `StepList`, `StepReplication`, `StepCommand`, `StepGroup`, `StepSet` (legacy `StepStore`), `StepRoutine`, `StepBuild`. See the `sling-pipelines` skill for each step's parameters.
+Step classes (aliases of `Hook*`): `StepQuery`, `StepHTTP`, `StepCheck`, `StepRead`, `StepWrite`, `StepCopy`, `StepDelete`, `StepLog`, `StepInspect`, `StepList`, `StepReplication`, `StepCommand`, `StepPython`, `StepGroup`, `StepSet` (legacy `StepStore`), `StepRoutine`, `StepBuild`. See the `sling-pipelines` skill for each step's parameters.
 
 ## `Connection` — test and query
 

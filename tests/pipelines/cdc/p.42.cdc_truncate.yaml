@@ -1,0 +1,94 @@
+# CDC from MySQL: a source TRUNCATE empties the target table (hard delete)
+# or marks all rows as deleted (soft delete). Rows after it stay. A row that
+# the same run inserts and truncates (id 4) does not reach the target.
+# PHASE: setup (tables and snapshot), run (changes and CDC run), check.
+# Needs MYSQL_GTID (binlog on), POSTGRES and SLING_STATE=POSTGRES/sling_state_cdc_trunc.
+
+env:
+  PHASE: ${PHASE}
+
+steps:
+  - if: env.PHASE == "setup"
+    connection: MYSQL_GTID
+    query: |
+      DROP TABLE IF EXISTS test_db.cdc_trunc_hard;
+      DROP TABLE IF EXISTS test_db.cdc_trunc_soft;
+      CREATE TABLE test_db.cdc_trunc_hard (id INT PRIMARY KEY, note VARCHAR(50));
+      CREATE TABLE test_db.cdc_trunc_soft (id INT PRIMARY KEY, note VARCHAR(50));
+      INSERT INTO test_db.cdc_trunc_hard VALUES (1, 'a'), (2, 'b'), (3, 'c');
+      INSERT INTO test_db.cdc_trunc_soft VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+  - if: env.PHASE == "setup"
+    connection: POSTGRES
+    query: |
+      DROP TABLE IF EXISTS public.cdc_trunc_hard;
+      DROP TABLE IF EXISTS public.cdc_trunc_soft;
+      DROP TABLE IF EXISTS sling_state_cdc_trunc._sling_state;
+
+  - if: env.PHASE == "run"
+    connection: MYSQL_GTID
+    query: |
+      INSERT INTO test_db.cdc_trunc_hard VALUES (4, 'd');
+      INSERT INTO test_db.cdc_trunc_soft VALUES (4, 'd');
+      TRUNCATE TABLE test_db.cdc_trunc_hard;
+      TRUNCATE TABLE test_db.cdc_trunc_soft;
+      INSERT INTO test_db.cdc_trunc_hard VALUES (10, 'x'), (11, 'y');
+      INSERT INTO test_db.cdc_trunc_soft VALUES (10, 'x'), (11, 'y');
+
+  # setup: snapshot. run: the changes above.
+  - if: env.PHASE == "setup" || env.PHASE == "run"
+    type: replication
+    replication:
+      source: MYSQL_GTID
+      target: POSTGRES
+      defaults:
+        mode: change-capture
+        object: public.{stream_table}
+        change_capture_options:
+          run_max_duration: 15s
+      streams:
+        test_db.cdc_trunc_hard:
+        test_db.cdc_trunc_soft:
+          change_capture_options:
+            soft_delete: true
+
+  - if: env.PHASE == "check"
+    type: query
+    connection: POSTGRES
+    query: SELECT string_agg(id::text, ',' ORDER BY id) AS ids FROM public.cdc_trunc_hard
+    into: hard
+
+  - if: env.PHASE == "check"
+    type: log
+    message: 'cdc_trunc_hard ids={store.hard[0].ids}'
+
+  - if: env.PHASE == "check"
+    type: check
+    check: store.hard[0].ids == "10,11"
+    failure_message: 'hard delete: expected ids 10,11, got {store.hard}'
+
+  - if: env.PHASE == "check"
+    type: log
+    message: 'CDC truncate MySQL PASSED'
+
+  - if: env.PHASE == "check"
+    type: query
+    connection: POSTGRES
+    query: |
+      SELECT
+        (SELECT string_agg(id::text, ',' ORDER BY id) FROM public.cdc_trunc_soft WHERE _sling_synced_op = 'D') AS deleted,
+        (SELECT string_agg(id::text, ',' ORDER BY id) FROM public.cdc_trunc_soft WHERE _sling_synced_op = 'I') AS inserted
+    into: soft
+
+  - if: env.PHASE == "check"
+    type: log
+    message: 'cdc_trunc_soft deleted={store.soft[0].deleted} inserted={store.soft[0].inserted}'
+
+  - if: env.PHASE == "check"
+    type: check
+    check: store.soft[0].deleted == "1,2,3" && store.soft[0].inserted == "10,11"
+    failure_message: 'soft delete: unexpected rows {store.soft}'
+
+  - if: env.PHASE == "check"
+    type: log
+    message: 'CDC truncate soft PASSED'

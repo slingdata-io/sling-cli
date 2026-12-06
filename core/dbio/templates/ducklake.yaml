@@ -11,6 +11,7 @@ core:
   create_temporary_table: create temp table if not exists {table} ({col_types})
   replace: replace into {table} ({names}) values({values})
   truncate_table: delete from {table}
+  cdc_truncate: delete from {table}
   insert_option: ""
   modify_column: 'alter {column} type {type}'
   select_stream_scanner: select {fields} from {stream_scanner} {where}
