@@ -4795,3 +4795,16 @@
   output_contains:
     - 'CDC truncate MySQL PASSED'
     - 'CDC truncate soft PASSED'
+
+# PR #865: Oracle TIMESTAMP(n) WITH [LOCAL] TIME ZONE keeps the instant in Postgres,
+# also into an existing timestamptz(3) target
+- id: 1048
+  name: 'Oracle timestamp with time zone to Postgres (PR #865)'
+  run: 'sling run -d -r tests/replications/r.164.oracle_timestamp_tz.yaml'
+  conns:
+    - oracle
+    - postgres
+  streams: 2
+  output_contains:
+    - 'oracle timestamp tz PASSED'
+    - 'execution succeeded'

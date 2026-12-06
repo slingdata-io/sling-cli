@@ -1,0 +1,134 @@
+# Oracle TIMESTAMP(n) WITH [LOCAL] TIME ZONE to Postgres (PR #865)
+# The full-refresh stream creates the target table. The incremental stream
+# writes into an existing target with timestamptz(3) columns, which sling
+# reads as "timestamp(3) with time zone". The instants must stay correct.
+
+source: ORACLE
+target: POSTGRES
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        BEGIN
+          EXECUTE IMMEDIATE 'DROP TABLE ORACLE.TEST_TSTZ_865 PURGE';
+        EXCEPTION
+          WHEN OTHERS THEN
+            IF SQLCODE != -942 THEN
+              RAISE;
+            END IF;
+        END;
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        CREATE TABLE ORACLE.TEST_TSTZ_865 (
+          ID NUMBER(10) PRIMARY KEY,
+          C_TZ TIMESTAMP(6) WITH TIME ZONE,
+          C_LTZ TIMESTAMP(6) WITH LOCAL TIME ZONE,
+          C_TS TIMESTAMP(6)
+        )
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        INSERT ALL
+          INTO ORACLE.TEST_TSTZ_865 VALUES (1,
+            TO_TIMESTAMP_TZ('2024-03-10 12:34:56.789 +02:00', 'YYYY-MM-DD HH24:MI:SS.FF3 TZH:TZM'),
+            TO_TIMESTAMP_TZ('2024-03-10 12:34:56.789 +02:00', 'YYYY-MM-DD HH24:MI:SS.FF3 TZH:TZM'),
+            TO_TIMESTAMP('2024-03-10 12:34:56.789', 'YYYY-MM-DD HH24:MI:SS.FF3'))
+          INTO ORACLE.TEST_TSTZ_865 VALUES (2,
+            TO_TIMESTAMP_TZ('2024-07-01 23:30:00.500 -05:00', 'YYYY-MM-DD HH24:MI:SS.FF3 TZH:TZM'),
+            TO_TIMESTAMP_TZ('2024-07-01 23:30:00.500 -05:00', 'YYYY-MM-DD HH24:MI:SS.FF3 TZH:TZM'),
+            TO_TIMESTAMP('2024-07-01 23:30:00.500', 'YYYY-MM-DD HH24:MI:SS.FF3'))
+        SELECT 1 FROM DUAL
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        drop table if exists public.test_tstz_865_full;
+        drop table if exists public.test_tstz_865_inc;
+        create table public.test_tstz_865_inc (id integer primary key, c_tz timestamptz(3), c_ltz timestamptz(3), c_ts timestamp(3));
+        insert into public.test_tstz_865_inc values (0, '2023-01-01 00:00:00+00', '2023-01-01 00:00:00+00', '2023-01-01 00:00:00');
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        select column_name, data_type
+        from information_schema.columns
+        where table_schema = 'public' and table_name = 'test_tstz_865_full'
+          and column_name in ('c_tz', 'c_ltz', 'c_ts')
+        order by column_name
+      into: types
+
+    - type: log
+      message: 'target types => {store.types}'
+
+    - type: check
+      check: store.types[0].column_name == "c_ltz" && store.types[0].data_type == "timestamp with time zone"
+    - type: check
+      check: store.types[1].column_name == "c_ts" && store.types[1].data_type == "timestamp without time zone"
+    - type: check
+      check: store.types[2].column_name == "c_tz" && store.types[2].data_type == "timestamp with time zone"
+
+    # count the rows with a wrong instant (time zone) or wall clock (no time zone)
+    - type: query
+      connection: '{target.name}'
+      query: |
+        select
+          (select count(*) from public.test_tstz_865_full) as full_cnt,
+          (select count(*) from public.test_tstz_865_inc) as inc_cnt,
+          (select count(*) from (
+            select id, c_tz, c_ltz, c_ts from public.test_tstz_865_full
+            union all
+            select id, c_tz, c_ltz, c_ts from public.test_tstz_865_inc where id > 0
+          ) t where not (
+            (id = 1 and c_tz = '2024-03-10 10:34:56.789+00'::timestamptz
+              and c_ltz = '2024-03-10 10:34:56.789+00'::timestamptz
+              and c_ts = '2024-03-10 12:34:56.789'::timestamp)
+            or (id = 2 and c_tz = '2024-07-02 04:30:00.5+00'::timestamptz
+              and c_ltz = '2024-07-02 04:30:00.5+00'::timestamptz
+              and c_ts = '2024-07-01 23:30:00.5'::timestamp)
+          )) as bad_cnt
+      into: result
+
+    - type: log
+      message: 'result => {store.result}'
+
+    - type: check
+      check: int_parse(store.result[0].full_cnt) == 2
+    - type: check
+      check: int_parse(store.result[0].inc_cnt) == 3
+    - type: check
+      check: int_parse(store.result[0].bad_cnt) == 0
+
+    - type: log
+      message: 'oracle timestamp tz PASSED'
+
+    - type: query
+      connection: '{source.name}'
+      query: DROP TABLE ORACLE.TEST_TSTZ_865 PURGE
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        drop table if exists public.test_tstz_865_full;
+        drop table if exists public.test_tstz_865_inc;
+
+streams:
+  ORACLE.TEST_TSTZ_865:
+    object: public.test_tstz_865_full
+    mode: full-refresh
+
+  test_tstz_865_inc:
+    sql: select * from ORACLE.TEST_TSTZ_865 where {incremental_where_cond}
+    object: public.test_tstz_865_inc
+    mode: incremental
+    primary_key: [id]
+    update_key: id
