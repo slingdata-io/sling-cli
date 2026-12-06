@@ -185,11 +185,10 @@ func (xd *xmlDecoder) parseRecord(start *xml.StartElement) (map[string]interface
 }
 
 // xmlKeepNumberAsString reports whether a numeric-looking text value must stay
-// a string: zero-prefixed codes such as "0400" (same rule as
-// StreamProcessor.hasZeroPrefix) or integers beyond float64's exact range.
+// a string: zero-prefixed codes such as "0400" or "-007" (hasZeroPrefix after
+// the sign) or integers beyond float64's exact range.
 func xmlKeepNumberAsString(text string) bool {
-	n := strings.TrimLeft(text, "+-")
-	if len(n) >= 2 && n[0] == '0' && n[1] >= '0' && n[1] <= '9' {
+	if hasZeroPrefix(strings.TrimLeft(text, "+-")) {
 		return true
 	}
 	if i, err := strconv.ParseInt(text, 10, 64); err == nil {

@@ -3,6 +3,10 @@ package iop
 import (
 	"strings"
 	"testing"
+
+	"github.com/spf13/cast"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestXMLDecoderTextValuesStayStrings(t *testing.T) {
@@ -54,4 +58,56 @@ func TestXMLDecoderZeroPrefixAndLargeIntsStayStrings(t *testing.T) {
 			t.Errorf("%s: expected float64 %v, got %T (%v)", k, want, rec[k], rec[k])
 		}
 	}
+}
+
+func TestXMLKeepNumberAsString(t *testing.T) {
+	cases := map[string]bool{
+		"02134": true, "007": true, "-007": true, "+007": true, "00.5": true,
+		"0e5": true, "0x1Fp0": true, // hasZeroPrefix keeps these as text too
+		"0": false, "-0": false, "+0": false, "0.5": false, "-0.5": false, "0.": false, "42": false,
+		"9007199254740992": false, "-9007199254740992": false, // ±2^53 is exact
+		"9007199254740993": true, "-9007199254740993": true,
+		"1152921504606846977": true, "123456789012345678901234": true,
+		"1.5e300": false, "abc": false,
+	}
+	for text, want := range cases {
+		assert.Equal(t, want, xmlKeepNumberAsString(text), text)
+		if hasZeroPrefix(text) {
+			assert.True(t, xmlKeepNumberAsString(text), "must agree with hasZeroPrefix: %s", text)
+		}
+	}
+}
+
+func TestXMLZeroPrefixStreamTypes(t *testing.T) {
+	xmlData := `<root>
+<row><zip> 02134 </zip><id>1152921504606846977</id><big>123456789012345678901234</big><qty>42</qty></row>
+<row><zip>12345</zip><id>7</id><big>8</big><qty>1.5</qty></row>
+</root>`
+	ds := NewDatastream(nil)
+	require.NoError(t, ds.ConsumeXmlReader(strings.NewReader(xmlData)))
+	data, err := ds.Collect(0)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 2)
+
+	col := func(name string) (ColumnType, []string) {
+		c := data.Columns.GetColumn(name)
+		require.NotNil(t, c, name)
+		return c.Type, []string{cast.ToString(data.Rows[0][c.Position-1]), cast.ToString(data.Rows[1][c.Position-1])}
+	}
+
+	typ, vals := col("zip")
+	assert.Equal(t, StringType, typ)
+	assert.Equal(t, []string{"02134", "12345"}, vals)
+
+	typ, vals = col("id")
+	assert.Equal(t, BigIntType, typ)
+	assert.Equal(t, []string{"1152921504606846977", "7"}, vals)
+
+	typ, vals = col("big")
+	assert.Equal(t, DecimalType, typ)
+	assert.Equal(t, []string{"123456789012345678901234", "8"}, vals)
+
+	typ, vals = col("qty")
+	assert.Equal(t, DecimalType, typ)
+	assert.Equal(t, []string{"42", "1.5"}, vals)
 }
