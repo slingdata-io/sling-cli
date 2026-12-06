@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/flarco/g"
@@ -25,6 +26,11 @@ var (
 	replacePattern            = regexp.MustCompile("[^_0-9a-zA-Z]+") // to clean header fields
 	regexFirstDigit           = *regexp.MustCompile(`^\d`)
 	parseConstraintExpression = func(string) (ConstraintEvalFunc, error) { return nil, nil }
+
+	// colMetaMu guards Column.Metadata writes against the stats copy. Column
+	// copies share the Metadata map (and NewColumns the slice) with the
+	// stream columns.
+	colMetaMu sync.RWMutex
 )
 
 // Column represents a schemata column
@@ -391,13 +397,14 @@ func (cols Columns) PrimaryKeyNames() (names []string) {
 func (cols Columns) SetKeys(keyType KeyType, colNames ...string) (err error) {
 	for _, colName := range colNames {
 		found := false
-		for i, col := range cols {
-			if strings.EqualFold(colName, col.Name) {
-				col.SetMetadata(keyType.MetadataKey(), "true")
-				cols[i] = col
+		colMetaMu.Lock()
+		for i := range cols {
+			if strings.EqualFold(colName, cols[i].Name) {
+				cols[i].setMetadata(keyType.MetadataKey(), "true")
 				found = true
 			}
 		}
+		colMetaMu.Unlock()
 		if !found && !g.In(keyType, ClusterKey, PartitionKey, SortKey) {
 			return g.Error("could not set %s key. Did not find column %s\navailable: %s", keyType, colName, g.Marshal(cols.Names()))
 		}
@@ -407,11 +414,12 @@ func (cols Columns) SetKeys(keyType KeyType, colNames ...string) (err error) {
 
 // SetMetadata sets metadata for columns
 func (cols Columns) SetMetadata(key, value string, colNames ...string) (err error) {
+	colMetaMu.Lock()
+	defer colMetaMu.Unlock()
 	for _, colName := range colNames {
-		for i, col := range cols {
-			if strings.EqualFold(colName, col.Name) {
-				col.SetMetadata(key, value)
-				cols[i] = col
+		for i := range cols {
+			if strings.EqualFold(colName, cols[i].Name) {
+				cols[i].setMetadata(key, value)
 			}
 		}
 	}
@@ -559,6 +567,8 @@ func (cols Columns) Clone() (newCols Columns) {
 // deepClone is Clone with its own Constraint and Metadata. The copy shares no
 // mutable state with the source columns.
 func (cols Columns) deepClone() Columns {
+	colMetaMu.RLock()
+	defer colMetaMu.RUnlock()
 	newCols := cols.Clone()
 	for j := range newCols {
 		if c := newCols[j].Constraint; c != nil {
@@ -1292,6 +1302,12 @@ func (col *Column) mergeDDLMetadata(src Column) {
 }
 
 func (col *Column) SetMetadata(key string, value string) {
+	colMetaMu.Lock()
+	defer colMetaMu.Unlock()
+	col.setMetadata(key, value)
+}
+
+func (col *Column) setMetadata(key string, value string) {
 	if col.Metadata == nil {
 		col.Metadata = map[string]string{}
 	}

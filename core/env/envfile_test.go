@@ -1500,3 +1500,26 @@ func TestEnvVarSource(t *testing.T) {
 	assert.Equal(t, ".env.sling", src)
 	assert.Contains(t, path, ".env.sling")
 }
+
+func TestChildEnv(t *testing.T) {
+	restore := SetFrozenPythonSettingsForTest(`{"version":"3.12"}`)
+	defer restore()
+
+	t.Setenv("SLING_PYTHON_SETTINGS", `{"version":"3.9"}`)
+	t.Setenv("ENV_YAML", "{}")
+	t.Setenv("MY_VAR", "v")
+
+	childEnv := ChildEnv(nil)
+	assert.Equal(t, "v", childEnv["MY_VAR"])
+	assert.Equal(t, "{}", childEnv["ENV_YAML"])
+	assert.Equal(t, `{"version":"3.12"}`, childEnv["SLING_PYTHON_SETTINGS"])
+
+	childEnv = ChildEnv(map[string]string{"SLING_CLI_TOKEN": "c", "A": "1", "MY_VAR": "over", "SLING_PYTHON_SETTINGS": "{}"})
+	assert.Equal(t, "c", childEnv["SLING_CLI_TOKEN"])
+	assert.Equal(t, "1", childEnv["A"])
+	assert.Equal(t, "over", childEnv["MY_VAR"])
+	assert.Equal(t, `{"version":"3.12"}`, childEnv["SLING_PYTHON_SETTINGS"])
+
+	SetFrozenPythonSettingsForTest("")
+	assert.NotContains(t, ChildEnv(nil), "SLING_PYTHON_SETTINGS")
+}

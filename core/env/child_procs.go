@@ -2,8 +2,49 @@ package env
 
 import (
 	"os"
+	"strings"
 	"sync"
 )
+
+// frozenPythonSettings holds SLING_PYTHON_SETTINGS at process start. A later
+// os.Setenv (pipeline env, set step, env file) cannot change it.
+var frozenPythonSettings = os.Getenv("SLING_PYTHON_SETTINGS")
+
+// FrozenPythonSettings returns the value of SLING_PYTHON_SETTINGS at process start.
+func FrozenPythonSettings() string { return frozenPythonSettings }
+
+// SetFrozenPythonSettingsForTest sets the frozen value. It returns the restore function.
+func SetFrozenPythonSettingsForTest(v string) func() {
+	old := frozenPythonSettings
+	frozenPythonSettings = v
+	return func() { frozenPythonSettings = old }
+}
+
+// isChildEnvDropped reports a platform secret that a child process and
+// state.env must not see. The official build sets it.
+var isChildEnvDropped = func(key string) bool { return false }
+
+// ChildEnv returns the environment of a child process: the current environment
+// without platform secrets, plus extra. SLING_PYTHON_SETTINGS is the frozen value.
+func ChildEnv(extra map[string]string) map[string]string {
+	childEnv := map[string]string{}
+	for _, kv := range os.Environ() {
+		if key, val, ok := strings.Cut(kv, "="); ok && key != "" && !isChildEnvDropped(key) {
+			childEnv[key] = val
+		}
+	}
+	for key, val := range extra {
+		if !isChildEnvDropped(key) {
+			childEnv[key] = val
+		}
+	}
+	if frozenPythonSettings != "" {
+		childEnv["SLING_PYTHON_SETTINGS"] = frozenPythonSettings
+	} else {
+		delete(childEnv, "SLING_PYTHON_SETTINGS")
+	}
+	return childEnv
+}
 
 // liveChildProcs holds the running child processes. Some of them (e.g. the
 // duckdb sidecar) are not in sling's process group, so the CLI must kill them

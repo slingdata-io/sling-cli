@@ -200,3 +200,7 @@ func (hs Hooks) Execute() (err error) {
 	}
 	return nil
 }
+
+// ValidatePythonRequirement checks one package of a python step. The python
+// step sets it. Without the python step, it accepts all packages.
+var ValidatePythonRequirement = func(string) error { return nil }

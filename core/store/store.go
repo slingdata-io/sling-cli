@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql/driver"
+	"maps"
 	"os"
 	"strings"
 	"sync"
@@ -238,6 +239,8 @@ func ToConfigObject(t *sling.TaskExecution) (task *Task, replication *Replicatio
 
 	task.Config.Prepared = false
 
+	// own copy: the Env map is shared with the running task
+	task.Config.Env = maps.Clone(t.Config.Env)
 	delete(task.Config.Env, "SLING_PROJECT_ID")
 	delete(task.Config.Env, "SLING_CONFIG_PATH")
 	delete(task.Config.Env, "SLING_WORK_PATH")

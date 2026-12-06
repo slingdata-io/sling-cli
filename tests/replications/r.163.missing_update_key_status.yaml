@@ -1,0 +1,27 @@
+# SLING-663: a stream that fails before it has a dataflow must still send its error status.
+# The update_key column does not exist in the source table.
+source: SQLITE
+target: SQLITE
+
+hooks:
+  start:
+    - type: query
+      connection: SQLITE
+      query: |
+        drop table if exists main.status_993;
+        create table main.status_993 (id integer);
+        insert into main.status_993 values (1);
+
+  end:
+    - type: query
+      connection: SQLITE
+      query: drop table if exists main.status_993
+
+defaults:
+  mode: incremental
+  primary_key: [id]
+  update_key: updated_at
+
+streams:
+  main.status_993:
+    object: main.status_993_tgt

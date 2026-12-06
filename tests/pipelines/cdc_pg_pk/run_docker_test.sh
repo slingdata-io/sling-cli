@@ -1,7 +1,7 @@
 #!/bin/bash
 # CDC key detection on a Postgres source. Starts its own Postgres 16 with
 # wal_level=logical, runs the pipeline as a role with only REPLICATION and
-# SELECT, then checks that a table with no key fails fast.
+# SELECT, covers a source TRUNCATE, then checks that a table with no key fails fast.
 #
 # Usage: bash run_docker_test.sh
 
