@@ -60,22 +60,30 @@ func TestXMLDecoderZeroPrefixAndLargeIntsStayStrings(t *testing.T) {
 	}
 }
 
-func TestXMLKeepNumberAsString(t *testing.T) {
-	cases := map[string]bool{
-		"02134": true, "007": true, "-007": true, "+007": true, "00.5": true,
-		"0e5": true, "0x1Fp0": true, // hasZeroPrefix keeps these as text too
-		"0": false, "-0": false, "+0": false, "0.5": false, "-0.5": false, "0.": false, "42": false,
-		"9007199254740992": false, "-9007199254740992": false, // ±2^53 is exact
-		"9007199254740993": true, "-9007199254740993": true,
-		"1152921504606846977": true, "123456789012345678901234": true,
-		"1.5e300": false, "abc": false,
+func TestXMLDecoderParseValue(t *testing.T) {
+	cases := map[string]any{
+		"02134": "02134", "007": "007", "-007": "-007", "+007": "+007", "00.5": "00.5",
+		"0e5": "0e5", "0x1Fp0": "0x1Fp0", // hasZeroPrefix keeps these as text too
+		"0": 0.0, "-0": 0.0, "+0": 0.0, "0.5": 0.5, "-0.5": -0.5, "0.": 0.0, "42": 42.0, "+5": 5.0,
+		"9007199254740992": 9007199254740992.0, "-9007199254740992": -9007199254740992.0, // ±2^53 is exact
+		"9007199254740993": int64(9007199254740993), "-9007199254740993": int64(-9007199254740993),
+		"1152921504606846977": int64(1152921504606846977),
+		"9223372036854775808": "9223372036854775808", "123456789012345678901234": "123456789012345678901234",
+		"1.5e300": 1.5e300, "abc": "abc", "true": true, "t": "t",
 	}
+	xd := &xmlDecoder{}
 	for text, want := range cases {
-		assert.Equal(t, want, xmlKeepNumberAsString(text), text)
+		assert.Equal(t, want, xd.parseValue(text), text)
 		if hasZeroPrefix(text) {
-			assert.True(t, xmlKeepNumberAsString(text), "must agree with hasZeroPrefix: %s", text)
+			assert.Equal(t, text, xd.parseValue(text), "must agree with hasZeroPrefix: %s", text)
 		}
 	}
+
+	// jmespath/jq mode: big integers stay float64 as before, codes stay text
+	xd.floatInts = true
+	assert.Equal(t, float64(1152921504606846977), xd.parseValue("1152921504606846977"))
+	assert.Equal(t, 1.2345678901234568e+23, xd.parseValue("123456789012345678901234"))
+	assert.Equal(t, "02134", xd.parseValue("02134"))
 }
 
 func TestXMLZeroPrefixStreamTypes(t *testing.T) {
@@ -110,4 +118,16 @@ func TestXMLZeroPrefixStreamTypes(t *testing.T) {
 	typ, vals = col("qty")
 	assert.Equal(t, DecimalType, typ)
 	assert.Equal(t, []string{"42", "1.5"}, vals)
+
+	// jq compares big integers as numbers (int64 input would not match)
+	ds = NewDatastream(nil)
+	ds.Sp.Config.Jq = `select(.id > 100)`
+	require.NoError(t, ds.ConsumeXmlReader(strings.NewReader(xmlData)))
+	data, err = ds.Collect(0)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 1)
+	c := data.Columns.GetColumn("zip")
+	require.NotNil(t, c)
+	assert.Equal(t, StringType, c.Type)
+	assert.Equal(t, "02134", cast.ToString(data.Rows[0][c.Position-1]))
 }

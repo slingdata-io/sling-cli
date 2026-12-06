@@ -1475,6 +1475,7 @@ func (ds *Datastream) ConsumeXmlReader(reader io.Reader) (err error) {
 	}
 
 	decoder := NewXMLDecoder(reader2)
+	decoder.floatInts = ds.Sp.Config.Jmespath != "" || ds.Sp.Config.Jq != ""
 	js := NewJSONStream(ds, decoder, ds.Sp.Config.Flatten, ds.Sp.Config.Jmespath, ds.Sp.Config.Jq)
 	ds.it = ds.NewIterator(ds.Columns, js.NextFunc)
 
