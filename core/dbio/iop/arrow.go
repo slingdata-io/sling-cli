@@ -402,6 +402,7 @@ type ArrowWriter struct {
 	builders     []array.Builder
 	rowsBuffered int
 	decimals     decimalLimits
+	integers     integerLimits
 
 	// record path (WriteRecord): the record buffers go straight to the writer
 	recordsWritten int64
@@ -424,6 +425,7 @@ func NewArrowWriter(w io.Writer, columns Columns, opts ...ipc.Option) (a *ArrowW
 	// Create arrow schema from columns
 	a.arrowSchema = ColumnsToArrowSchema(columns)
 	a.decimals = newDecimalLimits(a.arrowSchema)
+	a.integers = newIntegerLimits(a.arrowSchema)
 
 	// Create arrow file writer
 	writerOpts := append([]ipc.Option{ipc.WithSchema(a.arrowSchema), ipc.WithAllocator(a.mem)}, opts...)
@@ -457,6 +459,7 @@ func NewArrowStreamWriter(w io.Writer, columns Columns, opts ...ipc.Option) (a *
 
 	a.arrowSchema = ColumnsToArrowSchema(columns)
 	a.decimals = newDecimalLimits(a.arrowSchema)
+	a.integers = newIntegerLimits(a.arrowSchema)
 
 	writerOpts := append([]ipc.Option{ipc.WithSchema(a.arrowSchema), ipc.WithAllocator(a.mem)}, opts...)
 	a.Writer = ipc.NewWriter(w, writerOpts...)
@@ -504,6 +507,9 @@ func (a *ArrowWriter) createBuilder(dtype arrow.DataType) array.Builder {
 
 func (a *ArrowWriter) WriteRow(row []any) error {
 	if err := a.decimals.Check(row); err != nil {
+		return err
+	}
+	if err := a.integers.Check(row); err != nil {
 		return err
 	}
 	for i, val := range row {
@@ -567,6 +573,89 @@ func (dl decimalLimits) Check(row []any) error {
 		}
 	}
 	return nil
+}
+
+// integerLimit is the Arrow integer type of a column.
+type integerLimit struct {
+	index int
+	name  string
+	dtype arrow.DataType
+}
+
+// integerLimits rejects a value that an Arrow integer column does not hold.
+// Without it, AppendToBuilder writes 0 for text and cuts fractions.
+type integerLimits []integerLimit
+
+func newIntegerLimits(schema *arrow.Schema) (il integerLimits) {
+	for i, f := range schema.Fields() {
+		switch f.Type.ID() {
+		case arrow.INT16, arrow.INT32, arrow.INT64:
+			il = append(il, integerLimit{i, f.Name, f.Type})
+		}
+	}
+	return il
+}
+
+func (il integerLimits) Check(row []any) error {
+	for _, l := range il {
+		if l.index >= len(row) || row[l.index] == nil || l.fits(row[l.index]) {
+			continue
+		}
+		val := row[l.index]
+		hint := "string"
+		if f, err := cast.ToFloat64E(val); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			fitsInt64 := f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63
+			hint = lo.Ternary(fitsInt64 && l.dtype.ID() != arrow.INT64, "bigint", "decimal")
+		}
+		return g.Error("value %v of column %s does not fit %s. Set a wider type for the column, for example with `columns: {%s: %s}`", val, l.name, l.dtype, l.name, hint)
+	}
+	return nil
+}
+
+// fits tells if AppendToBuilder writes val with no loss. It must accept the
+// same values as the cast in AppendToBuilder.
+func (l integerLimit) fits(val any) bool {
+	var n int64
+	switch v := val.(type) {
+	case int64:
+		n = v
+	case int32:
+		n = int64(v)
+	case int16:
+		n = int64(v)
+	case int:
+		n = int64(v)
+	case float32:
+		return l.fits(float64(v))
+	case float64:
+		if v != math.Trunc(v) || v < -(1<<63) || v >= 1<<63 {
+			return false
+		}
+		n = int64(v)
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return false
+		}
+		n = int64(v)
+	case uint64:
+		if v > math.MaxInt64 {
+			return false
+		}
+		n = int64(v)
+	default:
+		var err error
+		if n, err = cast.ToInt64E(val); err != nil {
+			return false
+		}
+	}
+
+	switch l.dtype.ID() {
+	case arrow.INT16:
+		return n >= math.MinInt16 && n <= math.MaxInt16
+	case arrow.INT32:
+		return n >= math.MinInt32 && n <= math.MaxInt32
+	}
+	return true
 }
 
 // DecimalFit finds the decimal type that holds a set of values with no loss.

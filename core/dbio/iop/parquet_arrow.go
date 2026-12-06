@@ -212,6 +212,7 @@ type ParquetArrowWriter struct {
 	rowsBuffered  int
 	decimalScales []*big.Rat
 	decimals      decimalLimits
+	integers      integerLimits
 
 	// record path (NewParquetArrowWriterFromSchema): no builders, records go
 	// straight to the writer
@@ -236,6 +237,7 @@ func NewParquetArrowWriter(w io.Writer, columns Columns, codec compress.Compress
 	// Create arrow schema from columns
 	p.arrowSchema = ColumnsToArrowSchema(columns)
 	p.decimals = newDecimalLimits(p.arrowSchema)
+	p.integers = newIntegerLimits(p.arrowSchema)
 
 	// Create parquet writer properties
 	writerProps := parquet.NewWriterProperties(
@@ -302,6 +304,9 @@ func (p *ParquetArrowWriter) createBuilder(dtype arrow.DataType) array.Builder {
 
 func (p *ParquetArrowWriter) WriteRow(row []any) error {
 	if err := p.decimals.Check(row); err != nil {
+		return err
+	}
+	if err := p.integers.Check(row); err != nil {
 		return err
 	}
 	for i, val := range row {
