@@ -2711,6 +2711,14 @@ func (conn *BaseConn) GenerateDDL(table Table, data iop.Dataset, temporary bool)
 	sm := NewSchemaMigrator(nil)
 
 	for _, col := range columns {
+		// Databricks accepts identity only on BIGINT. Keys also become BIGINT,
+		// because a foreign key needs the same type as the referenced column.
+		if conn.Self().GetType() == dbio.TypeDbDatabricks && !temporary && col.Type.IsInteger() &&
+			sm.IsEnabled() && sm.HasAutoIncrementEnabled() &&
+			(col.IsAutoIncrement() || col.IsPrimaryKey() || col.Metadata[iop.ColMetaForeignKey.String()] != "") {
+			col.Type = iop.BigIntType
+		}
+
 		// convert from general type to native type
 		nativeType, err := conn.Self().GetNativeType(col)
 		if err != nil {

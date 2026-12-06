@@ -399,9 +399,7 @@ metadata:
     JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
     JOIN pg_catalog.pg_class t ON t.relnamespace = n.oid AND t.relname = c.table_name
     JOIN pg_catalog.pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name
-    LEFT JOIN pg_catalog.pg_depend dep ON dep.refobjid = t.oid AND dep.refobjsubid = a.attnum
-    LEFT JOIN pg_catalog.pg_class seq_class ON seq_class.oid = dep.objid AND seq_class.relkind = 'S'
-    LEFT JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = seq_class.oid
+    LEFT JOIN pg_catalog.pg_sequence seq ON seq.seqrelid = pg_get_serial_sequence(quote_ident(c.table_schema) || '.' || quote_ident(c.table_name), c.column_name)::regclass
     LEFT JOIN pg_catalog.pg_description pd ON pd.objoid = t.oid AND pd.objsubid = a.attnum
     LEFT JOIN (
       SELECT con.conname, unnest(con.conkey) as attnum, con.conrelid

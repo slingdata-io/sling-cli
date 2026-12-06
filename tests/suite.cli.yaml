@@ -1783,6 +1783,7 @@
 #   streams: 5
 #   output_contains:
 #     - 'FK constraints found'
+#     - 'Next identity values'
 #     - 'Column descriptions found'
 #     - 'Table descriptions found'
 #     - 'execution succeeded'
