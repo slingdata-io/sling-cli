@@ -133,6 +133,15 @@ func TestTypeSupportsCDC(t *testing.T) {
 	}
 }
 
+func TestTypeSupportsSQLUpdate(t *testing.T) {
+	for _, tp := range []Type{TypeDbPostgres, TypeDbSnowflake, TypeDbDuckLake, TypeDbDynamoDB} {
+		assert.True(t, tp.SupportsSQLUpdate(), tp)
+	}
+	for _, tp := range []Type{TypeDbIceberg, TypeDbScyllaDB, TypeDbMongoDB} {
+		assert.False(t, tp.SupportsSQLUpdate(), tp)
+	}
+}
+
 func TestFirebirdTemplate(t *testing.T) {
 	fb := Type("firebird")
 	tpl, err := fb.Template(true)
