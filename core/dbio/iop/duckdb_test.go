@@ -1,6 +1,7 @@
 package iop
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -1158,6 +1159,102 @@ func TestDuckDbStreamMidStreamError(t *testing.T) {
 			}
 		})
 	})
+}
+
+// A query that DuckDB plans with no order (distinct, join, window) made the
+// arrow extension use its parallel COPY, which crashes the sidecar
+// (segfault, heap corruption) or writes a garbled stream.
+func TestDuckDbStreamUnordered(t *testing.T) {
+	queries := map[string]string{
+		"distinct": "select distinct i % 500000 as k, 'v' || (i % 500000) as s from range(2000000) t(i)",
+		"window":   "select i, 'v' || i as s, row_number() over (partition by i % 100 order by i) rn from range(1000000) t(i)",
+	}
+	expected := map[string]int{"distinct": 500000, "window": 1000000}
+
+	duckStreamModes(t, func(t *testing.T, formatProp string) {
+		duck := NewDuckDb(context.Background(), formatProp)
+		defer duck.Close()
+
+		for name, sql := range queries {
+			for i := 0; i < 3; i++ {
+				duckWithin(t, 120*time.Second, func() {
+					ds, err := duck.StreamContext(context.Background(), sql)
+					require.NoError(t, err, name)
+					count := 0
+					for range ds.Rows() {
+						count++
+					}
+					require.NoError(t, ds.Err(), name)
+					assert.Equal(t, expected[name], count, name)
+				})
+			}
+		}
+	})
+}
+
+// A sidecar that dies mid-stream must give a clean error with its exit
+// status, never a short result.
+func TestDuckDbStreamArrowProcDeath(t *testing.T) {
+	t.Setenv("SLING_DUCKDB_STALL_TIMEOUT", "0")
+	duck := NewDuckDb(context.Background(), "copy_format=arrow")
+	defer duck.Close()
+
+	duckWithin(t, 60*time.Second, func() {
+		ds, err := duck.StreamContext(context.Background(), "select i, repeat('x', 200) || i as s from range(50000000) t(i)")
+		require.NoError(t, err)
+
+		count := 0
+		for range ds.Rows() {
+			count++
+			if count == 1000 {
+				require.NoError(t, duck.Proc.Cmd.Process.Kill())
+			}
+		}
+		assert.Less(t, count, 50000000)
+		if assert.Error(t, ds.Err()) {
+			assert.True(t, IsDuckDbProcDeath(ds.Err()), ds.Err().Error())
+		}
+		ds.Close()
+
+		data, err := duck.Query("select 42 as n")
+		if assert.NoError(t, err) && assert.Len(t, data.Rows, 1) {
+			assert.EqualValues(t, 42, data.Rows[0][0])
+		}
+	})
+}
+
+// An arrow stream that ends with no end-of-stream marker is cut, even when
+// the query reports no error.
+func TestDuckOutputReaderCause(t *testing.T) {
+	eos := []byte{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
+	doneQuery := func() *duckDbQuery {
+		dq := &duckDbQuery{}
+		dq.setDone()
+		return dq
+	}
+
+	read := func(data []byte) *duckOutputReader {
+		r := &duckOutputReader{Reader: bytes.NewReader(data), dq: doneQuery(), arrow: true}
+		buf := make([]byte, 3) // small reads move the tail across calls
+		for {
+			if _, err := r.Read(buf); err != nil {
+				break
+			}
+		}
+		return r
+	}
+
+	assert.NoError(t, read(append([]byte("schema+batches"), eos...)).Cause(nil))
+	assert.Error(t, read([]byte("schema+batches, no end marker")).Cause(nil))
+	assert.Error(t, read(nil).Cause(nil))
+
+	// the query error explains a broken stream
+	dq := &duckDbQuery{}
+	dq.setErr(g.Error("duckdb process exited before query completed: signal: segmentation fault"))
+	r := &duckOutputReader{Reader: bytes.NewReader(nil), dq: dq, arrow: true}
+	err := r.Cause(g.Error("arrow/ipc: unknown error while reading: slice bounds out of range"))
+	assert.Contains(t, err.Error(), "segmentation fault")
+	assert.Contains(t, err.Error(), "slice bounds")
 }
 
 func TestDuckDbStreamEarlyClose(t *testing.T) {

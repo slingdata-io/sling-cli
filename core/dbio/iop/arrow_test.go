@@ -962,3 +962,63 @@ func TestArrowDecimalFit(t *testing.T) {
 		})
 	}
 }
+
+// A corrupt arrow stream must end in an error, never in a panic or a short
+// result. Bad binary offsets pass the ipc reader and panic in the row loop.
+func TestArrowReaderCorruptStream(t *testing.T) {
+	const batches, rowsPerBatch = 3, 100
+
+	var buf bytes.Buffer
+	schema := arrow.NewSchema([]arrow.Field{{Name: "wkb", Type: arrow.BinaryTypes.Binary}}, nil)
+	w := ipc.NewWriter(&buf, ipc.WithSchema(schema))
+	for b := 0; b < batches; b++ {
+		bld := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
+		for i := 0; i < rowsPerBatch; i++ {
+			bld.Append([]byte(strconv.Itoa(1000000000 + i))) // 10 bytes each
+		}
+		arr := bld.NewArray()
+		rec := array.NewRecordBatch(schema, []arrow.Array{arr}, rowsPerBatch)
+		require.NoError(t, w.Write(rec))
+		rec.Release()
+		arr.Release()
+	}
+	require.NoError(t, w.Close())
+	stream := buf.Bytes()
+
+	collect := func(data []byte) (int, error) {
+		ds := NewDatastreamContext(context.Background(), nil)
+		if err := ds.ConsumeArrowReaderStream(bytes.NewReader(data)); err != nil {
+			return 0, err
+		}
+		result, err := ds.Collect(0)
+		return len(result.Rows), err
+	}
+
+	n, err := collect(stream)
+	require.NoError(t, err)
+	require.Equal(t, batches*rowsPerBatch, n)
+
+	t.Run("bad offsets", func(t *testing.T) {
+		// offsets 10, 20, 30 of the last batch; move 20 past the data
+		pattern := []byte{10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0}
+		idx := bytes.LastIndex(stream, pattern)
+		require.Positive(t, idx)
+		bad := bytes.Clone(stream)
+		copy(bad[idx+4:], []byte{0, 0, 0xff, 0x7f})
+
+		var n int
+		var err error
+		assert.NotPanics(t, func() { n, err = collect(bad) })
+		assert.Error(t, err, "a short result (%d rows) with no error is data loss", n)
+	})
+
+	t.Run("cut body", func(t *testing.T) {
+		_, err := collect(stream[:len(stream)-500])
+		assert.Error(t, err)
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		_, err := collect(nil)
+		assert.Error(t, err)
+	})
+}

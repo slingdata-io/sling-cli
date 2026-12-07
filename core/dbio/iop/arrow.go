@@ -41,16 +41,38 @@ type ArrowReader struct {
 	nextRow            chan nextRow
 	schema             *arrow.Schema
 	columns            Columns
+	causer             streamCauser // nil when the source cannot explain a broken stream
+}
+
+// streamCauser is a stream source that can explain why its stream stopped.
+// A nil err is a clean end of the arrow stream.
+type streamCauser interface {
+	Cause(err error) error
+}
+
+// cause adds the reason of the source to a stream error, or checks a clean end.
+func (a *ArrowReader) cause(err error) error {
+	if a.causer == nil {
+		return err
+	}
+	return a.causer.Cause(err)
+}
+
+// sendErr gives err to the consumer, unless it stopped reading.
+func (a *ArrowReader) sendErr(err error) {
+	select {
+	case a.nextRow <- nextRow{err: err}:
+	case <-a.Context.Ctx.Done():
+	}
 }
 
 func NewArrowFileReader(reader *os.File, selected []string) (a *ArrowReader, err error) {
 	ctx := g.NewContext(context.Background())
 
-	// recover from panic
+	// a nil reader with no error would panic in the caller
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			ctx.CaptureErr(err)
+			a, err = nil, g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
 		}
 	}()
 
@@ -98,31 +120,30 @@ func NewArrowFileReader(reader *os.File, selected []string) (a *ArrowReader, err
 func NewArrowReader(reader io.Reader, selected []string) (a *ArrowReader, err error) {
 	ctx := g.NewContext(context.Background())
 
-	// recover from panic
+	// a nil reader with no error would panic in the caller
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			ctx.CaptureErr(err)
+			a, err = nil, g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
 		}
 	}()
 
 	mem := memory.NewGoAllocator()
 
-	// Create arrow reader
-	arrowReader, err := ipc.NewReader(reader, ipc.WithAllocator(mem))
-	if err != nil {
-		return a, g.Error(err, "could not create arrow reader")
-	}
-
 	a = &ArrowReader{
-		IpcReader: arrowReader,
-		nextRow:   make(chan nextRow, 10),
-		Context:   ctx,
-		Memory:    mem,
+		nextRow: make(chan nextRow, 10),
+		Context: ctx,
+		Memory:  mem,
+	}
+	a.causer, _ = reader.(streamCauser)
+
+	// Create arrow reader
+	a.IpcReader, err = ipc.NewReader(reader, ipc.WithAllocator(mem))
+	if err != nil {
+		return nil, g.Error(a.cause(err), "could not create arrow reader")
 	}
 
 	// Get schema
-	a.schema = arrowReader.Schema()
+	a.schema = a.IpcReader.Schema()
 
 	// Convert arrow schema to columns
 	a.columns = ArrowSchemaToColumns(a.schema)
@@ -258,11 +279,10 @@ func ArrowSchemaToColumns(schema *arrow.Schema) Columns {
 }
 
 func (a *ArrowReader) readRowsLoop() {
-	// recover from panic
+	// a corrupt batch can panic in the value reads; the consumer must get it
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			a.Context.CaptureErr(err)
+			a.sendErr(a.cause(g.Error("panic occurred while reading arrow rows! %v\n%s", r, string(debug.Stack()))))
 		}
 		close(a.nextRow)
 	}()
@@ -308,20 +328,15 @@ func (a *ArrowReader) readRowsLoop() {
 	}
 
 	// a truncated or failed stream ends Next() like a clean one
-	if err := a.IpcReader.Err(); err != nil {
-		select {
-		case a.nextRow <- nextRow{err: err}:
-		case <-a.Context.Ctx.Done():
-		}
+	if err := a.cause(a.IpcReader.Err()); err != nil {
+		a.sendErr(err)
 	}
 }
 
 func (a *ArrowReader) readFileRowsLoop() {
-	// recover from panic
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			a.Context.CaptureErr(err)
+			a.sendErr(g.Error("panic occurred while reading arrow rows! %v\n%s", r, string(debug.Stack())))
 		}
 		close(a.nextRow)
 	}()
@@ -330,7 +345,7 @@ func (a *ArrowReader) readFileRowsLoop() {
 	for i := 0; i < a.IpcFileReader.NumRecords(); i++ {
 		record, err := a.IpcFileReader.ReadAt(int64(i))
 		if err != nil {
-			a.nextRow <- nextRow{err: g.Error(err, "could not read record")}
+			a.sendErr(g.Error(err, "could not read record"))
 			return
 		}
 

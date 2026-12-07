@@ -1478,11 +1478,10 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 			return nil, err
 		}
 		if useArrow {
-			// without insertion order, the ARROWS writer mixes the batches of
-			// parallel threads in a pipe
-			statement = "SET preserve_insertion_order = true;\n" +
-				duckCopySQL(statement, out.path, "FORMAT ARROWS") +
-				";\nSET preserve_insertion_order = false"
+			// The parallel COPY of the arrow extension crashes the sidecar or
+			// garbles the stream. DuckDB picks it for a query with no order
+			// (distinct, join, window), even with preserve_insertion_order.
+			statement = duckCopySQL(statement, out.path, "FORMAT ARROWS, PRESERVE_ORDER true")
 		} else {
 			statement = duckCopySQL(statement, out.path, `FORMAT CSV, HEADER, NULLSTR '\N\'`)
 		}
@@ -1509,7 +1508,7 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 			out.Close()
 			return nil, g.Error(err, "could not read duckdb output")
 		}
-		reader = &duckOutputReader{Reader: reader, dq: dq}
+		reader = &duckOutputReader{Reader: reader, dq: dq, arrow: useArrow}
 	}
 
 	if cds, ok := opts["datastream"]; ok {
@@ -1609,12 +1608,24 @@ func (out *duckOutput) Close() {
 // error, so a query that fails mid-stream is an error and not a short result.
 type duckOutputReader struct {
 	io.Reader
-	dq   *duckDbQuery
-	last time.Time
+	dq    *duckDbQuery
+	last  time.Time
+	arrow bool
+	tail  [8]byte // the last bytes read, to find the arrow end-of-stream marker
 }
+
+var arrowEOS = [8]byte{0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0}
 
 func (r *duckOutputReader) Read(p []byte) (n int, err error) {
 	n, err = r.Reader.Read(p)
+	if r.arrow && n > 0 {
+		if n >= len(r.tail) {
+			copy(r.tail[:], p[n-len(r.tail):n])
+		} else {
+			copy(r.tail[:], r.tail[n:])
+			copy(r.tail[len(r.tail)-n:], p[:n])
+		}
+	}
 	if n > 0 && time.Since(r.last) > time.Second { // throttle lock churn
 		r.dq.touch()
 		r.last = time.Now()
@@ -1625,6 +1636,27 @@ func (r *duckOutputReader) Read(p []byte) (n int, err error) {
 		}
 	}
 	return n, err
+}
+
+// Cause explains why the arrow stream stopped. A nil err is a clean end: it is
+// an error only when the end-of-stream marker is missing. Otherwise it waits
+// briefly for the query to settle and adds its error (exit status, stderr).
+func (r *duckOutputReader) Cause(err error) error {
+	if err == nil {
+		if r.tail == arrowEOS {
+			return nil
+		}
+		err = g.Error("the arrow stream from duckdb ended before its end-of-stream marker")
+	}
+
+	// the watcher records a process death within about a second
+	for deadline := time.Now().Add(3 * time.Second); r.dq.getErr() == nil && !r.dq.isDone() && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if qErr := r.dq.getErr(); qErr != nil && !strings.Contains(err.Error(), qErr.Error()) {
+		return g.Error(qErr, err.Error())
+	}
+	return err
 }
 
 // duckCopySQL wraps a query in a COPY statement. The newline before the
