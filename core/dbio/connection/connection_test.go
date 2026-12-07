@@ -853,3 +853,22 @@ func TestConnectionCacheSkipsCancelled(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, db == again, "the live cached connection is not reused")
 }
+
+func TestAPISpecName(t *testing.T) {
+	cases := map[string]string{
+		"stripe":                        "stripe",
+		" Stripe ":                      "stripe",
+		"hubspot-v3":                    "hubspot-v3",
+		"file:///home/me/spec.yaml":     "custom",
+		"file://./spec.yaml":            "custom",
+		"https://example.com/spec.yaml": "custom",
+		"http://example.com/spec.yaml":  "custom",
+		"s3/bucket/spec.yaml":           "custom",
+		"C:\\specs\\my.yaml":            "custom",
+		"name: inline\nendpoints: {}":   "custom",
+		"":                              "custom",
+	}
+	for in, want := range cases {
+		assert.Equal(t, want, APISpecName(in), in)
+	}
+}

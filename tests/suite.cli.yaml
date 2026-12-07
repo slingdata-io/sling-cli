@@ -4341,6 +4341,29 @@
     - 'threaded rows a=2018 b=2018'
     - 'SUCCESS: threaded replication step reports rows'
 
+# API engine is free; only official specs need CLI Pro (SLING-491).
+- id: 943
+  name: 'Custom API spec runs without CLI Pro'
+  run: |
+    cd tests/specs/api_select_columns
+    SLING_CLI_TOKEN='' SLING_PROJECT_TOKEN='' sling run --src-conn API_SELECT_TEST --src-stream repo --tgt-object file:///tmp/api_free_test/repo.json
+  output_contains:
+    - 'wrote 1 rows'
+    - 'execution succeeded'
+  output_does_not_contain:
+    - 'to enable apis'
+
+# Needs the worker deploy of SLING-492 (the worker text "needs CLI Pro").
+- id: 944
+  name: 'Official API spec needs CLI Pro'
+  err: true
+  run: |
+    STRIPE_FREE_TEST='{type: api, spec: stripe, secrets: {api_key: sk_test_fake}}' SLING_CLI_TOKEN='' SLING_PROJECT_TOKEN='' sling conns test STRIPE_FREE_TEST
+  output_contains:
+    - 'needs CLI Pro'
+  output_does_not_contain:
+    - 'to enable apis'
+
 # `sling platform login` (SLING-533). The three cases need no server: they
 # check that the command fails fast and never prints or writes a token.
 - id: 947

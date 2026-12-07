@@ -470,6 +470,10 @@ func runTask(cfg *sling.Config, replication *sling.ReplicationConfig) (err error
 			taskMap["target_md5"] = task.Config.TgtConnMD5()
 			taskMap["target_type"] = task.Config.TgtConn.Type
 			taskMap["stream_id"] = task.Config.StreamID()
+
+			if task.Config.SrcConn.Type.IsAPI() {
+				taskMap["source_spec"] = connection.APISpecName(cast.ToString(task.Config.SrcConn.Data["spec"]))
+			}
 		}
 
 		if projectID != "" {
