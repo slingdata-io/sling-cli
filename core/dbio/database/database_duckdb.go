@@ -27,6 +27,8 @@ type DuckDbConn struct {
 
 	duck *iop.DuckDb
 
+	extensions []string // from the 'extensions' property
+
 	isInteractive bool
 }
 
@@ -47,6 +49,10 @@ func (conn *DuckDbConn) Init() error {
 
 	// init duckdb instance
 	conn.duck = iop.NewDuckDb(conn.Context().Ctx, g.MapToKVArr(conn.properties)...)
+
+	if err := conn.initExtensions(); err != nil {
+		return err
+	}
 
 	instance := Connection(conn)
 	conn.BaseConn.instance = &instance
@@ -189,10 +195,41 @@ func (conn *DuckDbConn) useADBC() bool {
 	return conn.BaseConn.UseADBC() && conn.adbc != nil
 }
 
+// initExtensions parses and validates the 'extensions' property.
+func (conn *DuckDbConn) initExtensions() (err error) {
+	conn.extensions, err = iop.ParseDuckDbExtensions(conn.GetProp("extensions"))
+	return err
+}
+
+// loadExtensions installs and loads the extensions of the 'extensions' property.
+// The sidecar loads them again in each new session.
+func (conn *DuckDbConn) loadExtensions() error {
+	useADBC := conn.useADBC()
+	for _, extension := range conn.extensions {
+		sql := iop.DuckDbExtensionSQL(extension) + noDebugKey
+		var err error
+		if useADBC {
+			_, err = conn.adbc.ExecMulti(sql)
+		} else if _, err = conn.duck.Exec(sql); err == nil {
+			conn.duck.AddExtension(extension)
+		}
+		if err != nil {
+			if gErr, ok := err.(*g.ErrType); ok {
+				err = gErr.OriginalError() // so that the message below shows first
+			}
+			return g.Error(err, "could not load duckdb extension '%s' from the 'extensions' property", extension)
+		}
+	}
+	return nil
+}
+
 func (conn *DuckDbConn) Connect(timeOut ...int) (err error) {
 	if conn.useADBC() {
 		if err = conn.adbc.Connect(timeOut...); err != nil {
 			return g.Error(err, "could not connect via ADBC")
+		}
+		if err = conn.loadExtensions(); err != nil {
+			return err
 		}
 		conn.SetProp("connected", "true")
 		conn.SetProp("connect_time", cast.ToString(time.Now()))
@@ -242,6 +279,10 @@ func (conn *DuckDbConn) Connect(timeOut ...int) (err error) {
 		if err != nil {
 			return g.Error(err, "could not init extensions")
 		}
+	}
+
+	if err = conn.loadExtensions(); err != nil {
+		return err
 	}
 
 	if _, _, err = conn.duck.CopyFormat(); err != nil {

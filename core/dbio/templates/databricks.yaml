@@ -286,14 +286,18 @@ metadata:
     order by ordinal_position
 
   primary_keys: |
-    select constraint_name as pk_name,
-           ordinal_position as position,
-           column_name
-    from information_schema.constraint_column_usage
-    where table_schema = lower('{schema}')
-      and table_name = lower('{table}')
-      and constraint_type = 'PRIMARY KEY'
-    order by ordinal_position
+    select kcu.constraint_name as pk_name,
+           kcu.ordinal_position as position,
+           kcu.column_name
+    from information_schema.key_column_usage kcu
+    join information_schema.table_constraints tc
+      on tc.constraint_catalog = kcu.constraint_catalog
+      and tc.constraint_schema = kcu.constraint_schema
+      and tc.constraint_name = kcu.constraint_name
+    where kcu.table_schema = lower('{schema}')
+      and kcu.table_name = lower('{table}')
+      and tc.constraint_type = 'PRIMARY KEY'
+    order by kcu.ordinal_position
 
   columns_full: describe table extended {schema}.{table}
 
@@ -347,11 +351,15 @@ metadata:
       c.comment AS description
     FROM information_schema.columns c
     LEFT JOIN (
-      SELECT column_name
-      FROM information_schema.constraint_column_usage
-      WHERE table_schema = lower('{schema}')
-        AND table_name = lower('{table}')
-        AND constraint_type = 'PRIMARY KEY'
+      SELECT kcu.column_name
+      FROM information_schema.key_column_usage kcu
+      JOIN information_schema.table_constraints tc
+        ON tc.constraint_catalog = kcu.constraint_catalog
+        AND tc.constraint_schema = kcu.constraint_schema
+        AND tc.constraint_name = kcu.constraint_name
+      WHERE kcu.table_schema = lower('{schema}')
+        AND kcu.table_name = lower('{table}')
+        AND tc.constraint_type = 'PRIMARY KEY'
     ) pk ON lower(pk.column_name) = lower(c.column_name)
     WHERE c.table_schema = lower('{schema}') AND c.table_name = lower('{table}')
     ORDER BY c.ordinal_position

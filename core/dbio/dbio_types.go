@@ -333,6 +333,15 @@ func (t Type) IsSingleWriterDB() bool {
 	return g.In(t, TypeDbDuckDb, TypeDbMotherDuck, TypeDbDuckLake)
 }
 
+// SupportsSQLUpdate is false for engines whose Exec cannot run a plain
+// SQL UPDATE (no SQL, or CQL that needs the full key in WHERE).
+func (t Type) SupportsSQLUpdate() bool {
+	return !g.In(t,
+		TypeDbIceberg, TypeDbScyllaDB, TypeDbMongoDB, TypeDbElasticsearch,
+		TypeDbOpenSearch, TypeDbAzureTable, TypeDbBigTable, TypeDbPrometheus,
+	)
+}
+
 // NameLong return the type long name
 func (t Type) NameLong() string {
 	mapping := map[Type]string{

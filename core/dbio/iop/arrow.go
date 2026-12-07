@@ -41,16 +41,38 @@ type ArrowReader struct {
 	nextRow            chan nextRow
 	schema             *arrow.Schema
 	columns            Columns
+	causer             streamCauser // nil when the source cannot explain a broken stream
+}
+
+// streamCauser is a stream source that can explain why its stream stopped.
+// A nil err is a clean end of the arrow stream.
+type streamCauser interface {
+	Cause(err error) error
+}
+
+// cause adds the reason of the source to a stream error, or checks a clean end.
+func (a *ArrowReader) cause(err error) error {
+	if a.causer == nil {
+		return err
+	}
+	return a.causer.Cause(err)
+}
+
+// sendErr gives err to the consumer, unless it stopped reading.
+func (a *ArrowReader) sendErr(err error) {
+	select {
+	case a.nextRow <- nextRow{err: err}:
+	case <-a.Context.Ctx.Done():
+	}
 }
 
 func NewArrowFileReader(reader *os.File, selected []string) (a *ArrowReader, err error) {
 	ctx := g.NewContext(context.Background())
 
-	// recover from panic
+	// a nil reader with no error would panic in the caller
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			ctx.CaptureErr(err)
+			a, err = nil, g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
 		}
 	}()
 
@@ -98,31 +120,30 @@ func NewArrowFileReader(reader *os.File, selected []string) (a *ArrowReader, err
 func NewArrowReader(reader io.Reader, selected []string) (a *ArrowReader, err error) {
 	ctx := g.NewContext(context.Background())
 
-	// recover from panic
+	// a nil reader with no error would panic in the caller
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			ctx.CaptureErr(err)
+			a, err = nil, g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
 		}
 	}()
 
 	mem := memory.NewGoAllocator()
 
-	// Create arrow reader
-	arrowReader, err := ipc.NewReader(reader, ipc.WithAllocator(mem))
-	if err != nil {
-		return a, g.Error(err, "could not create arrow reader")
-	}
-
 	a = &ArrowReader{
-		IpcReader: arrowReader,
-		nextRow:   make(chan nextRow, 10),
-		Context:   ctx,
-		Memory:    mem,
+		nextRow: make(chan nextRow, 10),
+		Context: ctx,
+		Memory:  mem,
+	}
+	a.causer, _ = reader.(streamCauser)
+
+	// Create arrow reader
+	a.IpcReader, err = ipc.NewReader(reader, ipc.WithAllocator(mem))
+	if err != nil {
+		return nil, g.Error(a.cause(err), "could not create arrow reader")
 	}
 
 	// Get schema
-	a.schema = arrowReader.Schema()
+	a.schema = a.IpcReader.Schema()
 
 	// Convert arrow schema to columns
 	a.columns = ArrowSchemaToColumns(a.schema)
@@ -148,7 +169,7 @@ func NewArrowReader(reader io.Reader, selected []string) (a *ArrowReader, err er
 }
 
 func (a *ArrowReader) Columns() Columns {
-	if len(a.selectedColIndices) > 0 && len(a.selectedColIndices) < len(a.columns) {
+	if len(a.selectedColIndices) > 0 {
 		newCols := make(Columns, len(a.selectedColIndices))
 		for i, ci := range a.selectedColIndices {
 			newCols[i] = a.columns[ci]
@@ -258,11 +279,10 @@ func ArrowSchemaToColumns(schema *arrow.Schema) Columns {
 }
 
 func (a *ArrowReader) readRowsLoop() {
-	// recover from panic
+	// a corrupt batch can panic in the value reads; the consumer must get it
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			a.Context.CaptureErr(err)
+			a.sendErr(a.cause(g.Error("panic occurred while reading arrow rows! %v\n%s", r, string(debug.Stack()))))
 		}
 		close(a.nextRow)
 	}()
@@ -308,20 +328,15 @@ func (a *ArrowReader) readRowsLoop() {
 	}
 
 	// a truncated or failed stream ends Next() like a clean one
-	if err := a.IpcReader.Err(); err != nil {
-		select {
-		case a.nextRow <- nextRow{err: err}:
-		case <-a.Context.Ctx.Done():
-		}
+	if err := a.cause(a.IpcReader.Err()); err != nil {
+		a.sendErr(err)
 	}
 }
 
 func (a *ArrowReader) readFileRowsLoop() {
-	// recover from panic
 	defer func() {
 		if r := recover(); r != nil {
-			err := g.Error("panic occurred! %#v\n%s", r, string(debug.Stack()))
-			a.Context.CaptureErr(err)
+			a.sendErr(g.Error("panic occurred while reading arrow rows! %v\n%s", r, string(debug.Stack())))
 		}
 		close(a.nextRow)
 	}()
@@ -330,7 +345,7 @@ func (a *ArrowReader) readFileRowsLoop() {
 	for i := 0; i < a.IpcFileReader.NumRecords(); i++ {
 		record, err := a.IpcFileReader.ReadAt(int64(i))
 		if err != nil {
-			a.nextRow <- nextRow{err: g.Error(err, "could not read record")}
+			a.sendErr(g.Error(err, "could not read record"))
 			return
 		}
 
@@ -402,6 +417,7 @@ type ArrowWriter struct {
 	builders     []array.Builder
 	rowsBuffered int
 	decimals     decimalLimits
+	integers     integerLimits
 
 	// record path (WriteRecord): the record buffers go straight to the writer
 	recordsWritten int64
@@ -424,6 +440,7 @@ func NewArrowWriter(w io.Writer, columns Columns, opts ...ipc.Option) (a *ArrowW
 	// Create arrow schema from columns
 	a.arrowSchema = ColumnsToArrowSchema(columns)
 	a.decimals = newDecimalLimits(a.arrowSchema)
+	a.integers = newIntegerLimits(a.arrowSchema)
 
 	// Create arrow file writer
 	writerOpts := append([]ipc.Option{ipc.WithSchema(a.arrowSchema), ipc.WithAllocator(a.mem)}, opts...)
@@ -457,6 +474,7 @@ func NewArrowStreamWriter(w io.Writer, columns Columns, opts ...ipc.Option) (a *
 
 	a.arrowSchema = ColumnsToArrowSchema(columns)
 	a.decimals = newDecimalLimits(a.arrowSchema)
+	a.integers = newIntegerLimits(a.arrowSchema)
 
 	writerOpts := append([]ipc.Option{ipc.WithSchema(a.arrowSchema), ipc.WithAllocator(a.mem)}, opts...)
 	a.Writer = ipc.NewWriter(w, writerOpts...)
@@ -504,6 +522,9 @@ func (a *ArrowWriter) createBuilder(dtype arrow.DataType) array.Builder {
 
 func (a *ArrowWriter) WriteRow(row []any) error {
 	if err := a.decimals.Check(row); err != nil {
+		return err
+	}
+	if err := a.integers.Check(row); err != nil {
 		return err
 	}
 	for i, val := range row {
@@ -567,6 +588,89 @@ func (dl decimalLimits) Check(row []any) error {
 		}
 	}
 	return nil
+}
+
+// integerLimit is the Arrow integer type of a column.
+type integerLimit struct {
+	index int
+	name  string
+	dtype arrow.DataType
+}
+
+// integerLimits rejects a value that an Arrow integer column does not hold.
+// Without it, AppendToBuilder writes 0 for text and cuts fractions.
+type integerLimits []integerLimit
+
+func newIntegerLimits(schema *arrow.Schema) (il integerLimits) {
+	for i, f := range schema.Fields() {
+		switch f.Type.ID() {
+		case arrow.INT16, arrow.INT32, arrow.INT64:
+			il = append(il, integerLimit{i, f.Name, f.Type})
+		}
+	}
+	return il
+}
+
+func (il integerLimits) Check(row []any) error {
+	for _, l := range il {
+		if l.index >= len(row) || row[l.index] == nil || l.fits(row[l.index]) {
+			continue
+		}
+		val := row[l.index]
+		hint := "string"
+		if f, err := cast.ToFloat64E(val); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			fitsInt64 := f == math.Trunc(f) && f >= -(1<<63) && f < 1<<63
+			hint = lo.Ternary(fitsInt64 && l.dtype.ID() != arrow.INT64, "bigint", "decimal")
+		}
+		return g.Error("value %v of column %s does not fit %s. Set a wider type for the column, for example with `columns: {%s: %s}`", val, l.name, l.dtype, l.name, hint)
+	}
+	return nil
+}
+
+// fits tells if AppendToBuilder writes val with no loss. It must accept the
+// same values as the cast in AppendToBuilder.
+func (l integerLimit) fits(val any) bool {
+	var n int64
+	switch v := val.(type) {
+	case int64:
+		n = v
+	case int32:
+		n = int64(v)
+	case int16:
+		n = int64(v)
+	case int:
+		n = int64(v)
+	case float32:
+		return l.fits(float64(v))
+	case float64:
+		if v != math.Trunc(v) || v < -(1<<63) || v >= 1<<63 {
+			return false
+		}
+		n = int64(v)
+	case uint:
+		if uint64(v) > math.MaxInt64 {
+			return false
+		}
+		n = int64(v)
+	case uint64:
+		if v > math.MaxInt64 {
+			return false
+		}
+		n = int64(v)
+	default:
+		var err error
+		if n, err = cast.ToInt64E(val); err != nil {
+			return false
+		}
+	}
+
+	switch l.dtype.ID() {
+	case arrow.INT16:
+		return n >= math.MinInt16 && n <= math.MaxInt16
+	case arrow.INT32:
+		return n >= math.MinInt32 && n <= math.MaxInt32
+	}
+	return true
 }
 
 // DecimalFit finds the decimal type that holds a set of values with no loss.

@@ -8,6 +8,7 @@ core:
   create_index_full: create {unique} index if not exists {index} on {table} ({cols}) {where}
   replace: replace into {table} ({names}) values({values})
   truncate_table: delete from {table}
+  cdc_truncate: delete from {table}
   insert_option: ""
 
   # SQLite supports all 4 merge strategies
@@ -314,10 +315,11 @@ default_value_map:
     "0": "false"
   from_general:
     "current_timestamp": "CURRENT_TIMESTAMP"
-    "current_timestamp_utc": "datetime('now','utc')"
+    # SQLite needs parentheses for each expression default
+    "current_timestamp_utc": "(datetime('now','utc'))"
     "current_date": "CURRENT_DATE"
     "current_time": "CURRENT_TIME"
-    "uuid()": "lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-' || '4' || substr(lower(hex(randomblob(2))),2) || '-' || substr('89ab',abs(random()) % 4 + 1, 1) || substr(lower(hex(randomblob(2))),2) || '-' || lower(hex(randomblob(6)))"
+    "uuid()": "(lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-' || '4' || substr(lower(hex(randomblob(2))),2) || '-' || substr('89ab',abs(random()) % 4 + 1, 1) || substr(lower(hex(randomblob(2))),2) || '-' || lower(hex(randomblob(6))))"
     "true": "1"
     "false": "0"
     "null": "NULL"

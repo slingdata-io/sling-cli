@@ -67,6 +67,10 @@ steps:
         customer_id INT NOT NULL,
         order_date DATETIME DEFAULT GETDATE(),
         status NVARCHAR(50) DEFAULT 'pending',
+        -- nullable: MySQL 8.0.22 rejects ALTER TABLE on a NOT NULL date column with an expression default
+        updated_at DATETIME2 DEFAULT SYSUTCDATETIME(),
+        order_day DATE DEFAULT CAST(GETDATE() AS DATE),
+        ref_id UNIQUEIDENTIFIER DEFAULT NEWID(),
         CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES dbo.sm_customers(customer_id)
       );
 
@@ -195,6 +199,26 @@ steps:
   - type: check
     check: int_parse(store.identity_count[0].cnt) >= 5
     message: "Expected at least 5 auto-increment columns, got {store.identity_count[0].cnt}"
+
+  # Expression defaults need parentheses in MySQL; check that they apply
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      INSERT INTO sm_orders (customer_id, status) VALUES (1, 'dflt')
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      SELECT count(*) as cnt FROM sm_orders
+      WHERE status = 'dflt' AND abs(timestampdiff(SECOND, updated_at, utc_timestamp(6))) < 300
+        AND order_day = current_date AND length(ref_id) = 36
+    into: dt_count
+
+  - type: log
+    message: "Expression defaults applied: {store.dt_count[0].cnt}"
+
+  - type: check
+    check: int_parse(store.dt_count[0].cnt) == 1
+    message: "Expected 1 row with expression defaults, got {store.dt_count[0].cnt}"
 
   # Validate column comments count
   - type: query

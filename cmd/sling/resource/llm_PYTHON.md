@@ -157,8 +157,8 @@ sling = Sling(
 # Column transformations
 transforms = [{
     "email": "lower(value)",
-    "full_name": "concat(record.first_name, ' ', record.last_name)",
-    "created_date": "date(record.created_at)"
+    "full_name": 'record.first_name + " " + record.last_name',
+    "created_date": 'date_format(record.created_at, "%Y-%m-%d")'
 }]
 sling = Sling(
     src_conn="postgres",
@@ -258,8 +258,8 @@ replication.run()
 # Set connection environment variables
 import os
 
-os.environ["POSTGRES_URL"] = "postgresql://user:pass@localhost:5432/db"
-os.environ["SNOWFLAKE_URL"] = "snowflake://user:pass@account/database/schema"
+os.environ["POSTGRES"] = "postgresql://user:pass@localhost:5432/db"
+os.environ["SNOWFLAKE"] = "snowflake://user:pass@account/database/schema"
 
 # Use connection names in Sling
 sling = Sling(

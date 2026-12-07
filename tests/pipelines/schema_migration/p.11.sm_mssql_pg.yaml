@@ -1,5 +1,5 @@
 # Schema Migration Comprehensive Test: MSSQL to PostgreSQL
-# Tests: Identity (5), FKs (4), Indexes (8), Defaults (8), Nullable (3), Descriptions (3)
+# Tests: Identity (5), FKs (4), Indexes (8), Defaults (13), Nullable (3), Descriptions (3)
 # Streams listed in WRONG order to test FK reordering
 
 env:
@@ -61,12 +61,17 @@ steps:
         customer_id INT NOT NULL,
         order_date DATETIME DEFAULT GETDATE(),
         status NVARCHAR(50) DEFAULT 'pending',
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        synced_at DATETIME DEFAULT GETUTCDATE(),
+        changed_at DATETIMEOFFSET DEFAULT SYSUTCDATETIME(),
+        local_at DATETIMEOFFSET DEFAULT SYSDATETIMEOFFSET(),
+        order_day DATE DEFAULT CAST(GETDATE() AS DATE),
         CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES dbo.sm_customers(customer_id)
       );
 
-      -- Table 5: sm_order_items (FKs to sm_orders and sm_products)
+      -- Table 5: sm_order_items (FKs to sm_orders and sm_products), descending identity
       CREATE TABLE dbo.sm_order_items (
-        item_id INT IDENTITY(1,1) PRIMARY KEY,
+        item_id INT IDENTITY(-1,-1) PRIMARY KEY,
         order_id INT NOT NULL,
         product_id INT NOT NULL,
         quantity INT DEFAULT 1,
@@ -186,6 +191,54 @@ steps:
   - type: check
     check: int_parse(store.identity_count[0].cnt) >= 5
     message: "Expected at least 5 identity columns, got {store.identity_count[0].cnt}"
+
+  # Inserts without an id must not collide with the loaded ids
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      WITH c AS (INSERT INTO public.sm_customers (email) VALUES ('seq@example.com') RETURNING customer_id),
+           o AS (INSERT INTO public.sm_orders (customer_id) VALUES (1) RETURNING order_id),
+           i AS (INSERT INTO public.sm_order_items (order_id, product_id) VALUES (1000, 100) RETURNING item_id)
+      SELECT c.customer_id, o.order_id, i.item_id FROM c, o, i
+    into: next_ids
+
+  - type: log
+    message: "Next identity values: {store.next_ids[0]}"
+
+  - type: check
+    check: int_parse(store.next_ids[0].customer_id) == 3 && int_parse(store.next_ids[0].order_id) == 1020 && int_parse(store.next_ids[0].item_id) == -3
+    message: "Expected next ids 3, 1020, -3, got {store.next_ids[0]}"
+
+  # Date/time defaults must translate (SQL Server sysutcdatetime() etc.) and give UTC now
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      SELECT count(*) as cnt FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'sm_orders'
+        AND column_name IN ('updated_at', 'synced_at', 'changed_at', 'local_at', 'order_day')
+        AND column_default IS NOT NULL
+        AND column_default NOT ILIKE '%sysutcdatetime%'
+        AND column_default NOT ILIKE '%convert%'
+    into: dt_default_count
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      SELECT CASE WHEN
+        abs(extract(epoch from updated_at - (now() at time zone 'UTC'))) < 300
+          AND abs(extract(epoch from synced_at - (now() at time zone 'UTC'))) < 300
+          AND abs(extract(epoch from changed_at - now())) < 300
+          AND abs(extract(epoch from local_at - now())) < 300
+          AND order_day = current_date THEN 1 ELSE 0 END as ok
+      FROM public.sm_orders WHERE order_id = 1020
+    into: dt_values
+
+  - type: log
+    message: "Date/time defaults found: {store.dt_default_count[0].cnt}, values ok: {store.dt_values[0].ok}"
+
+  - type: check
+    check: int_parse(store.dt_default_count[0].cnt) == 5 && int_parse(store.dt_values[0].ok) == 1
+    message: "Expected 5 translated date/time defaults with current values, got {store.dt_default_count[0].cnt} / {store.dt_values[0]}"
 
   # Validate column descriptions count
   - type: query

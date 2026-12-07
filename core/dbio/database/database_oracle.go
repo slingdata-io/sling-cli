@@ -300,6 +300,14 @@ func (conn *OracleConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 		return
 	}
 
+	// sqlldr cannot load char data into a BLOB as bytes, and HEXTORAW stops at 2000 bytes
+	for _, col := range columns {
+		if col.IsBinary() || g.In(strings.ToUpper(col.DbType), "BLOB", "RAW", "LONG RAW") {
+			g.Debug("column %s is binary. Using cursor instead of sqlldr...", col.Name)
+			return conn.BaseConn.InsertBatchStream(tableFName, ds)
+		}
+	}
+
 	ds, err = ds.Shape(columns)
 	if err != nil {
 		err = g.Error(err, "could not shape stream")

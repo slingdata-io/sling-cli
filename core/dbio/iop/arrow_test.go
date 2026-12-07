@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"math"
 	"math/big"
 	"math/rand"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/shopspring/decimal"
 	"github.com/slingdata-io/sling-cli/core/env"
+	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -723,6 +725,95 @@ func TestArrowWriterDecimalOverflow(t *testing.T) {
 	assert.Equal(t, "-99999999999999999999.500000000000000", GetValueFromArrowArray(rec.Column(0), 0))
 }
 
+// issue #854: the DuckDB parquet path writes through the Arrow IPC writer
+func TestArrowWriterRejectsLateIntegerValues(t *testing.T) {
+	columns := Columns{{Name: "price", Type: BigIntType}, {Name: "qty", Type: SmallIntType}}
+	var buf bytes.Buffer
+	aw, err := NewArrowWriter(&buf, columns)
+	require.NoError(t, err)
+	require.NoError(t, aw.WriteRow([]any{int64(1), int16(2)}))
+
+	for _, tc := range []struct {
+		row  []any
+		want string
+	}{
+		{[]any{"19.99", nil}, "value 19.99 of column price does not fit int64. Set a wider type for the column, for example with `columns: {price: decimal}`"},
+		{[]any{2.5, nil}, "`columns: {price: decimal}`"},
+		{[]any{"A-1", nil}, "`columns: {price: string}`"},
+		{[]any{nil, int64(40000)}, "value 40000 of column qty does not fit int16. Set a wider type for the column, for example with `columns: {qty: bigint}`"},
+		{[]any{nil, 1.5}, "`columns: {qty: decimal}`"},
+	} {
+		err := aw.WriteRow(tc.row)
+		require.Error(t, err, tc.row)
+		assert.Contains(t, err.Error(), tc.want)
+	}
+	for _, b := range aw.builders {
+		require.Equal(t, 1, b.Len()) // a rejected row appends nothing
+	}
+
+	require.NoError(t, aw.WriteRow([]any{"49", nil}))
+	require.NoError(t, aw.Close())
+	reader, err := ipc.NewFileReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	defer reader.Close()
+	rec, err := reader.Record(0)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, rec.NumRows())
+	assert.EqualValues(t, 49, GetValueFromArrowArray(rec.Column(0), 1))
+}
+
+func TestArrowIntegerLimitFits(t *testing.T) {
+	i16 := integerLimit{dtype: arrow.PrimitiveTypes.Int16}
+	i32 := integerLimit{dtype: arrow.PrimitiveTypes.Int32}
+	i64 := integerLimit{dtype: arrow.PrimitiveTypes.Int64}
+	for _, tc := range []struct {
+		l    integerLimit
+		val  any
+		fits bool
+	}{
+		{i64, int64(math.MaxInt64), true},
+		{i64, int32(-5), true},
+		{i64, 2.0, true},
+		{i64, float32(3), true},
+		{i64, 2.5, false},
+		{i64, math.NaN(), false},
+		{i64, math.Inf(1), false},
+		{i64, 1e19, false},
+		{i64, uint64(math.MaxInt64), true},
+		{i64, uint64(math.MaxInt64) + 1, false},
+		{i64, uint(math.MaxInt64) + 1, false},
+		{i64, uint8(7), true},
+		{i64, true, true},
+		{i64, "49", true},
+		{i64, "19.00", true}, // cast trims a zero fraction
+		{i64, "010", true},   // cast parses base 0: octal 8
+		{i64, "0x10", true},  // hex 16
+		{i64, "19.99", false},
+		{i64, "A-1", false},
+		{i64, " 5", false},
+		{i64, decimal.NewFromInt(5), false},
+		{i64, "9223372036854775808", false},
+		{i32, int64(math.MaxInt32), true},
+		{i32, int64(math.MaxInt32) + 1, false},
+		{i32, "-2147483649", false},
+		{i16, int64(math.MinInt16), true},
+		{i16, int(math.MaxInt16) + 1, false},
+		{i16, 40000.0, false},
+	} {
+		require.Equal(t, tc.fits, tc.l.fits(tc.val), "%T %v in %s", tc.val, tc.val, tc.l.dtype)
+		if !tc.fits {
+			continue
+		}
+		// a value that fits is written as cast reads it
+		b := array.NewBuilder(memory.DefaultAllocator, tc.l.dtype)
+		AppendToBuilder(b, &Column{}, tc.val)
+		arr := b.NewArray()
+		assert.EqualValues(t, cast.ToInt64(tc.val), GetValueFromArrowArray(arr, 0), "%T %v", tc.val, tc.val)
+		arr.Release()
+		b.Release()
+	}
+}
+
 // ratDecimal128 is the big.Rat reference for parseDecimal128.
 func ratDecimal128(s string, scale int32) (decimal128.Num, bool) {
 	rat, ok := new(big.Rat).SetString(s)
@@ -870,4 +961,64 @@ func TestArrowDecimalFit(t *testing.T) {
 			assert.Equal(t, c.typ, typ.String())
 		})
 	}
+}
+
+// A corrupt arrow stream must end in an error, never in a panic or a short
+// result. Bad binary offsets pass the ipc reader and panic in the row loop.
+func TestArrowReaderCorruptStream(t *testing.T) {
+	const batches, rowsPerBatch = 3, 100
+
+	var buf bytes.Buffer
+	schema := arrow.NewSchema([]arrow.Field{{Name: "wkb", Type: arrow.BinaryTypes.Binary}}, nil)
+	w := ipc.NewWriter(&buf, ipc.WithSchema(schema))
+	for b := 0; b < batches; b++ {
+		bld := array.NewBinaryBuilder(memory.DefaultAllocator, arrow.BinaryTypes.Binary)
+		for i := 0; i < rowsPerBatch; i++ {
+			bld.Append([]byte(strconv.Itoa(1000000000 + i))) // 10 bytes each
+		}
+		arr := bld.NewArray()
+		rec := array.NewRecordBatch(schema, []arrow.Array{arr}, rowsPerBatch)
+		require.NoError(t, w.Write(rec))
+		rec.Release()
+		arr.Release()
+	}
+	require.NoError(t, w.Close())
+	stream := buf.Bytes()
+
+	collect := func(data []byte) (int, error) {
+		ds := NewDatastreamContext(context.Background(), nil)
+		if err := ds.ConsumeArrowReaderStream(bytes.NewReader(data)); err != nil {
+			return 0, err
+		}
+		result, err := ds.Collect(0)
+		return len(result.Rows), err
+	}
+
+	n, err := collect(stream)
+	require.NoError(t, err)
+	require.Equal(t, batches*rowsPerBatch, n)
+
+	t.Run("bad offsets", func(t *testing.T) {
+		// offsets 10, 20, 30 of the last batch; move 20 past the data
+		pattern := []byte{10, 0, 0, 0, 20, 0, 0, 0, 30, 0, 0, 0}
+		idx := bytes.LastIndex(stream, pattern)
+		require.Positive(t, idx)
+		bad := bytes.Clone(stream)
+		copy(bad[idx+4:], []byte{0, 0, 0xff, 0x7f})
+
+		var n int
+		var err error
+		assert.NotPanics(t, func() { n, err = collect(bad) })
+		assert.Error(t, err, "a short result (%d rows) with no error is data loss", n)
+	})
+
+	t.Run("cut body", func(t *testing.T) {
+		_, err := collect(stream[:len(stream)-500])
+		assert.Error(t, err)
+	})
+
+	t.Run("empty", func(t *testing.T) {
+		_, err := collect(nil)
+		assert.Error(t, err)
+	})
 }

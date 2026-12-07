@@ -1,0 +1,72 @@
+# The python step runs code through uv, shares state and hides platform secrets.
+steps:
+  - type: set
+    map:
+      who: sling
+
+  - type: python
+    id: py1
+    code: |
+      import json, os
+      with open(os.environ["SLING_STATE_FILE"]) as f:
+          state = json.load(f)
+      assert "state" in state
+      secret_seen = "SLING_AGENT_KEY" in os.environ
+      with open(os.environ["SLING_OUTPUT_FILE"], "w") as f:
+          json.dump({"n": 3, "secret_seen": secret_seen}, f)
+      print("hello-from-python")
+
+  - type: check
+    check: state.py1.output.n == 3
+
+  - type: check
+    check: state.py1.output.secret_seen == false
+
+  - type: check
+    check: contains(state.py1.stdout, "hello-from-python")
+
+  - type: python
+    id: py2
+    packages: ["six==1.16.0"]
+    args: ["{state.py1.output.n}"]
+    code: |
+      import sys, six
+      print("six " + six.__version__ + " arg " + sys.argv[1])
+
+  - type: log
+    message: "py2 => {state.py2.stdout}"
+
+  - type: python
+    id: py3
+    code: |
+      # /// script
+      # dependencies = ["iniconfig==2.0.0"]
+      # ///
+      import iniconfig
+      print("pep723 " + iniconfig.__name__)
+
+  - type: write
+    to: local//tmp/sling_p69_requirements.txt
+    content: |
+      # pinned for the test
+      six==1.16.0  # inline comment
+
+  - type: python
+    id: py5
+    requirements: /tmp/sling_p69_requirements.txt
+    code: |
+      import six
+      print("reqfile six " + six.__version__)
+
+  - type: check
+    check: contains(state.py5.stdout, "reqfile six 1.16.0")
+
+  - type: python
+    id: py4
+    packages: ["foo @ https://x"]
+    code: |
+      print("not reached")
+    on_failure: warn
+
+  - type: check
+    check: contains(state.py4.error, "direct references are not allowed")

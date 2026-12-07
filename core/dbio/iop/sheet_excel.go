@@ -31,9 +31,11 @@ func NewExcelDataset(reader io.Reader, props map[string]string) (data Dataset, e
 	sheetName := props["sheet"]
 	sheetRange := ""
 
-	if sheetNameArr := strings.Split(sheetName, "!"); len(sheetNameArr) == 2 {
-		sheetName = sheetNameArr[0]
-		sheetRange = sheetNameArr[1]
+	// "!" separates the range, but is also valid in a sheet name
+	if i := strings.LastIndex(sheetName, "!"); i >= 0 {
+		if idx, _ := xls.File.GetSheetIndex(sheetName); idx == -1 {
+			sheetName, sheetRange = sheetName[:i], sheetName[i+1:]
+		}
 	}
 	if sheetName == "" {
 		sheetName = xls.Sheets[0] // if sheet is blank, use first
@@ -187,8 +189,33 @@ func (xls *Excel) readRows(sheet string) ([][]string, error) {
 	}
 	defer restore()
 
-	rows, err := xls.File.GetRows(sheet)
+	// excelize's GetRows discards the error of Columns, so a malformed row
+	// silently truncates the sheet. Iterate to propagate it. Interior blank
+	// rows are kept and trailing ones dropped, as GetRows does.
+	iter, err := xls.File.Rows(sheet)
 	if err != nil {
+		return nil, g.Error(err, "could not get rows for sheet %s", sheet)
+	}
+	var rows, blanks [][]string
+	for iter.Next() {
+		row, err := iter.Columns()
+		if err != nil {
+			iter.Close()
+			return nil, g.Error(err, "could not get rows for sheet %s", sheet)
+		}
+		if len(row) == 0 {
+			blanks = append(blanks, nil)
+			continue
+		}
+		rows = append(rows, blanks...)
+		blanks = blanks[:0]
+		rows = append(rows, row)
+	}
+	if err := iter.Error(); err != nil {
+		iter.Close()
+		return nil, g.Error(err, "could not get rows for sheet %s", sheet)
+	}
+	if err := iter.Close(); err != nil {
 		return nil, g.Error(err, "could not get rows for sheet %s", sheet)
 	}
 	return rows, nil

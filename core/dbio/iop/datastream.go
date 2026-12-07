@@ -1449,8 +1449,7 @@ func (ds *Datastream) ConsumeJsonReader(reader io.Reader) (err error) {
 		reader2 = newReader
 	}
 
-	decoder := json.NewDecoder(reader2)
-	js := NewJSONStream(ds, decoder, ds.Sp.Config.Flatten, ds.Sp.Config.Jmespath, ds.Sp.Config.Jq)
+	js := ds.newJSONStream(reader2)
 	ds.it = ds.NewIterator(ds.Columns, js.NextFunc)
 
 	err = ds.Start()
@@ -1475,6 +1474,7 @@ func (ds *Datastream) ConsumeXmlReader(reader io.Reader) (err error) {
 	}
 
 	decoder := NewXMLDecoder(reader2)
+	decoder.floatInts = ds.Sp.Config.Jmespath != "" || ds.Sp.Config.Jq != ""
 	js := NewJSONStream(ds, decoder, ds.Sp.Config.Flatten, ds.Sp.Config.Jmespath, ds.Sp.Config.Jq)
 	ds.it = ds.NewIterator(ds.Columns, js.NextFunc)
 
@@ -1683,15 +1683,10 @@ func (ds *Datastream) ConsumeJsonReaderChl(readerChn chan *ReaderReady, isXML bo
 			reader2 = newReader
 		}
 
-		var decoder decoderLike
 		if isXML {
-			decoder = xml.NewDecoder(reader2)
-		} else {
-			decoder = json.NewDecoder(reader2)
+			return NewJSONStream(ds, xml.NewDecoder(reader2), ds.Sp.Config.Flatten, ds.Sp.Config.Jmespath, ds.Sp.Config.Jq), nil
 		}
-		jsNew := NewJSONStream(ds, decoder, ds.Sp.Config.Flatten, ds.Sp.Config.Jmespath, ds.Sp.Config.Jq)
-
-		return jsNew, nil
+		return ds.newJSONStream(reader2), nil
 	}
 
 	first, ok := <-readerChn

@@ -41,7 +41,7 @@ The Sling Platform (hosted at `api.slingdata.io`, UI at `platform.slingdata.io`)
 - **Project token**: A scoped API token (36-character UUID) that authenticates requests for one project. Created in `Settings > API Tokens` on the platform UI.
 - **Project file**: A YAML/SQL file stored in the project (e.g. `replications/hackernews.yaml`). Synced from local disk via `sling platform sync`.
 - **Job**: A scheduled or triggerable definition pointing at a project file, with its own `schedules`, `streams`, `config`, `notification_settings`, etc. Job IDs have the prefix `job_`.
-- **Execution**: One run of a job. Execution IDs have the prefix `exec_`.
+- **Execution**: One run of a job. Execution IDs are 27-character KSUIDs (for example `3N2QQvYAT7vxtMY94eyfeEqemtl`). They have no prefix.
 
 ### Relationship to the rest of the CLI
 
@@ -204,7 +204,7 @@ Flags:
 - `--streams <s1,s2,...>` — comma-separated list of streams to run. Overrides the job's configured streams for this run.
 - `--full-refresh` — run with `mode: full-refresh`. Overrides the job's configured mode for this run.
 
-The positional argument must begin with `job_` or the CLI rejects it as invalid. On start, prints `Started Job (exec_id=exec_...)`.
+The positional argument must begin with `job_` or the CLI rejects it as invalid. On start, prints `Started Job (exec_id=<exec-id>)`.
 
 ---
 
@@ -322,8 +322,8 @@ Columns (table): `Name`, `Exec ID`, `Job ID`, `Start Time`, `Rows`, `Bytes`, `St
 Fetch the full server-side status record for one execution as pretty-printed JSON.
 
 ```bash
-sling platform executions status exec_abc123
-sling platform executions status exec_abc123 | jq '.status_map'
+sling platform executions status 3N2QQvYAT7vxtMY94eyfeEqemtl
+sling platform executions status 3N2QQvYAT7vxtMY94eyfeEqemtl | jq '.status_map'
 ```
 
 Uses `GET /execution/list?filters=%7B%22exec_id%22%3A%22...%22%7D`.
@@ -333,7 +333,7 @@ Uses `GET /execution/list?filters=%7B%22exec_id%22%3A%22...%22%7D`.
 Cancel a running execution.
 
 ```bash
-sling platform executions cancel exec_abc123
+sling platform executions cancel 3N2QQvYAT7vxtMY94eyfeEqemtl
 ```
 
 Uses `POST /execution/cancel` with body `{"exec_id": "<id>"}`.
@@ -538,7 +538,7 @@ The full `Job` JSON shape accepted by `save` and returned by `get`:
     "policy": "queue",
     "retry": false,
     "retries": 2,
-    "timeout": 3600,
+    "timeout": 60,
     "binary_channel": "stable"
   },
 
@@ -570,7 +570,7 @@ The full `Job` JSON shape accepted by `save` and returned by `get`:
 | `project_id` | string | Set by server from token; you do not need to provide. |
 | `file_name` | string | Path to the YAML file in the project (e.g. `replications/foo.yaml`). Must exist via `sync` first. |
 | `name` | string | Human-readable job name. |
-| `type` | enum | `replication` \| `pipeline` \| `query` \| `monitor`. Required. |
+| `type` | enum | `replication` \| `pipeline` \| `query` \| `monitor` \| `build`. Required. |
 | `description` | string | Optional. |
 | `status` | string | `OK` \| `Error` \| `Failing`. Defaults to `OK` on create. |
 | `active` | bool | If true, runs on `schedules`. Requires paid plan. |
@@ -584,7 +584,7 @@ The full `Job` JSON shape accepted by `save` and returned by `get`:
 | `config.mode` | string | `full-refresh` \| `incremental` \| `truncate` \| `snapshot` \| `backfill`. |
 | `config.threads` | int | Parallelism. `>1` requires paid plan. |
 | `config.retries` | int | Retry count on failure. |
-| `config.timeout` | float | Seconds. |
+| `config.timeout` | float | Minutes. `0` or unset = no limit. |
 | `config.policy` | enum | `cancel` \| `queue` \| `skip` — what to do when a new run starts while one is running. |
 | `config.variables` | `[{key,val}]` | Runtime env vars. `SLING_AGENT_ID` here pins the job to an agent. |
 | `config.binary_channel` | enum | `stable` \| `development`. |

@@ -9,6 +9,7 @@ defaults:
 continuous:
   interval: 5s
   status_interval: 1h
+  max_rows: 1000
 
 streams:
   cdc_cont_db.orders:

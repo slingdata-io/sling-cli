@@ -1114,6 +1114,21 @@ func TestDatastreamBatchReleasesRows(t *testing.T) {
 	assert.LessOrEqual(t, aliveBatches, 2, "consumed batches stay in memory")
 }
 
+// SetBatchLimit can set a limit lower than the rows already in the current batch.
+func TestBatchClosesWhenLimitIsBelowCount(t *testing.T) {
+	cols := NewColumnsFromFields("a")
+	ds := NewDatastream(cols)
+	batch := ds.NewBatch(cols)
+	for i := range 5 {
+		batch.Push([]any{i})
+	}
+	require.False(t, batch.Closed())
+
+	batch.Limit = 2
+	batch.Push([]any{5})
+	require.True(t, batch.Closed())
+}
+
 func shapeBatch(t *testing.T, src, tgt []string, row []any) (*Batch, []any, error) {
 	t.Helper()
 	srcCols := NewColumnsFromFields(src...)
@@ -1365,6 +1380,31 @@ func TestDatastreamStatsSnapshotBeforeRows(t *testing.T) {
 		for range ds.Rows() {
 		}
 	})
+}
+
+// The consumer sets key metadata on a copy of the stream columns (writeToDb ->
+// Table.SetKeys) while the producer copies them for the stats. The copy shares
+// the Metadata map with the stream columns.
+func TestDeepCloneConcurrentSetMetadata(t *testing.T) {
+	cols := NewColumns(Column{Name: "id", Type: BigIntType, Metadata: map[string]string{"a": "1"}})
+	tgtCols := NewColumns(cols...)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 2000 {
+			tgtCols.SetMetadata(UpdateKey.MetadataKey()+cast.ToString(i%50), "source", "id")
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			assert.Equal(t, "source", cols.deepClone()[0].Metadata[UpdateKey.MetadataKey()+"0"])
+			return
+		default:
+			_ = cols.deepClone()
+		}
+	}
 }
 
 // BenchmarkDatastreamStartRows runs rows through Start, MakeDataFlow and

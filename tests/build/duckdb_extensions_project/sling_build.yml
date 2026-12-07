@@ -1,0 +1,5 @@
+# Fixture for the DuckDB `extensions` connection property (#866). No target:
+# the tests pass --target to a DuckDB connection defined in the suite's env.
+
+defaults:
+  mode: full-refresh

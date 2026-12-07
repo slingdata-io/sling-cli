@@ -28,6 +28,7 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 		err = g.Error(err, "Could not parse source stream text")
 		return t.df, err
 	}
+	isCustomSQL := sTable.IsQuery()
 
 	// get source columns
 	st := sTable
@@ -50,7 +51,7 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 		sTable.Columns, err = sm.GetExtendedColumnMetadata(srcConn, sTable, sTable.Columns)
 		if err != nil {
 			err = g.Error(err, "Could not get extended column metadata for schema migration")
-			return
+			return t.df, err
 		}
 	}
 
@@ -152,6 +153,9 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 	// make them return hex WKB so duckdb can parse them at export
 	selectFields = sTable.GeometryWKBFields(selectFields)
 
+	// some drivers cannot read Oracle XMLTYPE or SQL Server hierarchyid
+	selectFields = sTable.TextCastFields(selectFields)
+
 	// the driver cannot read AggregateFunction columns; read final values
 	selectFields = sTable.FinalizeAggregateFields(selectFields)
 
@@ -167,7 +171,7 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 		// in case column casing needs adjustment
 		updateCol := sTable.Columns.GetColumn(cfg.Source.UpdateKey)
 		if updateCol == nil {
-			return df, g.Error("did not find update_key: %s", cfg.Source.UpdateKey)
+			return t.df, g.Error("did not find update_key: %s", cfg.Source.UpdateKey)
 		} else if updateCol.Name != "" {
 			cfg.Source.UpdateKey = updateCol.Name // overwrite with correct casing
 		}
@@ -323,6 +327,10 @@ func (t *TaskExecution) ReadFromDB(cfg *Config, srcConn database.Connection) (df
 			// If sTable.SQL is already a query (e.g. from incremental template or custom SQL),
 			// it means the field selection (cfg.Source.Select) is assumed to be handled by its construction.
 			selectFields = []string{"*"}
+			if isCustomSQL {
+				// still cast the columns of the query that the driver cannot read
+				selectFields = sTable.TextCastFields(sTable.GeometryWKBFields(selectFields))
+			}
 		}
 
 		sTable.SQL = sTable.Select(database.SelectOptions{
@@ -460,16 +468,16 @@ func (t *TaskExecution) ReadFromFile(cfg *Config, tgtConn database.Connection) (
 				rangeArr := strings.Split(*cfg.Source.Options.Range, ",")
 				start, err := cast.ToTimeE(rangeArr[0])
 				if err != nil {
-					return df, g.Error(err, "invalid start timestamp value: %s", rangeArr[0])
+					return t.df, g.Error(err, "invalid start timestamp value: %s", rangeArr[0])
 				}
 				end, err := cast.ToTimeE(rangeArr[1])
 				if err != nil {
-					return df, g.Error(err, "invalid end timestamp value: %s", rangeArr[1])
+					return t.df, g.Error(err, "invalid end timestamp value: %s", rangeArr[1])
 				}
 
 				rangeURIs, err := iop.GeneratePartURIsFromRange(mask, cfg.Source.UpdateKey, start, end)
 				if err != nil {
-					return df, g.Error(err, "could not generate uris from range")
+					return t.df, g.Error(err, "could not generate uris from range")
 				}
 
 				fsCfg.FileSelect = rangeURIs
@@ -480,7 +488,7 @@ func (t *TaskExecution) ReadFromFile(cfg *Config, tgtConn database.Connection) (
 			} else if cfg.IncrementalVal != nil {
 				valueTime, err := cast.ToTimeE(cfg.IncrementalVal)
 				if err != nil {
-					return df, g.Error(err, "could not parse time incremental value: %#v", cfg.IncrementalVal)
+					return t.df, g.Error(err, "could not parse time incremental value: %#v", cfg.IncrementalVal)
 				}
 
 				uri = g.Rm(uri, iop.GetISO8601DateMap(valueTime))

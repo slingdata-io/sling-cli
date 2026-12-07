@@ -675,6 +675,71 @@ func TestTableFinalizeAggregateFields(t *testing.T) {
 	assert.Equal(t, "select `id`, finalizeAggregation(`min_ts`) as `min_ts`, finalizeAggregation(`cnt`) as `cnt`, `mx` from `db`.`agg`", sql)
 }
 
+func TestTableSelectCastColumns(t *testing.T) {
+	// SQL Server (issue #856): spatial columns as hex WKB, hierarchyid as text
+	for _, dialect := range []dbio.Type{dbio.TypeDbSQLServer, dbio.TypeDbAzure} {
+		table := Table{
+			Name:    "t",
+			Schema:  "dbo",
+			Dialect: dialect,
+			Columns: iop.Columns{
+				{Name: "id", Type: iop.IntegerType, DbType: "int"},
+				{Name: "Shape", Type: iop.GeometryType, DbType: "geometry"},
+				{Name: "geo", Type: iop.GeometryType, DbType: "geography"},
+				{Name: "node", Type: iop.TextType, DbType: "hierarchyid"},
+			},
+		}
+
+		sql := table.Select(SelectOptions{Fields: table.GeometryWKBFields([]string{"*"})})
+		assert.Equal(t, `select "id", convert(varchar(max), ("Shape").AsBinaryZM(), 2) as "Shape", convert(varchar(max), ("geo").AsBinaryZM(), 2) as "geo", ("node").ToString() as "node" from "dbo"."t"`, sql, dialect)
+
+		// a table stream with no field list
+		assert.Equal(t, `select "id", "Shape", "geo", ("node").ToString() as "node" from "dbo"."t"`, table.Select(), dialect)
+
+		sql = table.Select(SelectOptions{Fields: table.GeometryWKBFields([]string{"id", "SHAPE as s", "node as path"})})
+		assert.Equal(t, `select "id", convert(varchar(max), ("Shape").AsBinaryZM(), 2) as "s", ("node").ToString() as "path" from "dbo"."t"`, sql, dialect)
+	}
+
+	// a custom SQL stream is wrapped with the casts of the task
+	query, err := ParseTableName("select id, shape, node from dbo.t", dbio.TypeDbSQLServer)
+	assert.NoError(t, err)
+	query.Columns = iop.Columns{
+		{Name: "id", DbType: "int"},
+		{Name: "shape", Type: iop.GeometryType, DbType: "geometry"},
+		{Name: "node", DbType: "hierarchyid"},
+	}
+	fields := query.TextCastFields(query.GeometryWKBFields([]string{"*"}))
+	assert.Equal(t, "select \"id\", convert(varchar(max), (\"shape\").AsBinaryZM(), 2) as \"shape\", (\"node\").ToString() as \"node\" from (\nselect id, shape, node from dbo.t\n) t", query.Select(SelectOptions{Fields: fields}))
+	// a query keeps `*`, so the SQL of an earlier Select is not cast twice
+	assert.Equal(t, "select id, shape, node from dbo.t", query.Select(SelectOptions{Fields: []string{"*"}}))
+
+	// other dialects do not cast hierarchyid
+	pg := Table{Name: "t", Schema: "public", Dialect: dbio.TypeDbPostgres, Columns: iop.Columns{{Name: "node", DbType: "hierarchyid"}}}
+	assert.Equal(t, `select * from "public"."t"`, pg.Select())
+
+	// Oracle XMLTYPE as CLOB
+	ora := Table{
+		Name:    "T",
+		Schema:  "S",
+		Dialect: dbio.TypeDbOracle,
+		Columns: iop.Columns{{Name: "ID", DbType: "NUMBER"}, {Name: "DOC", DbType: "XMLTYPE"}},
+	}
+	assert.Equal(t, `select "ID", ("DOC").getclobval() as "DOC" from "S"."T"`, ora.Select())
+	assert.Equal(t, `select ("DOC").getclobval() as "X" from "S"."T"`, ora.Select(SelectOptions{Fields: []string{"doc as X"}}))
+	ora.SQL = "select id, doc from S.T"
+	assert.Equal(t, "select \"ID\", (\"DOC\").getclobval() as \"DOC\" from (\nselect id, doc from S.T\n) t", ora.Select(SelectOptions{Fields: ora.TextCastFields(nil)}))
+	assert.Equal(t, "select id, doc from S.T", ora.Select())
+
+	// MySQL and BigQuery geometry
+	my := Table{Name: "t", Schema: "db", Dialect: dbio.TypeDbMySQL, Columns: iop.Columns{{Name: "id"}, {Name: "g", Type: iop.GeometryType}}}
+	assert.Equal(t, []string{"id", "hex(st_aswkb(`g`)) as `g`"}, my.GeometryWKBFields(nil))
+	assert.Equal(t, []string{"-id"}, my.GeometryWKBFields([]string{"-id"}))
+	bq := Table{Name: "t", Schema: "ds", Dialect: dbio.TypeDbBigQuery, Columns: iop.Columns{{Name: "id"}, {Name: "g", Type: iop.GeometryType}}}
+	assert.Equal(t, []string{"* replace(to_hex(st_asbinary(`g`)) as `g`)"}, bq.GeometryWKBFields([]string{"*"}))
+	bq.Columns = bq.Columns[:1]
+	assert.Equal(t, []string{"*"}, bq.GeometryWKBFields([]string{"*"}))
+}
+
 func TestSelectFirebirdLimit(t *testing.T) {
 	fb := dbio.Type("firebird")
 
@@ -832,5 +897,113 @@ func TestFirebirdIncrementalSelectLimit(t *testing.T) {
 			got := table.Select(SelectOptions{Fields: []string{"*"}, Limit: g.Ptr(5), Offset: tc.offset})
 			assert.Equal(t, tc.expected, got)
 		})
+	}
+}
+
+func TestTranslateDefaultToGeneral(t *testing.T) {
+	// values as SQL Server reports them in sys.default_constraints
+	mssqlCases := map[string]string{
+		"(sysutcdatetime())":          "current_timestamp_utc",
+		"(SYSUTCDATETIME())":          "current_timestamp_utc",
+		"sysutcdatetime()":            "current_timestamp_utc",
+		"(getutcdate())":              "current_timestamp_utc",
+		"(getdate())":                 "current_timestamp",
+		"(sysdatetime())":             "current_timestamp",
+		"(sysdatetimeoffset())":       "current_timestamp",
+		"(newid())":                   "uuid()",
+		"(newsequentialid())":         "uuid()",
+		"(CONVERT([date],getdate()))": "current_date",
+		"(CONVERT([time],getdate()))": "current_time",
+	}
+	for _, url := range []string{"sqlserver://u:p@localhost:1433/db", "fabric://u:p@localhost:1433/db"} {
+		conn, err := NewConn(url)
+		if !assert.NoError(t, err) {
+			continue
+		}
+		for value, expected := range mssqlCases {
+			assert.Equal(t, expected, TranslateDefaultToGeneral(conn, value, iop.TimestampType), "%s: %s", conn.GetType(), value)
+		}
+	}
+
+	// azuresql has no URL scheme: its map must match the sqlserver map
+	mssqlTpl, err := dbio.TypeDbSQLServer.Template()
+	assert.NoError(t, err)
+	azureTpl, err := dbio.TypeDbAzure.Template()
+	assert.NoError(t, err)
+	assert.Equal(t, mssqlTpl.DefaultValueMap, azureTpl.DefaultValueMap)
+
+	// values as Postgres reports them in information_schema.columns
+	pg, err := NewConn("postgres://u:p@localhost:5432/db")
+	assert.NoError(t, err)
+	for value, expected := range map[string]string{
+		"(CURRENT_TIMESTAMP AT TIME ZONE 'UTC'::text)": "current_timestamp_utc",
+		"(now() AT TIME ZONE 'utc'::text)":             "current_timestamp_utc",
+		"timezone('utc'::text, now())":                 "current_timestamp_utc",
+		"timezone('UTC'::text, CURRENT_TIMESTAMP)":     "current_timestamp_utc",
+		"CURRENT_TIMESTAMP":                            "current_timestamp",
+		"now()":                                        "current_timestamp",
+	} {
+		assert.Equal(t, expected, TranslateDefaultToGeneral(pg, value, iop.TimestampType), value)
+	}
+}
+
+func TestSchemaMigrationDefaultDDL(t *testing.T) {
+	t.Setenv("SLING_SCHEMA_MIGRATION", "default_value,nullable")
+
+	col := func(name string, colType iop.ColumnType, def string) iop.Column {
+		return iop.Column{Name: name, Type: colType, Metadata: map[string]string{"default_value": def, "nullable": "false"}}
+	}
+	columns := iop.Columns{
+		col("ts", iop.TimestampType, "current_timestamp"),
+		col("ts_utc", iop.TimestampType, "current_timestamp_utc"),
+		col("tsz", iop.TimestampzType, "current_timestamp"),
+		col("tsz_utc", iop.TimestampzType, "current_timestamp_utc"),
+		col("d", iop.DateType, "current_date"),
+		col("tm", iop.TimeType, "current_time"),
+		col("uid", iop.UUIDType, "uuid()"),
+	}
+
+	// each DEFAULT must be valid DDL: expressions with more than one token need parentheses
+	cases := []struct {
+		url      string
+		expected []string
+	}{
+		{"postgres://u:p@localhost:5432/db", []string{
+			`"ts" timestamp DEFAULT CURRENT_TIMESTAMP NOT NULL`,
+			`"ts_utc" timestamp DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') NOT NULL`,
+			`"tsz" timestamptz DEFAULT CURRENT_TIMESTAMP NOT NULL`,
+			`"tsz_utc" timestamptz DEFAULT CURRENT_TIMESTAMP NOT NULL`,
+			`"uid" uuid DEFAULT gen_random_uuid() NOT NULL`,
+		}},
+		{"mysql://u:p@localhost:3306/db", []string{
+			"`ts_utc` datetime(6) DEFAULT (UTC_TIMESTAMP(6)) NOT NULL",
+			"`d` date DEFAULT (CURRENT_DATE) NOT NULL",
+			"`tm` varchar(100) DEFAULT (CURRENT_TIME) NOT NULL",
+			"DEFAULT (UUID()) NOT NULL",
+		}},
+		{"sqlite:///tmp/sling_default_ddl.db", []string{
+			`"ts_utc" text DEFAULT (datetime('now','utc')) NOT NULL`,
+			`DEFAULT (lower(hex(randomblob(4)))`,
+		}},
+		{"sqlserver://u:p@localhost:1433/db", []string{
+			`"ts_utc" datetime2 DEFAULT GETUTCDATE() NOT NULL`,
+			`"tsz" datetimeoffset DEFAULT SYSDATETIMEOFFSET() NOT NULL`,
+			`"tsz_utc" datetimeoffset DEFAULT GETUTCDATE() NOT NULL`,
+		}},
+	}
+	for _, tc := range cases {
+		conn, err := NewConn(tc.url)
+		if !assert.NoError(t, err) {
+			continue
+		}
+		data := iop.NewDataset(columns)
+		data.Inferred = true
+		ddl, err := conn.GenerateDDL(Table{Schema: "main", Name: "t1", Dialect: conn.GetType()}, data, false)
+		if !assert.NoError(t, err) {
+			continue
+		}
+		for _, expected := range tc.expected {
+			assert.Contains(t, ddl, expected, conn.GetType())
+		}
 	}
 }

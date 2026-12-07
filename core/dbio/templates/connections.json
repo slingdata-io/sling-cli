@@ -221,6 +221,11 @@
           "description": "DuckDB CLI version to use",
           "examples": ["2.0.0", "1.5.5"]
         },
+        "extensions": {
+          "type": "array",
+          "description": "DuckDB extensions to install and load in each session. Use \"<name> from community\" for a community extension. A comma-separated string is also accepted",
+          "examples": [["spatial", "h3 from community"]]
+        },
         "read_only": {
           "type": "boolean",
           "description": "Open connection in readonly mode",
@@ -273,6 +278,11 @@
           "type": "boolean",
           "description": "Use interactive DuckDB CLI mode",
           "default": true
+        },
+        "extensions": {
+          "type": "array",
+          "description": "DuckDB extensions to install and load in each session. Use \"<name> from community\" for a community extension. A comma-separated string is also accepted",
+          "examples": [["spatial", "h3 from community"]]
         }
       }
     },
@@ -1710,6 +1720,11 @@
         "duckdb_version": {
           "type": "string",
           "description": "DuckDB CLI version to use"
+        },
+        "extensions": {
+          "type": "array",
+          "description": "DuckDB extensions to install and load in each session. Use \"<name> from community\" for a community extension. A comma-separated string is also accepted",
+          "examples": [["spatial", "h3 from community"]]
         },
         "max_buffer_size": {
           "type": "number",

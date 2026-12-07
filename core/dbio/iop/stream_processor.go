@@ -803,7 +803,8 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 			return sVal
 		}
 
-		if looksLikeJson(sVal) {
+		// binary bytes can start and end with `"`, `{` or `[`
+		if col.Type != BinaryType && looksLikeJson(sVal) {
 			cs.JsonCnt++
 			sp.rowChecksum[i] = uint64(len(strings.ReplaceAll(sVal, " ", "")))
 			cs.TotalCnt++
@@ -893,6 +894,9 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 		nVal = iVal
 	case col.Type.IsInteger():
 		iVal, err := cast.ToInt64E(val)
+		if f, ok := val.(float64); ok && f != math.Trunc(f) && !col.Sourced {
+			err = g.Error("%v has a fraction", f) // widen to decimal, as for a string
+		}
 		if err != nil {
 			if nVal, ok := normalizedNumberText(val); ok {
 				iVal, err = cast.ToInt64E(nVal)
@@ -1535,13 +1539,13 @@ func (sp *StreamProcessor) ParseString(s string, jj ...int) (val any) {
 }
 
 // if val is '0400', '0401'. Such as codes.
-func (sp *StreamProcessor) hasZeroPrefix(s string) bool {
+func hasZeroPrefix(s string) bool {
 	return len(s) >= 2 && s[0] == '0' && s[1] != '.'
 }
 
 func (sp *StreamProcessor) parseStringInt(s string) (newVal any, err error) {
 	n := normalizeNumberText(s)
-	if sp.hasZeroPrefix(n) {
+	if hasZeroPrefix(n) {
 		return s, errors.New("number has zero prefix, treat as string")
 	}
 	// return fastfloat.ParseInt64(n)
@@ -1550,7 +1554,7 @@ func (sp *StreamProcessor) parseStringInt(s string) (newVal any, err error) {
 
 func (sp *StreamProcessor) parseStringFloat(s string) (newVal any, err error) {
 	n := normalizeNumberText(s)
-	if sp.hasZeroPrefix(n) {
+	if hasZeroPrefix(n) {
 		return s, errors.New("number has zero prefix, treat as string")
 	}
 	return strconv.ParseFloat(n, 64)
@@ -1558,7 +1562,7 @@ func (sp *StreamProcessor) parseStringFloat(s string) (newVal any, err error) {
 
 func (sp *StreamProcessor) parseStringBigFloat(s string) (newVal any, err error) {
 	n := normalizeNumberText(s)
-	if sp.hasZeroPrefix(n) {
+	if hasZeroPrefix(n) {
 		return s, errors.New("number has zero prefix, treat as string")
 	}
 	var ok bool
@@ -1570,7 +1574,7 @@ func (sp *StreamProcessor) parseStringBigFloat(s string) (newVal any, err error)
 }
 
 func (sp *StreamProcessor) parseStringIsDecimal(s string) bool {
-	if sp.hasZeroPrefix(s) {
+	if hasZeroPrefix(s) {
 		return false
 	}
 
@@ -1592,7 +1596,7 @@ func (sp *StreamProcessor) parseStringIsDecimal(s string) bool {
 
 func (sp *StreamProcessor) parseStringDecimal(s string) (newVal any, err error) {
 	n := normalizeNumberText(s)
-	if sp.hasZeroPrefix(n) {
+	if hasZeroPrefix(n) {
 		return s, errors.New("number has zero prefix, treat as string")
 	}
 
@@ -1601,7 +1605,7 @@ func (sp *StreamProcessor) parseStringDecimal(s string) (newVal any, err error) 
 
 func (sp *StreamProcessor) parseStringRational(s string) (newVal any, err error) {
 	n := normalizeNumberText(s)
-	if sp.hasZeroPrefix(n) {
+	if hasZeroPrefix(n) {
 		return s, errors.New("number has zero prefix, treat as string")
 	}
 

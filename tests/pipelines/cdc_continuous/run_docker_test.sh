@@ -1,8 +1,9 @@
 #!/bin/bash
 # Continuous mode test: MySQL (binlog) to Postgres, state in a Postgres schema.
 # Steps: run and change the source, status on SIGUSR1, a second session is
-# refused, graceful stop on SIGTERM, resume with no repeated rows, then a kill
-# between the target write and the state commit.
+# refused, graceful stop on SIGTERM, resume with no repeated rows, a kill
+# between the target write and the state commit, a source TRUNCATE, and a
+# transaction that is larger than max_rows (with and without a CDC session).
 #
 # Usage: bash run_docker_test.sh
 
@@ -188,6 +189,56 @@ wait_match "after kill"
 read -r i u d <<< "$(sum_cycles "$WORK/run4.log")"
 [ "$i $u $d" = "2 1 1" ] || fail "after kill cycle lines: expected '2 1 1', got '$i $u $d'"
 echo "kill test PASSED"
+
+# 9. source TRUNCATE, then new rows. A 1 ms drain limit must not apply here.
+start_sling "$WORK/run5.log" SLING_TEST_CDC_TXN_DRAIN_LIMIT=1ms
+P5=$PID
+wait_log "$WORK/run5.log" "continuous run started" 120
+mysql_exec "
+  TRUNCATE TABLE orders;
+  INSERT INTO orders VALUES (10, 'o10'), (11, 'o11');"
+wait_match "truncate"
+wait_log "$WORK/run5.log" "| truncate" 15
+echo "truncate PASSED"
+
+# big_txn_check log first_id: one 20 000-row transaction, then a small insert.
+# The small insert comes after the first match: else its commit can be in the head
+# of the large cycle, and that cycle then stops at max_rows for a good reason.
+big_txn_check() {
+  mysql_exec "
+    SET SESSION cte_max_recursion_depth = 100000;
+    INSERT INTO items
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+      SELECT i + $2, CONCAT('big', i) FROM n;"
+  wait_match "large transaction"
+  kill -0 "$PID" 2>/dev/null || fail "large transaction: the process stopped"
+  ! grep -q "could not read the full transaction" "$1" || fail "large transaction: partial read"
+  wait_log "$1" '+20,00[0-9] ' 15
+  local line
+  line=$(sed 's/\x1b\[[0-9;]*m//g' "$1" | grep '\[cdc\] cycle #' | grep -E '\+20,00[0-9] ')
+  case "$line" in *"next cycle now"*) fail "large transaction: '$line'" ;; esac
+  mysql_exec "INSERT INTO orders VALUES ($2 + 30000, 'after')"
+  wait_match "insert after the large transaction"
+  kill -0 "$PID" 2>/dev/null || fail "after the large transaction: the process stopped"
+}
+
+# 10. one transaction that is larger than max_rows
+big_txn_check "$WORK/run5.log" 1000
+echo "large transaction PASSED"
+
+kill -TERM "$P5"
+wait_exit "$P5" 60
+[ "$EXIT_CODE" -eq 0 ] || fail "SIGTERM after the large transaction: expected exit 0, got $EXIT_CODE"
+
+# 11. the same with a CDC session
+start_sling "$WORK/run6.log" SLING_CDC_SESSION=true SLING_TEST_CDC_TXN_DRAIN_LIMIT=1ms
+P6=$PID
+wait_log "$WORK/run6.log" "continuous run started" 120
+big_txn_check "$WORK/run6.log" 100000
+kill -TERM "$P6"
+wait_exit "$P6" 60
+[ "$EXIT_CODE" -eq 0 ] || fail "SIGTERM after the session transaction: expected exit 0, got $EXIT_CODE"
+echo "large transaction session PASSED"
 
 echo "CDC continuous test: inserts=$INS updates=$UPD deletes=$DEL"
 echo "CDC continuous test PASSED"

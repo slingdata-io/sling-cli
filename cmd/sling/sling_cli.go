@@ -497,11 +497,9 @@ func Track(event string, props ...map[string]interface{}) {
 		properties[k] = v
 	}
 
-	env.TelMux.Lock()
-	for k, v := range env.TelMap {
+	for k, v := range env.TelMapSnapshot() {
 		properties[k] = v
 	}
-	env.TelMux.Unlock()
 
 	if len(props) > 0 {
 		for k, v := range props[0] {
@@ -649,12 +647,12 @@ func cliInit(done chan struct{}) int {
 	startAssistLogCapture()
 	ok, err := g.CliProcess()
 
-	if err != nil || env.TelMap["error"] != nil {
-		if err == nil && env.TelMap["error"] != nil {
-			err = g.Error(cast.ToString(env.TelMap["error"]))
+	if err != nil || env.GetTelVal("error") != nil {
+		if err == nil && env.GetTelVal("error") != nil {
+			err = g.Error(cast.ToString(env.GetTelVal("error")))
 		}
 
-		if g.In(g.CliObj.Name, "conns", "update", "build", "assist", "validate", "skills") || env.TelMap["error"] == nil {
+		if g.In(g.CliObj.Name, "conns", "update", "build", "assist", "validate", "skills") || env.GetTelVal("error") == nil {
 			env.SetTelVal("error", getErrString(err))
 
 			eventName := g.CliObj.Name
@@ -751,13 +749,13 @@ func setSentry() {
 			}
 
 			// set transaction
-			taskMap, _ := g.UnmarshalMap(cast.ToString(env.TelMap["task"]))
+			taskMap, _ := g.UnmarshalMap(cast.ToString(env.GetTelVal("task")))
 			sourceType := lo.Ternary(taskMap["source_type"] == nil, "unknown", cast.ToString(taskMap["source_type"]))
 			targetType := lo.Ternary(taskMap["target_type"] == nil, "unknown", cast.ToString(taskMap["target_type"]))
 			se.Event.Transaction = "cli"
 
 			// format telMap
-			telMap, _ := g.UnmarshalMap(g.Marshal(env.TelMap))
+			telMap, _ := g.UnmarshalMap(g.Marshal(env.TelMapSnapshot()))
 			if val, ok := telMap["task"]; ok {
 				telMap["task"], _ = g.UnmarshalMap(cast.ToString(val))
 			}
@@ -782,8 +780,8 @@ func setSentry() {
 			} else {
 				se.Scope.SetTag("source_type", sourceType)
 				se.Scope.SetTag("target_type", targetType)
-				se.Scope.SetTag("stage", cast.ToString(env.TelMap["stage"]))
-				se.Scope.SetTag("run_mode", cast.ToString(env.TelMap["run_mode"]))
+				se.Scope.SetTag("stage", cast.ToString(env.GetTelVal("stage")))
+				se.Scope.SetTag("run_mode", cast.ToString(env.GetTelVal("run_mode")))
 				if val := cast.ToString(taskMap["mode"]); val != "" {
 					se.Scope.SetTag("mode", val)
 				}

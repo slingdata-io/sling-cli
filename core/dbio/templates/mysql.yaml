@@ -648,6 +648,9 @@ default_value_map:
   to_general:
     "CURRENT_TIMESTAMP": "current_timestamp"
     "current_timestamp()": "current_timestamp"
+    "current_timestamp(6)": "current_timestamp"
+    "utc_timestamp()": "current_timestamp_utc"
+    "utc_timestamp(6)": "current_timestamp_utc"
     "now()": "current_timestamp"
     "CURRENT_DATE": "current_date"
     "curdate()": "current_date"
@@ -660,10 +663,11 @@ default_value_map:
     "b'0'": "false"
   from_general:
     "current_timestamp": "CURRENT_TIMESTAMP(6)"
-    "current_timestamp_utc": "UTC_TIMESTAMP(6)"
-    "current_date": "CURRENT_DATE"
-    "current_time": "CURRENT_TIME"
-    "uuid()": "UUID()"
+    # MySQL needs parentheses for each expression default except CURRENT_TIMESTAMP
+    "current_timestamp_utc": "(UTC_TIMESTAMP(6))"
+    "current_date": "(CURRENT_DATE)"
+    "current_time": "(CURRENT_TIME)"
+    "uuid()": "(UUID())"
     "true": "1"
     "false": "0"
     "null": "NULL"

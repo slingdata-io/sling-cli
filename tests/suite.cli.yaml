@@ -1669,6 +1669,8 @@
     - 'FK constraints found'
     - 'Indexes found'
     - 'Identity columns found'
+    - 'Next identity values'
+    - 'Date/time defaults found: 5, values ok: 1'
     - 'Column descriptions found'
     - 'Table descriptions found'
     - 'execution succeeded'
@@ -1685,6 +1687,7 @@
     - 'FK constraints found'
     - 'Indexes found'
     - 'Auto-increment columns found'
+    - 'Expression defaults applied: 1'
     - 'Column descriptions found'
     - 'Table descriptions found'
     - 'execution succeeded'
@@ -1701,6 +1704,7 @@
     - 'FK constraints found'
     - 'Indexes found'
     - 'Identity columns found'
+    - 'Next identity values'
     - 'Column descriptions found'
     - 'Table descriptions found'
     - 'execution succeeded'
@@ -1781,6 +1785,7 @@
 #   streams: 5
 #   output_contains:
 #     - 'FK constraints found'
+#     - 'Next identity values'
 #     - 'Column descriptions found'
 #     - 'Table descriptions found'
 #     - 'execution succeeded'
@@ -1882,6 +1887,7 @@
 #   streams: 1
 #   output_contains:
 #     - 'Columns migrated: 4'
+#     - 'Primary keys migrated: 1'
 #     - 'Migrated rows: 1'
 #     - 'execution succeeded'
 
@@ -3916,6 +3922,7 @@
     - 'CDC PG key test: orders=3 events=2 items=1'
     - 'CDC PG key test PASSED'
     - 'CDC PG no-key test PASSED'
+    - 'CDC PG truncate PASSED'
 
 # CDC from MySQL: a value must land the same from the snapshot and from the
 # binlog merge. Each entry tests one column type. The binlog path does no
@@ -4302,6 +4309,9 @@
   output_contains:
     - 'CDC continuous test:'
     - 'state saved'
+    - 'truncate PASSED'
+    - 'large transaction PASSED'
+    - 'large transaction session PASSED'
 
 # An Excel number cell with a thousands format (#,##0) must load the stored
 # number (3000), not the shown text (3,000, read as 3).
@@ -4704,3 +4714,187 @@
     - 'could not init file connection: P68_GCS'
     - 'could not read google cloud key file'
     - 'missing-key.json: no such file or directory'
+
+# SLING-661: PgBouncer in transaction mode (POSTGRES_PGBOUNCER, host mpc) with threads
+- id: 992
+  name: 'read Postgres through PgBouncer (transaction mode) with threads'
+  run: |
+    rm -rf temp/pgb_992
+    SLING_THREADS=8 sling run -d -r tests/replications/r.162.pgbouncer_threads.yaml
+    rm -rf temp/pgb_992
+  output_contains:
+    - 'SUCCESS: PgBouncer read with threads'
+  output_does_not_contain:
+    - 'unnamed prepared statement does not exist'
+
+# SLING-663: a stream that fails in the read before it has a dataflow must
+# send its error status. Else the platform keeps the task "running".
+- id: 993
+  name: 'Replication sends the error status of a stream that fails before it has a dataflow'
+  run: |
+    LOG=$(mktemp)
+    python3 tests/files/status_capture_server.py > "$LOG" 2>&1 &
+    PID=$!
+    PORT=""
+    for _ in $(seq 1 40); do
+      PORT=$(sed -n 's/^PORT=//p' "$LOG")
+      [ -n "$PORT" ] && break
+      sleep 0.25
+    done
+    SLING_STATUS_URL="http://127.0.0.1:$PORT/status" sling run -r tests/replications/r.163.missing_update_key_status.yaml || true
+    sleep 0.5
+    kill "$PID" 2>/dev/null || true
+    grep '^status ' "$LOG" | sort -u
+  output_contains:
+    - 'did not find update_key: updated_at'
+    - 'status stream=main.status_993 => error'
+
+# SLING-703: the python step runs through uv (downloads uv if missing)
+- id: 994
+  name: 'python step runs code, packages and PEP 723 through uv, hides platform secrets'
+  run: sling run -d -p tests/pipelines/p.69.python_step.yaml
+  env:
+    SLING_AGENT_KEY: 'secret-agent-key'
+  output_contains:
+    - 'hello-from-python'
+    - 'six 1.16.0 arg 3'
+    - 'direct references are not allowed'
+
+- id: 995
+  name: 'python step rejects a package outside the allow list'
+  run: sling run -d -p tests/pipelines/p.69.python_step.yaml
+  env:
+    SLING_PYTHON_SETTINGS: '{"policy":{"mode":"allow","list":["six"]}}'
+  err: true
+  output_contains:
+    - 'is not in the allow list'
+
+# SLING-715: platform secrets do not render in {env.X} or reach the python state file
+- id: 997
+  name: 'platform secrets are absent from state.env and the python state file'
+  run: sling run -d -p tests/pipelines/p.70.env_secrets_hidden.yaml
+  env:
+    SLING_AGENT_KEY: 'fake-agent-123'
+    MASTER_FAKE: 'fake-master-456'
+    MY_VAR: 'mine-1'
+  output_contains:
+    - 'agent=[{env.SLING_AGENT_KEY}] master=[{env.MASTER_FAKE}] mine=[mine-1]'
+    - 'state_has_secret=False'
+    - 'state_has_mine=True'
+  output_does_not_contain:
+    - 'fake-agent-123'
+    - 'fake-master-456'
+
+# A source TRUNCATE must empty the target table (hard delete) or mark its rows
+# as deleted (soft delete). Rows written after the TRUNCATE stay.
+- id: 996
+  name: 'CDC one-shot TRUNCATE MySQL to PG (hard and soft delete)'
+  group: cdc_value_fidelity
+  run: |
+    set -e
+    P=tests/pipelines/cdc/p.42.cdc_truncate.yaml
+    PHASE=setup sling run -d -p $P
+    PHASE=run sling run -d -p $P
+    PHASE=check sling run -d -p $P
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_trunc
+  output_contains:
+    - 'CDC truncate MySQL PASSED'
+    - 'CDC truncate soft PASSED'
+
+# PR #865: Oracle TIMESTAMP(n) WITH [LOCAL] TIME ZONE keeps the instant in Postgres,
+# also into an existing timestamptz(3) target
+- id: 1048
+  name: 'Oracle timestamp with time zone to Postgres (PR #865)'
+  run: 'sling run -d -r tests/replications/r.164.oracle_timestamp_tz.yaml'
+  conns:
+    - oracle
+    - postgres
+  streams: 2
+  output_contains:
+    - 'oracle timestamp tz PASSED'
+    - 'execution succeeded'
+
+# JSON integers beyond 2^53 keep all digits (PR #871)
+- id: 1148
+  name: 'JSON big integers keep precision into PostgreSQL'
+  run: 'sling run -d -r tests/replications/r.165.json_big_int_precision.yaml'
+  streams: 1
+  rows: 3
+  output_contains:
+    - 'execution succeeded'
+    - '✓ JSON big int: 3 rows'
+    - '✓ JSON big int: exact values'
+    - '✓ JSON big int: column types'
+
+# https://github.com/slingdata-io/sling-cli/issues/854
+# A late value that does not fit the integer type of the first rows was written as 0.
+# The run must fail on the DuckDB path (Arrow IPC writer) and on the Go Parquet writer.
+- id: 998
+  name: 'CSV to Parquet fails on a late value that does not fit an integer column'
+  run: |
+    mkdir -p /tmp/sling_998
+    awk 'BEGIN{print "id,qty,price"; for(i=0;i<2000;i++) print i","i%7","i%50; print "2000,2.5,19.99"}' > /tmp/sling_998/late.csv
+    sling run --src-stream file:///tmp/sling_998/late.csv --tgt-object file:///tmp/sling_998/duck.parquet || echo 'duckdb path failed'
+    SLING_DUCKDB_COMPUTE=false sling run --src-stream file:///tmp/sling_998/late.csv --tgt-object file:///tmp/sling_998/go.parquet || echo 'go writer path failed'
+    sling run --src-stream file:///tmp/sling_998/late.csv --tgt-object file:///tmp/sling_998/fixed.parquet --columns '{qty: decimal, price: decimal}'
+    sling run --src-stream file:///tmp/sling_998/fixed.parquet --stdout | grep '^2000,'
+    rm -rf /tmp/sling_998
+  output_contains:
+    - 'duckdb path failed'
+    - 'go writer path failed'
+    - 'value 2.5 of column qty does not fit int64. Set a wider type for the column, for example with `columns: {qty: decimal}`'
+    - '2000,2.500000,19.990000'
+
+# Postgres bytea to Oracle BLOB, direct insert and use_bulk (sqlldr falls back to insert).
+# The DDL used "varbinary", and values that look like JSON were bound as strings (ORA-01465).
+- id: 1149
+  name: 'Postgres bytea to Oracle BLOB keeps all bytes'
+  run: 'sling run -d -p tests/pipelines/p.134.postgres_bytea_oracle_blob.yaml'
+  conns:
+    - oracle
+    - postgres
+  output_contains:
+    - 'postgres bytea to oracle blob PASSED'
+  output_does_not_contain:
+    - 'ORA-01465'
+
+# SQL Server geometry, geography and hierarchyid columns (issue #856).
+# The CLR bytes were written as text: corrupt in Snowflake, encoding errors in Postgres and DuckDB.
+- id: 1150
+  name: 'SQL Server spatial columns load as hex WKB, hierarchyid as text'
+  env:
+    DUCK_856: 'duckdb:///tmp/sling_856/spatial.duckdb'
+  run: |
+    rm -rf /tmp/sling_856 && mkdir -p /tmp/sling_856
+    sling run -d -p tests/pipelines/p.135.sqlserver_spatial_wkb.yaml
+  conns:
+    - mssql
+    - duckdb
+    - postgres
+    - snowflake
+  output_contains:
+    - 'sqlserver spatial to hex WKB PASSED'
+  output_does_not_contain:
+    - 'invalid byte sequence'
+    - 'Invalid unicode'
+
+# DuckDB `extensions` connection property (#866): a core and a community extension
+# load for a replication source and over ADBC. An unsafe name fails before any SQL runs.
+- id: 1151
+  name: 'DuckDB extensions property loads core and community extensions'
+  group: duckdb
+  env:
+    DUCK_EXT_136: '{type: duckdb, instance: "temp/sling_1151/src.duckdb", extensions: [spatial, "h3 from community"]}'
+    DUCK_TGT_136: '{type: duckdb, instance: "temp/sling_1151/tgt.duckdb"}'
+    DUCK_ADBC_136: '{type: duckdb, instance: "temp/sling_1151/adbc.duckdb", use_adbc: true, extensions: "spatial, h3 from community"}'
+    DUCK_BAD_136: '{type: duckdb, instance: "temp/sling_1151/bad.duckdb", extensions: ["spatial; select 1"]}'
+  run: |
+    rm -rf temp/sling_1151 && mkdir -p temp/sling_1151
+    sling run -d -p tests/pipelines/p.136.duckdb_extensions.yaml
+    sling conns exec DUCK_BAD_136 "select 1" || echo 'invalid extension name failed'
+    rm -rf temp/sling_1151
+  output_contains:
+    - 'duckdb extensions PASSED'
+    - 'invalid duckdb extension name in the ''extensions'' property: "spatial; select 1"'
+    - 'invalid extension name failed'

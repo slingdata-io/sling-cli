@@ -1489,18 +1489,19 @@ func (conn *BaseConn) QueryContext(ctx context.Context, sql string, options ...m
 			return iop.Dataset{SQL: sql}, err
 		}
 
-		if len(data.Columns) == 0 {
-			data, err = ds.Collect(0)
-			if err != nil {
-				return iop.Dataset{SQL: sql}, err
-			}
-		} else if len(data.Columns) == len(ds.Columns) {
-			dataNew, err := ds.Collect(0)
-			if err != nil {
-				return iop.Dataset{SQL: sql}, err
-			}
+		dataNew, err := ds.Collect(0)
+		if err != nil {
+			return iop.Dataset{SQL: sql}, err
+		}
+
+		// a result with no rows (such as the "Result" column of a Databricks DDL) does not block other columns
+		switch {
+		case len(data.Columns) == 0 || (len(data.Rows) == 0 && len(dataNew.Columns) > 0):
+			data = dataNew
+		case len(data.Columns) == len(dataNew.Columns):
 			data.Append(dataNew.Rows...)
-		} else {
+		case len(dataNew.Rows) == 0:
+		default:
 			return iop.Dataset{SQL: sql}, g.Error("Multi-statement queries returned different number of columns")
 		}
 
@@ -2711,6 +2712,14 @@ func (conn *BaseConn) GenerateDDL(table Table, data iop.Dataset, temporary bool)
 	sm := NewSchemaMigrator(nil)
 
 	for _, col := range columns {
+		// Databricks accepts identity only on BIGINT. Keys also become BIGINT,
+		// because a foreign key needs the same type as the referenced column.
+		if conn.Self().GetType() == dbio.TypeDbDatabricks && !temporary && col.Type.IsInteger() &&
+			sm.IsEnabled() && sm.HasAutoIncrementEnabled() &&
+			(col.IsAutoIncrement() || col.IsPrimaryKey() || col.Metadata[iop.ColMetaForeignKey.String()] != "") {
+			col.Type = iop.BigIntType
+		}
+
 		// convert from general type to native type
 		nativeType, err := conn.Self().GetNativeType(col)
 		if err != nil {

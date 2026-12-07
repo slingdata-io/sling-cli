@@ -339,6 +339,37 @@ func TestMySQL(t *testing.T) {
 	}
 }
 
+func TestMariaDBPrimaryKeys(t *testing.T) {
+	t.Parallel()
+	db := &testDB{name: "mariadb", schema: "mariadb"}
+	conn, err := connect(db)
+	if !g.AssertNoError(t, err) {
+		return
+	}
+
+	table := "mariadb.pk_lookup_test"
+	_, err = conn.Exec("drop table if exists " + table)
+	g.AssertNoError(t, err)
+	defer conn.Exec("drop table if exists " + table)
+
+	_, err = conn.Exec("create table " + table + " (tenant_id int not null, id bigint not null, code varchar(10) unique, primary key (tenant_id, id))")
+	if !g.AssertNoError(t, err) {
+		return
+	}
+
+	data, err := conn.GetPrimaryKeys(table)
+	if !g.AssertNoError(t, err) {
+		return
+	}
+	records := data.Records()
+	if assert.Len(t, records, 2) {
+		assert.Equal(t, "tenant_id", cast.ToString(records[0]["column_name"]))
+		assert.Equal(t, "id", cast.ToString(records[1]["column_name"]))
+		assert.Equal(t, "PRIMARY", cast.ToString(records[0]["pk_name"]))
+		assert.Equal(t, "PRIMARY", cast.ToString(records[1]["pk_name"]))
+	}
+}
+
 func TestSnowflake(t *testing.T) {
 	t.Parallel()
 	db := DBs["snowflake"]
@@ -4511,6 +4542,51 @@ func TestDuckDbConnQuackVersionGate(t *testing.T) {
 	assert.Contains(t, err.Error(), "quack connections need DuckDB 2.0 or later (duckdb_version is 1.5.5)")
 }
 
+// The 'extensions' property loads core and community extensions (#866).
+func TestDuckDbConnExtensions(t *testing.T) {
+	t.Run("invalid name", func(t *testing.T) {
+		_, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "x.duckdb"), `extensions=["spatial; select 1"]`)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `invalid duckdb extension name in the 'extensions' property: "spatial; select 1"`)
+
+		_, err = NewConn("ducklake://", "catalog_conn_string="+filepath.Join(t.TempDir(), "c.ducklake"), "extensions=h3 from core")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `"h3 from core"`)
+	})
+
+	t.Run("loads in each session", func(t *testing.T) {
+		conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "ext.duckdb"), "extensions=spatial, h3 from community")
+		require.NoError(t, err)
+		defer conn.Close()
+		require.NoError(t, conn.Connect())
+
+		sql := "select ST_AsText(ST_Point(1, 2)) as p, h3_latlng_to_cell(37.77, -122.41, 9)::varchar as c"
+		check := func(data iop.Dataset, err error) {
+			require.NoError(t, err)
+			require.Len(t, data.Rows, 1)
+			assert.Equal(t, "POINT (1 2)", cast.ToString(data.Rows[0][0]))
+			assert.Equal(t, "617700169970876415", cast.ToString(data.Rows[0][1]))
+		}
+		check(conn.Query(sql))
+
+		// a new sidecar session loads the extensions again
+		duck := conn.(*DuckDbConn).DuckDb()
+		require.NoError(t, duck.Close())
+		check(duck.Query(sql))
+	})
+
+	t.Run("load error names the property", func(t *testing.T) {
+		conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "bad.duckdb"), "extensions=no_such_ext_866")
+		require.NoError(t, err)
+		defer conn.Close()
+		t.Setenv("DUCKDB_USE_INSTALLED_EXTENSIONS", "true") // no download
+		err = conn.Connect()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "could not load duckdb extension 'no_such_ext_866' from the 'extensions' property")
+		assert.Contains(t, err.Error(), "no_such_ext_866")
+	})
+}
+
 // startQuackServer starts a DuckDB 2.0 Quack server on a free local port. It
 // returns the instance URI. The server stops at the end of the test.
 func startQuackServer(t *testing.T, token string) string {
@@ -4925,6 +5001,26 @@ func TestQueryContextCancelsChildren(t *testing.T) {
 	assert.Zero(t, parent.live.Load())
 }
 
+// A Databricks DDL statement gives one column "Result" and no rows.
+func TestQueryContextMultiStatementColumns(t *testing.T) {
+	conn, err := NewConn("sqlite://" + filepath.Join(t.TempDir(), "m.db"))
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	data, err := conn.Query("select 1 as result where 1 = 0; select 1 as a, 2 as b; select 3 as result where 1 = 0")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "b"}, data.Columns.Names())
+	assert.Len(t, data.Rows, 1)
+
+	data, err = conn.Query("select 1 as a; select 2 as a")
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, 2)
+
+	_, err = conn.Query("select 1 as a, 2 as b; select 3 as c")
+	assert.ErrorContains(t, err, "different number of columns")
+}
+
 func TestSQLColumnsODBCTextAsNumeric(t *testing.T) {
 	newConn := func(connType dbio.Type) Connection {
 		bc := &BaseConn{Type: connType}
@@ -4997,4 +5093,57 @@ func TestODBCTemplateTypeDetect(t *testing.T) {
 			assert.Equal(t, tc.want, conn.GetODBCTemplateType())
 		})
 	}
+}
+
+// SQL Anywhere through ODBC with the sqlserver template rejects
+// "order by ... offset 0 rows" (native error -131).
+func TestODBCSQLServerTemplateOrderByOffset(t *testing.T) {
+	query := "SELECT WRK_PK AS k1, WRK_CPK AS k2\nFROM ecrs.Worksheets ORDER BY WRK_PK, WRK_CPK"
+
+	cases := []struct {
+		name       string
+		props      map[string]string
+		wantOffset bool
+	}{
+		{
+			name:  "sql anywhere driver",
+			props: map[string]string{"conn_template": "sqlserver", "conn_string": "Driver={SQL Anywhere 17};Host=ecrs:2638;DatabaseName=ecrs"},
+		},
+		{
+			name:  "dsn only",
+			props: map[string]string{"conn_template": "sqlserver", "conn_string": "DSN=ecrs_hq"},
+		},
+		{
+			name:       "microsoft driver",
+			props:      map[string]string{"conn_string": "Driver={ODBC Driver 18 for SQL Server};Server=x;Database=db"},
+			wantOffset: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &ODBCConn{}
+			conn.BaseConn.context = g.NewContext(context.Background())
+			for k, v := range tc.props {
+				conn.SetProp(k, v)
+			}
+			conn.templateType = conn.GetODBCTemplateType()
+			require.Equal(t, dbio.TypeDbSQLServer, conn.GetType())
+			require.NoError(t, conn.LoadTemplates())
+
+			table, err := ParseConnTableName(query, conn)
+			require.NoError(t, err)
+
+			// as GetSQLColumns and ReadFromDB wrap the custom SQL
+			for _, opts := range []SelectOptions{{Limit: g.Ptr(0)}, {Fields: []string{"k1"}}} {
+				sql := table.Select(opts)
+				assert.Equal(t, tc.wantOffset, strings.Contains(sql, "offset 0 rows"), sql)
+			}
+		})
+	}
+
+	// the cached sqlserver template stays unchanged for native connections
+	tpl, err := dbio.TypeDbSQLServer.Template()
+	require.NoError(t, err)
+	assert.Empty(t, tpl.Variable["skip_order_by_offset"])
 }
