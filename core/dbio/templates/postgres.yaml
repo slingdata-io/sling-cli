@@ -823,9 +823,16 @@ default_value_map:
     "false": "false"
     "'t'::boolean": "true"
     "'f'::boolean": "false"
+    "(current_timestamp at time zone 'utc'::text)": "current_timestamp_utc"
+    "(now() at time zone 'utc'::text)": "current_timestamp_utc"
+    "timezone('utc'::text, current_timestamp)": "current_timestamp_utc"
+    "timezone('utc'::text, now())": "current_timestamp_utc"
   from_general:
     "current_timestamp": "CURRENT_TIMESTAMP"
-    "current_timestamp_utc": "CURRENT_TIMESTAMP AT TIME ZONE 'UTC'"
+    # parentheses are required: DEFAULT does not accept AT TIME ZONE without them
+    "current_timestamp_utc": "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')"
+    # timestamptz holds an instant: UTC wall clock would shift by the session time zone
+    "current_timestamp_utc|timestampz": "CURRENT_TIMESTAMP"
     "current_date": "CURRENT_DATE"
     "current_time": "CURRENT_TIME"
     "uuid()": "gen_random_uuid()"
