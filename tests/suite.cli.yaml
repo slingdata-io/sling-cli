@@ -4358,7 +4358,7 @@
   name: 'Official API spec needs CLI Pro'
   err: true
   run: |
-    STRIPE_FREE_TEST='{type: api, spec: stripe, secrets: {api_key: sk_test_fake}}' SLING_CLI_TOKEN='' SLING_PROJECT_TOKEN='' sling conns test STRIPE_FREE_TEST
+    STRIPE_FREE_TEST='{type: api, spec: stripe, secrets: {api_key: sk_test_fake}}' LICENSING_ADMIN_KEY='' SLING_CLI_TOKEN='' SLING_PROJECT_TOKEN='' sling conns test STRIPE_FREE_TEST
   output_contains:
     - 'needs CLI Pro'
   output_does_not_contain:
