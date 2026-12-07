@@ -82,6 +82,7 @@ Without `freshness_column`, a database table records no timestamp, so `freshness
 | `regex_match` / `regex_not_match` | Patterns values must / must not match (string[]) |
 | `accepted_values` / `rejected_values` | Value allowlist / denylist (string[]) |
 | `alert_on_change` | Same change types as object level |
+| `exclude` | Drop the matching columns; put it after a `"*"` wildcard in the same `columns` map |
 
 Validation results carry match count, violation count, and a `valid` flag; violations surface as `anomaly_validation_failure` events.
 
