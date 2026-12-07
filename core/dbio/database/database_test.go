@@ -339,6 +339,37 @@ func TestMySQL(t *testing.T) {
 	}
 }
 
+func TestMariaDBPrimaryKeys(t *testing.T) {
+	t.Parallel()
+	db := &testDB{name: "mariadb", schema: "mariadb"}
+	conn, err := connect(db)
+	if !g.AssertNoError(t, err) {
+		return
+	}
+
+	table := "mariadb.pk_lookup_test"
+	_, err = conn.Exec("drop table if exists " + table)
+	g.AssertNoError(t, err)
+	defer conn.Exec("drop table if exists " + table)
+
+	_, err = conn.Exec("create table " + table + " (tenant_id int not null, id bigint not null, code varchar(10) unique, primary key (tenant_id, id))")
+	if !g.AssertNoError(t, err) {
+		return
+	}
+
+	data, err := conn.GetPrimaryKeys(table)
+	if !g.AssertNoError(t, err) {
+		return
+	}
+	records := data.Records()
+	if assert.Len(t, records, 2) {
+		assert.Equal(t, "tenant_id", cast.ToString(records[0]["column_name"]))
+		assert.Equal(t, "id", cast.ToString(records[1]["column_name"]))
+		assert.Equal(t, "PRIMARY", cast.ToString(records[0]["pk_name"]))
+		assert.Equal(t, "PRIMARY", cast.ToString(records[1]["pk_name"]))
+	}
+}
+
 func TestSnowflake(t *testing.T) {
 	t.Parallel()
 	db := DBs["snowflake"]
