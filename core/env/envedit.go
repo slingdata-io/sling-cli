@@ -349,6 +349,24 @@ func (e *EnvFileEditor) deleteEntry(blockName, noun, name string) error {
 	})
 }
 
+// UnsetEnv removes keys from the `env:` block (legacy `variables:` when `env:`
+// is absent) and returns the keys that were there. A missing key is skipped.
+// The match is exact in case. Nothing is written until Save runs.
+func (e *EnvFileEditor) UnsetEnv(keys ...string) (removed []string, err error) {
+	blockName := effectiveEnvKey(e.root)
+	for _, key := range keys {
+		block := mappingChild(e.root, blockName)
+		if block == nil || block.Kind != yaml.MappingNode || mappingChild(block, key) == nil {
+			continue
+		}
+		if err = e.deleteEntry(blockName, "env var", key); err != nil {
+			return removed, err
+		}
+		removed = append(removed, key)
+	}
+	return removed, nil
+}
+
 // Rename re-keys one entry. Only the key text changes: the entry keeps its
 // position, its value and its comments. Renaming does not touch the promoted
 // `env:` keys, so the ${VAR} refs of the entry stay valid.

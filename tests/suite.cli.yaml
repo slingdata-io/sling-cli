@@ -3728,6 +3728,7 @@
 - suite: suite.cli.secrets.yaml
 - suite: suite.cli.arrow.yaml
 - suite: suite.cli.project.yaml
+- suite: suite.cli.auth.yaml
 
 # An unconstrained Postgres numeric has no precision from the source: the row
 # path gave it decimal(24,15) from the first rows, and a wider value overflowed
