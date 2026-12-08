@@ -209,6 +209,11 @@ var cliRunFlags = []g.Flag{
 		Description: "Shows some examples.",
 	},
 	{
+		Name:        "no-input",
+		Type:        "bool",
+		Description: "Do not ask questions (same as SLING_NO_INPUT=true).",
+	},
+	{
 		Name:        "home-dir",
 		Type:        "string",
 		Description: "Specify the sling home directory to use.",
@@ -664,6 +669,9 @@ func cliInit(done chan struct{}) int {
 
 		// print main error
 		env.PrintFatal(err)
+		if hint := proErrorHint(); hint != "" {
+			env.Println(hint)
+		}
 
 		// append failure hint
 		if g.CliObj != nil && (g.In(g.CliObj.Name, "run", "build") || g.In(g.CliObj.UsedSC(), "test", "discover")) {

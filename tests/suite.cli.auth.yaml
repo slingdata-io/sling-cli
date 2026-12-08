@@ -100,3 +100,39 @@
     - '--force'
   output_does_not_contain:
     - 'FAIL'
+
+- id: 7
+  name: 'sling run with a Pro gate, no token and an agent prints the two commands'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    printf 'steps:\n  - type: log\n    message: hello\n' > "$DIR/pipeline.yaml"
+    SLING_HOME_DIR="$DIR/.sling" sling run -p "$DIR/pipeline.yaml" < /dev/null
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: '1'
+  output_contains:
+    - 'sling auth login --email <email>'
+    - '--trial cli'
+    - 'Agent: ask the user'
+
+- id: 8
+  name: 'sling run --no-input with a Pro gate prints the two commands, no agent line'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    printf 'steps:\n  - type: log\n    message: hello\n' > "$DIR/pipeline.yaml"
+    SLING_HOME_DIR="$DIR/.sling" sling run --no-input -p "$DIR/pipeline.yaml" < /dev/null
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: ''
+    AI_AGENT: ''
+    OPENCODE: ''
+    OPENCODE_SESSION: ''
+  output_contains:
+    - 'sling auth login --email <email>'
+    - '--trial cli'
+  output_does_not_contain:
+    - 'Agent:'
