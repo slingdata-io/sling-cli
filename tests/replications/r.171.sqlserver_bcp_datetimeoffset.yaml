@@ -1,0 +1,123 @@
+# SQL Server bcp keeps the datetimeoffset offset (SLING-771)
+# The bcp CSV had no offset, so 10:00 +05:00 arrived as 10:00 +00:00.
+# Stream 3 uses the cursor path as a reference.
+
+source: MSSQL
+target: MSSQL
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        IF OBJECT_ID('dbo.bcp_dto_src','U') IS NOT NULL DROP TABLE dbo.bcp_dto_src;
+        IF OBJECT_ID('dbo.bcp_dto_tgt','U') IS NOT NULL DROP TABLE dbo.bcp_dto_tgt;
+        IF OBJECT_ID('dbo.bcp_dto_tgt_tmp','U') IS NOT NULL DROP TABLE dbo.bcp_dto_tgt_tmp;
+        IF OBJECT_ID('dbo.bcp_dto_tgt_di','U') IS NOT NULL DROP TABLE dbo.bcp_dto_tgt_di;
+        IF OBJECT_ID('dbo.bcp_dto_tgt_cur','U') IS NOT NULL DROP TABLE dbo.bcp_dto_tgt_cur;
+
+    - type: query
+      connection: '{source.name}'
+      query: create table dbo.bcp_dto_src (id int, dto datetimeoffset)
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        insert into dbo.bcp_dto_src values
+          (1, '2026-01-01 10:00:00 +05:00'),
+          (2, '2026-01-01 10:00:00.1234567 -03:30'),
+          (3, '2026-01-01 10:00:00 +00:00'),
+          (4, NULL)
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        select 'tgt' as t, id, convert(varchar(40), dto, 126) as s126, convert(varchar(40), dto, 127) as s127 from dbo.bcp_dto_tgt
+        union all
+        select 'di', id, convert(varchar(40), dto, 126), convert(varchar(40), dto, 127) from dbo.bcp_dto_tgt_di
+        union all
+        select 'cur', id, convert(varchar(40), dto, 126), convert(varchar(40), dto, 127) from dbo.bcp_dto_tgt_cur
+        order by 1, 2
+      into: result
+
+    - type: log
+      message: 'result => {store.result}'
+
+    - type: check
+      check: length(store.result) == 12
+      failure_message: 'expected 4 rows in each of 3 targets, got {store.result}'
+      on_failure: break
+
+    # rows are ordered cur(0-3), di(4-7), tgt(8-11)
+    - type: check
+      check: |
+        store.result[0].s126 == "2026-01-01T10:00:00+05:00" && store.result[4].s126 == "2026-01-01T10:00:00+05:00" && store.result[8].s126 == "2026-01-01T10:00:00+05:00"
+      failure_message: 'row 1 must keep the +05:00 offset, got {store.result}'
+
+    - type: check
+      check: |
+        store.result[0].s127 == "2026-01-01T05:00:00Z" && store.result[4].s127 == "2026-01-01T05:00:00Z" && store.result[8].s127 == "2026-01-01T05:00:00Z"
+      failure_message: 'row 1 must be 05:00Z in UTC, got {store.result}'
+
+    - type: check
+      check: |
+        store.result[1].s126 == "2026-01-01T10:00:00.1234567-03:30" && store.result[5].s126 == "2026-01-01T10:00:00.1234567-03:30" && store.result[9].s126 == "2026-01-01T10:00:00.1234567-03:30"
+      failure_message: 'row 2 must keep the -03:30 offset, got {store.result}'
+
+    - type: check
+      check: |
+        store.result[1].s127 == "2026-01-01T13:30:00.1234567Z" && store.result[5].s127 == "2026-01-01T13:30:00.1234567Z" && store.result[9].s127 == "2026-01-01T13:30:00.1234567Z"
+      failure_message: 'row 2 must be 13:30Z in UTC, got {store.result}'
+
+    - type: check
+      check: |
+        store.result[2].s126 == "2026-01-01T10:00:00+00:00" && store.result[6].s126 == "2026-01-01T10:00:00+00:00" && store.result[10].s126 == "2026-01-01T10:00:00+00:00"
+      failure_message: 'row 3 must keep the +00:00 offset, got {store.result}'
+
+    - type: check
+      check: |
+        store.result[2].s127 == "2026-01-01T10:00:00Z" && store.result[6].s127 == "2026-01-01T10:00:00Z" && store.result[10].s127 == "2026-01-01T10:00:00Z"
+      failure_message: 'row 3 must be 10:00Z in UTC, got {store.result}'
+
+    - type: check
+      check: |
+        store.result[3].s126 == nil && store.result[7].s126 == nil && store.result[11].s126 == nil
+      failure_message: 'row 4 must be null, got {store.result}'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        IF OBJECT_ID('dbo.bcp_dto_src','U') IS NOT NULL DROP TABLE dbo.bcp_dto_src;
+        IF OBJECT_ID('dbo.bcp_dto_tgt','U') IS NOT NULL DROP TABLE dbo.bcp_dto_tgt;
+        IF OBJECT_ID('dbo.bcp_dto_tgt_di','U') IS NOT NULL DROP TABLE dbo.bcp_dto_tgt_di;
+        IF OBJECT_ID('dbo.bcp_dto_tgt_cur','U') IS NOT NULL DROP TABLE dbo.bcp_dto_tgt_cur;
+
+    - type: log
+      message: 'sqlserver bcp datetimeoffset PASSED'
+
+streams:
+  # 1: bcp through the _tmp table
+  dbo.bcp_dto_src:
+    object: dbo.bcp_dto_tgt
+    mode: truncate
+
+  # 2: bcp with direct insert
+  s2_direct:
+    sql: select * from dbo.bcp_dto_src
+    object: dbo.bcp_dto_tgt_di
+    mode: truncate
+    target_options:
+      direct_insert: true
+
+  # 3: cursor path, kept as a reference
+  s3_cursor:
+    sql: select * from dbo.bcp_dto_src
+    object: dbo.bcp_dto_tgt_cur
+    mode: truncate
+    target_options:
+      use_bulk: false

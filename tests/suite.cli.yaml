@@ -4983,3 +4983,34 @@
     - 'oracle generated columns PASSED'
   output_does_not_contain:
     - 'ORA-54013'
+
+# bcp wrote datetimeoffset values without the offset: 10:00 +05:00 arrived as 10:00 +00:00.
+# The two bcp streams must match the cursor stream.
+- id: 1157
+  name: 'SQL Server bcp keeps the datetimeoffset offset (SLING-771)'
+  run: 'sling run -d -r tests/replications/r.171.sqlserver_bcp_datetimeoffset.yaml'
+  group: mssql
+  streams: 3
+  conns:
+    - mssql
+  output_contains:
+    - 'sqlserver bcp datetimeoffset PASSED'
+    - 'execution succeeded'
+    - "dbo.bcp_dto_tgt_tmp' in"
+    - "dbo.bcp_dto_tgt_di' in"
+  output_does_not_contain:
+    - 'Invalid character value for cast specification'
+
+# Guards the Postgres timestamptz path of the bcp offset fix (SLING-771).
+- id: 1158
+  name: 'Postgres timestamptz into SQL Server with bcp stays correct (SLING-771)'
+  run: 'sling run -d -r tests/replications/r.172.postgres_timestamptz_sqlserver_bcp.yaml'
+  group: mssql
+  streams: 1
+  conns:
+    - postgres
+    - mssql
+  output_contains:
+    - 'postgres timestamptz to sqlserver bcp PASSED'
+    - 'execution succeeded'
+    - "dbo.bcp_tstz_tgt_tmp' in"

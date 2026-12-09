@@ -1,0 +1,66 @@
+# Postgres timestamptz into SQL Server through bcp (SLING-771)
+# The value arrives in UTC. This guards the Postgres path of the bcp offset fix.
+
+source: POSTGRES
+target: MSSQL
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: drop table if exists public.bcp_tstz_src
+
+    - type: query
+      connection: '{source.name}'
+      query: create table public.bcp_tstz_src (id int, ts timestamptz)
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        insert into public.bcp_tstz_src values
+          (1, '2026-01-01 10:00:00+05:00'),
+          (2, '2026-07-01 10:00:00.123456-03:30')
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        IF OBJECT_ID('dbo.bcp_tstz_tgt','U') IS NOT NULL DROP TABLE dbo.bcp_tstz_tgt;
+        IF OBJECT_ID('dbo.bcp_tstz_tgt_tmp','U') IS NOT NULL DROP TABLE dbo.bcp_tstz_tgt_tmp;
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: select id, convert(varchar(40), ts, 127) as s127 from dbo.bcp_tstz_tgt order by id
+      into: result
+
+    - type: log
+      message: 'result => {store.result}'
+
+    - type: check
+      check: store.result[0].s127 == "2026-01-01T05:00:00Z"
+      failure_message: 'row 1 must be 05:00Z in UTC, got {store.result}'
+
+    - type: check
+      check: store.result[1].s127 == "2026-07-01T13:30:00.1234560Z"
+      failure_message: 'row 2 must be 13:30Z in UTC, got {store.result}'
+
+    - type: query
+      connection: '{source.name}'
+      query: drop table if exists public.bcp_tstz_src
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        IF OBJECT_ID('dbo.bcp_tstz_tgt','U') IS NOT NULL DROP TABLE dbo.bcp_tstz_tgt;
+
+    - type: log
+      message: 'postgres timestamptz to sqlserver bcp PASSED'
+
+streams:
+  public.bcp_tstz_src:
+    object: dbo.bcp_tstz_tgt
+    mode: truncate

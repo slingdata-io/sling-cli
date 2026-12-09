@@ -28,6 +28,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
@@ -4298,6 +4299,51 @@ func TestNormalizeMsUUID(t *testing.T) {
 	for in, want := range cases {
 		assert.Equal(t, want, normalizeMsUUID(in), in)
 	}
+}
+
+func TestWriteCsvWithoutQuotesTimestampz(t *testing.T) {
+	cols := iop.Columns{
+		{Name: "id", Type: iop.IntegerType},
+		{Name: "dto", Type: iop.TimestampzType},
+		{Name: "dt2", Type: iop.DatetimeType},
+	}
+	local := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	rows := [][]any{
+		{1, time.Date(2026, 1, 1, 10, 0, 0, 0, time.FixedZone("", 5*3600)), local},
+		{2, time.Date(2026, 1, 1, 10, 0, 0, 123456700, time.FixedZone("", -(3*3600+30*60))), local},
+		{3, local, local},
+		{4, nil, local},
+		{5, "2026-01-01 10:00:00+05:00", local},
+	}
+
+	ds := iop.NewDatastream(cols)
+	batch := ds.NewBatch(cols)
+	for _, row := range rows {
+		batch.Push(row)
+	}
+	batch.Close()
+
+	path := filepath.Join(t.TempDir(), "out.csv")
+	cnt, err := writeCsvWithoutQuotes(path, batch, 0)
+	require.NoError(t, err)
+	assert.EqualValues(t, len(rows), cnt)
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
+	}
+	lines := strings.Split(strings.TrimSpace(string(utf16.Decode(units))), "\n")
+	require.Len(t, lines, len(rows)+1) // first line is the header
+
+	assert.Equal(t, []string{
+		"1,2026-01-01 10:00:00.0000000 +05:00,2026-01-01 10:00:00.0000000",
+		"2,2026-01-01 10:00:00.1234567 -03:30,2026-01-01 10:00:00.0000000",
+		"3,2026-01-01 10:00:00.0000000 +00:00,2026-01-01 10:00:00.0000000",
+		"4,,2026-01-01 10:00:00.0000000",
+		"5,2026-01-01 10:00:00.0000000 +05:00,2026-01-01 10:00:00.0000000",
+	}, lines[1:])
 }
 
 func TestSummarizeBcpOutput(t *testing.T) {
