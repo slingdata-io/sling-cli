@@ -194,10 +194,12 @@ metadata:
     order by owner, view_name
 
   columns: |
-    select column_name, data_type, coalesce(data_precision, data_length) as precision, data_scale as scale, data_length as maximum_length
-    from sys.all_tab_columns
+    select column_name, data_type, coalesce(data_precision, data_length) as precision, data_scale as scale, data_length as maximum_length,
+      case when virtual_column = 'YES' then 'true' else 'false' end as is_generated
+    from sys.all_tab_cols
     where owner = '{schema}'
       and table_name = '{table}'
+      and hidden_column = 'NO'
     order by column_id
 
   # since joining in above in 'columns` slows things down
@@ -207,12 +209,14 @@ metadata:
       col.data_type,
       coalesce(col.data_precision, col.data_length) as precision,
       col.data_scale as scale,
-      col.data_length as maximum_length
-    from sys.all_tab_columns col
+      col.data_length as maximum_length,
+      case when col.virtual_column = 'YES' then 'true' else 'false' end as is_generated
+    from sys.all_tab_cols col
     inner join sys.all_synonyms syn
       on syn.table_owner = col.owner
       and syn.table_name = col.table_name
     where syn.owner = '{schema}' and syn.synonym_name = '{table}'
+      and col.hidden_column = 'NO'
     order by col.column_id
 
   primary_keys: |

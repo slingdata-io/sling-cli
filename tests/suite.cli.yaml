@@ -4922,3 +4922,64 @@
     - 'duckdb extensions PASSED'
     - 'invalid duckdb extension name in the ''extensions'' property: "spatial; select 1"'
     - 'invalid extension name failed'
+
+# Computed/generated target columns: stop with a clear error and name the columns (SLING-770).
+- id: 1152
+  name: 'SQL Server computed column in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.166.mssql_computed_columns.yaml'
+  err: true
+  conns:
+    - mssql
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: NameAndDtxID. Sling cannot write to them.'
+    - 'sqlserver computed columns PASSED'
+  output_does_not_contain:
+    - 'cannot be modified because it is either a computed column'
+
+- id: 1153
+  name: 'Postgres generated column in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.167.postgres_generated_columns.yaml'
+  err: true
+  conns:
+    - postgres
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: name_and_dtx. Sling cannot write to them.'
+    - 'postgres generated columns PASSED'
+  output_does_not_contain:
+    - 'cannot insert a non-DEFAULT value into column'
+
+- id: 1154
+  name: 'MySQL generated columns in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.168.mysql_generated_columns.yaml'
+  err: true
+  conns:
+    - mysql
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: name_v, name_s. Sling cannot write to them.'
+    - 'mysql generated columns PASSED'
+  output_does_not_contain:
+    - 'is not allowed for generated column'
+
+- id: 1155
+  name: 'MariaDB generated columns in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.169.mariadb_generated_columns.yaml'
+  err: true
+  conns:
+    - MARIADB
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: name_v, name_s. Sling cannot write to them.'
+    - 'mariadb generated columns PASSED'
+  output_does_not_contain:
+    - 'is not allowed for generated column'
+
+- id: 1156
+  name: 'Oracle virtual column in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.170.oracle_generated_columns.yaml'
+  err: true
+  conns:
+    - oracle
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: NAME_AND_DTX. Sling cannot write to them.'
+    - 'oracle generated columns PASSED'
+  output_does_not_contain:
+    - 'ORA-54013'

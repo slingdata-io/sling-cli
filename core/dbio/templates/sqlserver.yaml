@@ -174,17 +174,21 @@ metadata:
 
   columns: |
     select
-      column_name,
-      data_type,
-      character_maximum_length as maximum_length,
-      numeric_precision as precision, 
-      numeric_scale as scale,
-      collation_name,
-      cast(collationProperty(collation_name, 'CodePage') as varchar) as collation_code
-    from {{if .database -}} "{database}". {{- end}}INFORMATION_SCHEMA.COLUMNS
-    where table_schema = '{schema}'
-      and table_name = '{table}'
-    order by ordinal_position
+      c.column_name,
+      c.data_type,
+      c.character_maximum_length as maximum_length,
+      c.numeric_precision as precision, 
+      c.numeric_scale as scale,
+      c.collation_name,
+      cast(collationProperty(c.collation_name, 'CodePage') as varchar) as collation_code,
+      case when sc.is_computed = 1 then 'true' else 'false' end as is_generated
+    from {{if .database -}} "{database}". {{- end}}INFORMATION_SCHEMA.COLUMNS c
+    left join {{if .database -}} "{database}". {{- end}}sys.columns sc
+      on sc.object_id = object_id(quotename(c.table_catalog) + '.' + quotename(c.table_schema) + '.' + quotename(c.table_name))
+      and sc.name = c.column_name
+    where c.table_schema = '{schema}'
+      and c.table_name = '{table}'
+    order by c.ordinal_position
 
   synonym_database: |
     select 
@@ -201,7 +205,8 @@ metadata:
       c.name as column_name,
       t.name as data_type,
       c.precision,
-      c.scale
+      c.scale,
+      case when c.is_computed = 1 then 'true' else 'false' end as is_generated
     from sys.synonyms s
     inner join {base_object_database}.sys.objects o 
       on o.object_id = object_id(s.base_object_name)

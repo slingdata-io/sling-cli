@@ -1707,3 +1707,25 @@ func TestNativeTypeToGeneralTimestampPrecisionWithTimeZone(t *testing.T) {
 		})
 	}
 }
+
+func TestColumnsGeneratedMatches(t *testing.T) {
+	gen := func(v string) map[string]string { return map[string]string{ColMetaGenerated.String(): v} }
+	tgt := Columns{
+		{Name: "id"},
+		{Name: "NameAndDtxID", Metadata: gen("true")},
+		{Name: "amount", Metadata: gen("false")},
+		{Name: "note"},
+	}
+
+	got := tgt.GeneratedMatches(Columns{{Name: "id"}, {Name: "nameanddtxid"}, {Name: "amount"}})
+	require.Len(t, got, 1)
+	assert.Equal(t, "NameAndDtxID", got[0].Name)
+
+	assert.Empty(t, tgt.GeneratedMatches(Columns{{Name: "id"}, {Name: "amount"}}))
+	assert.Len(t, tgt, 4)
+
+	assert.True(t, (&Column{Metadata: gen("true")}).IsGenerated())
+	assert.False(t, (&Column{Metadata: gen("false")}).IsGenerated())
+	assert.False(t, (&Column{Metadata: gen("")}).IsGenerated())
+	assert.False(t, (&Column{}).IsGenerated())
+}

@@ -1,0 +1,140 @@
+# Oracle virtual column in the target table (SLING-770)
+# Streams 1 and 2 stop with a clear error before any data loads.
+# Streams 3 and 4 exclude the column, and Oracle computes the value.
+
+source: oracle
+target: oracle
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        BEGIN
+          FOR t IN (SELECT table_name FROM all_tables WHERE owner = 'ORACLE' AND table_name IN ('CC_SRC', 'CC_SRC2', 'CC_TGT1', 'CC_TGT2', 'CC_TGT3', 'CC_TGT4')) LOOP
+            EXECUTE IMMEDIATE 'DROP TABLE ORACLE.' || t.table_name || ' PURGE';
+          END LOOP;
+        END;
+
+    - type: query
+      connection: '{source.name}'
+      query: CREATE TABLE ORACLE.CC_SRC (ID NUMBER(10) PRIMARY KEY, NAME VARCHAR2(50), DTX_ID NUMBER(10), NAME_AND_DTX VARCHAR2(100) GENERATED ALWAYS AS (NAME || '-' || TO_CHAR(DTX_ID)) VIRTUAL, AMOUNT NUMBER(10,2))
+
+    - type: query
+      connection: '{source.name}'
+      query: CREATE TABLE ORACLE.CC_SRC2 (ID NUMBER(10) PRIMARY KEY, NAME VARCHAR2(50), DTX_ID NUMBER(10), NAME_AND_DTX VARCHAR2(100) GENERATED ALWAYS AS (NAME || '-' || TO_CHAR(DTX_ID)) VIRTUAL, AMOUNT NUMBER(10,2))
+
+    - type: query
+      connection: '{source.name}'
+      query: CREATE TABLE ORACLE.CC_TGT1 (ID NUMBER(10) PRIMARY KEY, NAME VARCHAR2(50), DTX_ID NUMBER(10), NAME_AND_DTX VARCHAR2(100) GENERATED ALWAYS AS (NAME || '-' || TO_CHAR(DTX_ID)) VIRTUAL, AMOUNT NUMBER(10,2))
+
+    - type: query
+      connection: '{source.name}'
+      query: CREATE TABLE ORACLE.CC_TGT2 (ID NUMBER(10) PRIMARY KEY, NAME VARCHAR2(50), DTX_ID NUMBER(10), NAME_AND_DTX VARCHAR2(100) GENERATED ALWAYS AS (NAME || '-' || TO_CHAR(DTX_ID)) VIRTUAL, AMOUNT NUMBER(10,2))
+
+    - type: query
+      connection: '{source.name}'
+      query: CREATE TABLE ORACLE.CC_TGT3 (ID NUMBER(10) PRIMARY KEY, NAME VARCHAR2(50), DTX_ID NUMBER(10), NAME_AND_DTX VARCHAR2(100) GENERATED ALWAYS AS (NAME || '-' || TO_CHAR(DTX_ID)) VIRTUAL, AMOUNT NUMBER(10,2))
+
+    - type: query
+      connection: '{source.name}'
+      query: CREATE TABLE ORACLE.CC_TGT4 (ID NUMBER(10) PRIMARY KEY, NAME VARCHAR2(50), DTX_ID NUMBER(10), NAME_AND_DTX VARCHAR2(100) GENERATED ALWAYS AS (NAME || '-' || TO_CHAR(DTX_ID)) VIRTUAL, AMOUNT NUMBER(10,2))
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        INSERT ALL
+          INTO ORACLE.CC_SRC (ID, NAME, DTX_ID, AMOUNT) VALUES (1, 'a', 10, 1.5)
+          INTO ORACLE.CC_SRC (ID, NAME, DTX_ID, AMOUNT) VALUES (2, 'b', 20, 2.5)
+          INTO ORACLE.CC_SRC2 (ID, NAME, DTX_ID, AMOUNT) VALUES (1, 'a', 10, 1.5)
+          INTO ORACLE.CC_SRC2 (ID, NAME, DTX_ID, AMOUNT) VALUES (2, 'b', 20, 2.5)
+          INTO ORACLE.CC_TGT1 (ID, NAME, DTX_ID, AMOUNT) VALUES (9, 'seed', 90, 9)
+          INTO ORACLE.CC_TGT2 (ID, NAME, DTX_ID, AMOUNT) VALUES (9, 'seed', 90, 9)
+          INTO ORACLE.CC_TGT4 (ID, NAME, DTX_ID, AMOUNT) VALUES (1, 'old', 99, 9)
+        SELECT 1 FROM DUAL
+
+  end:
+    - type: query
+      connection: '{target.name}'
+      query: |
+        SELECT
+          (SELECT COUNT(*) FROM ORACLE.CC_TGT1) AS c1,
+          (SELECT COUNT(*) FROM ORACLE.CC_TGT2) AS c2,
+          (SELECT COUNT(*) FROM ORACLE.CC_TGT3) AS c3,
+          (SELECT COUNT(*) FROM ORACLE.CC_TGT4) AS c4,
+          (SELECT MAX(NAME) FROM ORACLE.CC_TGT1) AS n1,
+          (SELECT MAX(NAME) FROM ORACLE.CC_TGT2) AS n2,
+          (SELECT NAME_AND_DTX FROM ORACLE.CC_TGT3 WHERE ID = 1) AS v3,
+          (SELECT NAME_AND_DTX FROM ORACLE.CC_TGT4 WHERE ID = 1) AS v4
+        FROM DUAL
+      into: result
+
+    - type: log
+      message: 'result => {store.result}'
+
+    - type: check
+      check: int_parse(store.result[0].c3) == 2 && int_parse(store.result[0].c4) == 2
+      failure_message: 'streams 3 and 4 must load 2 rows'
+
+    - type: check
+      check: int_parse(store.result[0].c1) == 1 && store.result[0].n1 == "seed" && int_parse(store.result[0].c2) == 1 && store.result[0].n2 == "seed"
+      failure_message: 'targets 1 and 2 must keep the seed row'
+
+    - type: check
+      check: store.result[0].v3 == "a-10" && store.result[0].v4 == "a-10"
+      failure_message: 'the database must compute the value'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        SELECT COUNT(*) AS n
+        FROM sys.all_tab_cols
+        WHERE owner = 'ORACLE'
+          AND table_name IN ('CC_TGT1', 'CC_TGT2', 'CC_TGT3', 'CC_TGT4')
+          AND column_name = 'NAME_AND_DTX'
+          AND virtual_column = 'YES'
+      into: catalog
+
+    - type: check
+      check: int_parse(store.catalog[0].n) == 4
+      failure_message: 'the target tables lost their virtual column'
+
+    - type: log
+      message: 'oracle generated columns PASSED'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        BEGIN
+          FOR t IN (SELECT table_name FROM all_tables WHERE owner = 'ORACLE' AND table_name IN ('CC_SRC', 'CC_SRC2', 'CC_TGT1', 'CC_TGT2', 'CC_TGT3', 'CC_TGT4')) LOOP
+            EXECUTE IMMEDIATE 'DROP TABLE ORACLE.' || t.table_name || ' PURGE';
+          END LOOP;
+        END;
+
+streams:
+  # 1: stops before data loads, the seed row stays
+  s1_truncate:
+    sql: select * from ORACLE.CC_SRC
+    object: ORACLE.CC_TGT1
+    mode: truncate
+
+  # 2: same with direct insert
+  s2_truncate_direct:
+    sql: select * from ORACLE.CC_SRC
+    object: ORACLE.CC_TGT2
+    mode: truncate
+    target_options:
+      direct_insert: true
+
+  # 3: column excluded, Oracle computes the value
+  ORACLE.CC_SRC:
+    object: ORACLE.CC_TGT3
+    mode: truncate
+    select: [-NAME_AND_DTX]
+
+  # 4: merge with column excluded, row 1 is updated
+  ORACLE.CC_SRC2:
+    object: ORACLE.CC_TGT4
+    mode: incremental
+    primary_key: [id]
+    select: [-NAME_AND_DTX]

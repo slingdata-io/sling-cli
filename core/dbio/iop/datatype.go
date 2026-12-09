@@ -149,6 +149,9 @@ const (
 
 	// Column Description/Comment
 	ColMetaDescription ColMetaKey = "description"
+
+	// Generated/Computed: "true" if the database fills the column itself
+	ColMetaGenerated ColMetaKey = "is_generated"
 )
 
 func (cmk ColMetaKey) String() string {
@@ -900,6 +903,17 @@ func (cols Columns) Coerce(castCols Columns, hasHeader bool, casing ColumnCasing
 	return newCols
 }
 
+// GeneratedMatches returns the generated columns of cols (the target)
+// that have a column with the same name in srcCols
+func (cols Columns) GeneratedMatches(srcCols Columns) (matches Columns) {
+	for _, col := range cols {
+		if col.IsGenerated() && srcCols.GetColumn(col.Name) != nil {
+			matches = append(matches, col)
+		}
+	}
+	return matches
+}
+
 // GetColumn returns the matched Col
 func (cols Columns) GetColumn(name string) *Column {
 	colsOrigMap := map[string]*Column{}
@@ -1327,6 +1341,14 @@ func (col *Column) IsAutoIncrement() bool {
 		return false
 	}
 	return col.Metadata[ColMetaAutoIncrement.String()] == "true"
+}
+
+// IsGenerated returns true if the database computes the column (a write to it fails)
+func (col *Column) IsGenerated() bool {
+	if col.Metadata == nil {
+		return false
+	}
+	return col.Metadata[ColMetaGenerated.String()] == "true"
 }
 
 // GetDefaultValue returns the default value metadata

@@ -166,6 +166,38 @@ func (t *TaskExecution) WriteToFile(cfg *Config, df *iop.Dataflow) (cnt uint64, 
 	return
 }
 
+// checkGeneratedColumns stops the run if the stream has a column that
+// the existing target table computes itself (the write would fail)
+func checkGeneratedColumns(cfg *Config, df *iop.Dataflow, tgtConn database.Connection) error {
+	if g.In(cfg.Mode, FullRefreshMode, DefinitionOnlyMode) {
+		return nil
+	}
+
+	// table may not exist yet
+	tgtCols, err := tgtConn.GetColumns(cfg.Target.Object)
+	if err != nil {
+		return nil
+	}
+
+	gen := tgtCols.GeneratedMatches(df.Columns)
+	if len(gen) == 0 {
+		return nil
+	}
+
+	names := make([]string, len(gen))
+	excludes := make([]string, len(gen))
+	for i, col := range gen {
+		name := df.Columns.GetColumn(col.Name).Name
+		names[i] = name
+		excludes[i] = "-" + name
+	}
+
+	return g.Error(
+		"target table %s has computed/generated column(s) that the database fills itself: %s. Sling cannot write to them. Exclude them from the stream with `select: [%s]`.",
+		cfg.Target.Object, strings.Join(names, ", "), strings.Join(excludes, ", "),
+	)
+}
+
 // WriteToDb writes to a target DB
 // create temp table
 // load into temp table
@@ -224,6 +256,12 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 	// Iceberg incremental+PK and CDC use MergeStream (row delta), not append and not SQL temp tables.
 	if cfg.icebergNeedsMerge(tgtConn) {
 		return t.writeToIcebergMerge(cfg, df, tgtConn)
+	}
+
+	if !writeDirectly {
+		if err = checkGeneratedColumns(cfg, df, tgtConn); err != nil {
+			return 0, err
+		}
 	}
 
 	// set direct insert mode

@@ -283,10 +283,15 @@ metadata:
                 ELSE (pg_attribute.atttypmod - 4) & 65535            -- calculate the scale  
             END
           ELSE null
-      END AS scale
+      END AS scale,
+      case when isc.is_generated = 'ALWAYS' then 'true' else 'false' end as is_generated
     from pg_catalog.pg_class
     INNER JOIN pg_catalog.pg_namespace ON pg_class.relnamespace = pg_namespace.oid
     INNER JOIN pg_catalog.pg_attribute ON pg_class.oid = pg_attribute.attrelid
+    LEFT JOIN information_schema.columns isc
+      ON isc.table_schema = pg_namespace.nspname
+      AND isc.table_name = pg_class.relname
+      AND isc.column_name = pg_attribute.attname
     where 1=1
       and pg_class.relkind in ('r', 'v', 'm', 'f', 'p')
       and pg_namespace.nspname = '{schema}'
