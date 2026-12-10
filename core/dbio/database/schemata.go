@@ -1525,108 +1525,365 @@ func getColumnTypes(result *sqlx.Rows) (dbColTypes []*sql.ColumnType, err error)
 	return result.ColumnTypes()
 }
 
-// ParseSQLMultiStatements splits a sql text into statements
-// typically by a ';'
+// ParseSQLMultiStatements splits a sql text into statements, typically by a ';'.
+// It keeps procedural blocks whole (BEGIN ... END, DECLARE sections, routine
+// bodies, $$ bodies) and knows the client separators DELIMITER, GO and /.
 func ParseSQLMultiStatements(sql string, Dialect ...dbio.Type) (sqls []string) {
 	var dialect dbio.Type
 	if len(Dialect) > 0 {
 		dialect = Dialect[0]
 	}
 
-	// Special cases that should be treated as single statements
-	sqlLower := strings.TrimRight(strings.TrimSpace(strings.ToLower(sql)), ";")
-	if strings.HasPrefix(sqlLower, "begin") && strings.HasSuffix(sqlLower, "end") {
-		return []string{sql}
-	} else if strings.HasPrefix(sqlLower, "declare") && strings.HasSuffix(sqlLower, "end") {
-		// Oracle PL/SQL anonymous block with locals: DECLARE ... BEGIN ... END;
-		return []string{sql}
-	} else if strings.HasPrefix(sqlLower, "do begin") && strings.HasSuffix(sqlLower, "end") {
-		// SAP HANA anonymous block: DO BEGIN ... END
-		return []string{sql}
-	} else if strings.Contains(sqlLower, "prepare ") && strings.Contains(sqlLower, "execute ") {
-		return []string{sql}
-	} else if strings.Contains(sqlLower, "create procedure") || strings.Contains(sqlLower, "create function") {
+	// prepared statements need one session
+	sqlLower := strings.ToLower(sql)
+	if strings.Contains(sqlLower, "prepare ") && strings.Contains(sqlLower, "execute ") {
 		return []string{sql}
 	}
 
-	inQuote := false
-	inCommentLine := false
-	inCommentMulti := false
-	currStatement := strings.Builder{}
+	s := &sqlSplitter{sql: sql, dialect: dialect, delimiter: ";"}
+	return s.split()
+}
 
-	// Process character by character
-	for i := 0; i < len(sql); i++ {
-		char := sql[i]
+// sqlSplitter reads a sql text token by token and cuts it into statements.
+type sqlSplitter struct {
+	sql       string
+	dialect   dbio.Type
+	delimiter string // ";" or the value of a MySQL DELIMITER line
+	start     int    // start of the current statement
+	sqls      []string
 
-		// Write current character to the statement buffer
-		currStatement.WriteByte(char)
+	// state of the current statement
+	words   int  // words read
+	depth   int  // open BEGIN and CASE blocks
+	header  bool // DECLARE section or routine header: waits for its BEGIN block
+	unit    bool // ends only at a separator line or at the end (T-SQL batch, Oracle package)
+	block   bool // procedural block: keep the ";" after END
+	routine bool // the words so far can start a routine (CREATE OR REPLACE ...)
+}
 
-		// Handle state changes (after writing the character)
-		if !inCommentLine && !inCommentMulti {
-			// Handle quotes
-			if char == '\'' && !inQuote {
-				inQuote = true
-			} else if char == '\'' && inQuote {
-				// Check for escaped quote (''), which means stay in quote
-				if i+1 < len(sql) && sql[i+1] == '\'' {
-					// Add the next quote now and skip it in the next iteration
-					currStatement.WriteByte(sql[i+1])
-					i++
-					continue
-				}
-				inQuote = false
+func (s *sqlSplitter) split() []string {
+	sql := s.sql
+	for i := 0; i < len(sql); {
+		if i == 0 || sql[i-1] == '\n' {
+			if end, ok := s.separatorLine(i); ok {
+				s.flush(i)
+				s.start, i = end, end
+				continue
 			}
 		}
 
-		// Handle comments (only if not in a quote)
-		if !inQuote {
-			// Line comment start
-			if i > 0 && char == '-' && sql[i-1] == '-' && !inCommentMulti {
-				inCommentLine = true
-			}
-
-			// Multi-line comment start
-			if i > 0 && char == '*' && sql[i-1] == '/' && !inCommentLine {
-				inCommentMulti = true
-			}
-
-			// Multi-line comment end
-			if i > 0 && char == '/' && sql[i-1] == '*' && inCommentMulti {
-				inCommentMulti = false
-			}
+		if s.delimiter != ";" && strings.HasPrefix(sql[i:], s.delimiter) {
+			s.flush(i)
+			i += len(s.delimiter)
+			s.start = i
+			continue
 		}
 
-		// End of line comment
-		if char == '\n' && inCommentLine {
-			inCommentLine = false
-		}
-
-		// Detect statement end with semicolon (only when not in comment or quote)
-		if char == ';' && !inQuote && !inCommentLine && !inCommentMulti {
-			statement := strings.TrimSpace(currStatement.String())
-			if statement != "" && statement != ";" {
-				// Remove trailing semicolon for certain databases
-				if !dialect.IsSQLServer() {
-					statement = strings.TrimSuffix(statement, ";")
-				}
-				sqls = append(sqls, statement)
-				currStatement.Reset()
+		c := sql[i]
+		switch {
+		case c == ';':
+			i++
+			if s.delimiter == ";" && s.depth == 0 && !s.header && !s.unit {
+				s.flush(i)
+				s.start = i
+			}
+		case c == '-' && strings.HasPrefix(sql[i:], "--"), c == '#' && s.dialect.IsMySQLLike():
+			i = s.lineEnd(i)
+		case c == '/' && strings.HasPrefix(sql[i:], "/*"):
+			i = s.skipTo(i+2, "*/")
+		case c == '\'' || c == '"' || c == '`':
+			i = s.skipQuoted(i, c, s.backslashEscapes(c))
+		case c == '[' && s.dialect.IsSQLServer():
+			i = s.skipQuoted(i, ']', false)
+		case c == '$':
+			if tag := DollarQuoteTag(sql, i); tag != "" {
+				i = s.skipTo(i+len(tag), tag)
 			} else {
-				currStatement.Reset()
+				i++
+			}
+		case isSQLWordChar(c):
+			i = s.word(i)
+		default:
+			i++
+		}
+	}
+	s.flush(len(sql))
+	return s.sqls
+}
+
+// flush adds the statement that ends at end, and resets the statement state
+func (s *sqlSplitter) flush(end int) {
+	stmt := strings.TrimSpace(s.sql[s.start:end])
+	if stmt != "" && stmt != ";" {
+		if !s.dialect.IsSQLServer() && !s.block {
+			stmt = strings.TrimSuffix(stmt, ";")
+		}
+		s.sqls = append(s.sqls, stmt)
+	}
+	s.words, s.depth = 0, 0
+	s.header, s.unit, s.block, s.routine = false, false, false, false
+}
+
+// separatorLine reports if the line at i is a client separator line,
+// and returns the end of the line
+func (s *sqlSplitter) separatorLine(i int) (end int, ok bool) {
+	if !s.dialect.IsMySQLLike() && !s.dialect.IsSQLServer() && s.dialect != dbio.TypeDbOracle {
+		return 0, false
+	}
+	end = s.lineEnd(i)
+	fields := strings.Fields(s.sql[i:end])
+
+	switch {
+	case s.dialect.IsMySQLLike():
+		if len(fields) == 2 && strings.EqualFold(fields[0], "DELIMITER") {
+			s.delimiter = fields[1]
+			return end, true
+		}
+	case s.dialect.IsSQLServer():
+		// GO [count]
+		if len(fields) >= 1 && len(fields) <= 2 && strings.EqualFold(fields[0], "GO") &&
+			(len(fields) == 1 || cast.ToInt(fields[1]) > 0) {
+			return end, true
+		}
+	case s.dialect == dbio.TypeDbOracle:
+		if len(fields) == 1 && fields[0] == "/" {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+// backslashEscapes is true when a backslash escapes the quote char
+func (s *sqlSplitter) backslashEscapes(quote byte) bool {
+	switch {
+	case s.dialect.IsMySQLLike():
+		return quote != '`'
+	case g.In(s.dialect, dbio.TypeDbBigQuery, dbio.TypeDbDatabricks, dbio.TypeDbClickhouse, dbio.TypeDbProton):
+		return quote != '`'
+	case s.dialect == dbio.TypeDbSnowflake:
+		return quote == '\''
+	}
+	return false
+}
+
+func (s *sqlSplitter) lineEnd(i int) int {
+	if idx := strings.IndexByte(s.sql[i:], '\n'); idx >= 0 {
+		return i + idx
+	}
+	return len(s.sql)
+}
+
+func (s *sqlSplitter) skipTo(i int, end string) int {
+	if idx := strings.Index(s.sql[i:], end); idx >= 0 {
+		return i + idx + len(end)
+	}
+	return len(s.sql)
+}
+
+// skipQuoted skips the quoted text that opens at i. A doubled close char is an escape.
+func (s *sqlSplitter) skipQuoted(i int, close byte, backslash bool) int {
+	sql := s.sql
+	for j := i + 1; j < len(sql); j++ {
+		switch {
+		case backslash && sql[j] == '\\':
+			j++
+		case sql[j] == close:
+			if j+1 < len(sql) && sql[j+1] == close {
+				j++
+				continue
+			}
+			return j + 1
+		}
+	}
+	return len(sql)
+}
+
+// skipOracleQ skips an Oracle q'[...]' literal, with the quote at i
+func (s *sqlSplitter) skipOracleQ(i int) int {
+	if i+1 >= len(s.sql) {
+		return len(s.sql)
+	}
+	closer := s.sql[i+1]
+	switch closer {
+	case '[':
+		closer = ']'
+	case '{':
+		closer = '}'
+	case '(':
+		closer = ')'
+	case '<':
+		closer = '>'
+	}
+	return s.skipTo(i+2, string(closer)+"'")
+}
+
+// word reads the word at i, applies its keyword rules and returns the index after it
+func (s *sqlSplitter) word(i int) int {
+	sql := s.sql
+	j := i
+	for j < len(sql) && isSQLWordChar(sql[j]) {
+		if s.delimiter != ";" && strings.HasPrefix(sql[j:], s.delimiter) {
+			break // END$$ with DELIMITER $$
+		}
+		j++
+	}
+	w := strings.ToUpper(sql[i:j])
+
+	// prefixed literals: E'...' (Postgres), q'[...]' (Oracle)
+	if j < len(sql) && sql[j] == '\'' {
+		switch {
+		case w == "E" && (s.dialect.IsPostgresLike() || s.dialect == dbio.TypeDbRedshift):
+			return s.skipQuoted(j, '\'', true)
+		case (w == "Q" || w == "NQ") && s.dialect == dbio.TypeDbOracle:
+			return s.skipOracleQ(j)
+		}
+	}
+
+	// a qualified name part (t.end) is not a keyword
+	if (i == 0 || sql[i-1] != '.') && s.delimiter == ";" {
+		j = s.keyword(w, j)
+	}
+	s.words++
+	return j
+}
+
+// keyword applies the block rules of word w, which ends at j.
+// It returns the index after the words that it reads.
+func (s *sqlSplitter) keyword(w string, j int) int {
+	if s.words == 0 {
+		s.routine = w == "CREATE" || (w == "ALTER" && s.dialect.IsSQLServer())
+	} else if s.routine {
+		switch w {
+		case "OR", "REPLACE", "ALTER", "EDITIONABLE", "NONEDITIONABLE":
+			return j // still a routine prefix
+		case "PROCEDURE", "PROC", "FUNCTION", "TRIGGER":
+			s.startRoutine(false)
+		case "PACKAGE":
+			s.startRoutine(true)
+		case "TYPE":
+			if next, _ := s.nextWord(j); next == "BODY" {
+				s.startRoutine(true)
 			}
 		}
+		s.routine = false
 	}
 
-	// Handle any remaining statement
-	if remaining := strings.TrimSpace(currStatement.String()); remaining != "" {
-		// Remove trailing semicolon for certain databases
-		if !dialect.IsSQLServer() {
-			remaining = strings.TrimSuffix(remaining, ";")
+	switch w {
+	case "BEGIN":
+		if s.opensBlock(j) {
+			s.depth++
+			s.block = true
+			s.header = false
 		}
-		sqls = append(sqls, remaining)
+	case "CASE":
+		s.depth++
+	case "END":
+		next, k := s.nextWord(j)
+		if !s.dialect.IsSQLServer() {
+			switch next {
+			case "IF", "LOOP", "WHILE", "REPEAT", "FOR":
+				return k // closes a block that did not count
+			case "CASE":
+				j = k
+			}
+		}
+		if s.depth > 0 {
+			s.depth--
+		}
+	case "DECLARE":
+		if s.depth > 0 || s.header || s.unit {
+			break
+		}
+		// elsewhere DECLARE is in blocks only, or a statement (Postgres cursor, Databricks variable)
+		switch {
+		case s.dialect.IsSQLServer():
+			s.unit = true // variables live in the whole batch
+		case g.In(s.dialect, dbio.TypeDbOracle, dbio.TypeDbSnowflake, dbio.TypeDbBigQuery):
+			s.header = true
+			s.block = true
+		}
+	case "COMPOUND":
+		if s.header && s.dialect == dbio.TypeDbOracle {
+			s.unit = true
+		}
 	}
+	return j
+}
 
-	return
+// startRoutine sets the state for a CREATE PROCEDURE / FUNCTION / TRIGGER / PACKAGE
+func (s *sqlSplitter) startRoutine(isPackage bool) {
+	switch {
+	case s.dialect.IsSQLServer():
+		s.unit = true // the body runs to the end of the batch
+	case s.dialect == dbio.TypeDbOracle:
+		s.block = true
+		if isPackage {
+			s.unit = true // ends at "/" or at the end
+		} else {
+			s.header = true // declarations come before BEGIN
+		}
+	}
+}
+
+// opensBlock is false for a BEGIN that starts a transaction or is an identifier
+func (s *sqlSplitter) opensBlock(j int) bool {
+	next, _ := s.nextWord(j)
+	switch next {
+	case "", ";", "TRANSACTION", "TRAN", "WORK", "ISOLATION", "DISTRIBUTED", "READ",
+		"DEFERRABLE", "DEFERRED", "IMMEDIATE", "EXCLUSIVE", "NAME", "DIALOG", "CONVERSATION",
+		"FROM", "AS", "AND", "OR", "IS", "IN", "LIKE", "BETWEEN", "WHERE", "ORDER", "GROUP", "THEN":
+		return false
+	case "<": // Oracle <<label>>
+		return true
+	}
+	return isSQLWordChar(next[0])
+}
+
+// nextWord returns the next word in upper case (or the next char) after
+// spaces and comments, and the index after it
+func (s *sqlSplitter) nextWord(j int) (string, int) {
+	sql := s.sql
+	for j < len(sql) {
+		switch c := sql[j]; {
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			j++
+		case strings.HasPrefix(sql[j:], "--"), c == '#' && s.dialect.IsMySQLLike():
+			j = s.lineEnd(j)
+		case strings.HasPrefix(sql[j:], "/*"):
+			j = s.skipTo(j+2, "*/")
+		case isSQLWordChar(c):
+			k := j
+			for k < len(sql) && isSQLWordChar(sql[k]) {
+				k++
+			}
+			return strings.ToUpper(sql[j:k]), k
+		default:
+			return string(c), j + 1
+		}
+	}
+	return "", j
+}
+
+func isSQLWordChar(c byte) bool {
+	return c == '_' || c == '$' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c >= 0x80
+}
+
+// DollarQuoteTag returns the dollar quote tag ($$ or $tag$) that starts at sql[i],
+// or "" if there is none. A $1 parameter or a $ in an identifier is not a tag.
+func DollarQuoteTag(sql string, i int) string {
+	if i > 0 && isSQLWordChar(sql[i-1]) {
+		return ""
+	}
+	for j := i + 1; j < len(sql); j++ {
+		c := sql[j]
+		if c == '$' {
+			return sql[i : j+1]
+		}
+		if !isSQLWordChar(c) || (j == i+1 && c >= '0' && c <= '9') {
+			return ""
+		}
+	}
+	return ""
 }
 
 // TrimSQLComments removes all SQL comments (line and block comments) from the input SQL

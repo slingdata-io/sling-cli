@@ -1,0 +1,170 @@
+# Procedural blocks in query steps.
+# ParseSQLMultiStatements must keep each block whole: BEGIN ... END bodies,
+# DECLARE sections, routine headers, $$ bodies and the client separator
+# lines DELIMITER (MySQL), GO (SQL Server) and / (Oracle).
+# Each block writes rows that contain ";", and a check reads them back.
+
+steps:
+  # ---------------------------------------------------------------- mysql
+  - connection: MYSQL
+    query: |
+      DROP TABLE IF EXISTS sling_proc_137;
+      CREATE TABLE sling_proc_137 (step varchar(50));
+      DROP PROCEDURE IF EXISTS sling_proc_137_p;
+      DELIMITER //
+      CREATE PROCEDURE sling_proc_137_p()
+      BEGIN
+        DECLARE x INT DEFAULT 0;
+        lbl: LOOP
+          SET x = x + 1;
+          IF x >= 2 THEN LEAVE lbl; END IF;
+        END LOOP lbl;
+        INSERT INTO sling_proc_137 VALUES (CONCAT('mysql delimiter ', x));
+      END //
+      DELIMITER ;
+      CALL sling_proc_137_p();
+      DROP PROCEDURE sling_proc_137_p;
+      CREATE PROCEDURE sling_proc_137_p()
+      BEGIN
+        CASE WHEN 1 = 1 THEN INSERT INTO sling_proc_137 VALUES ('mysql; block'); END CASE;
+      END;
+      CALL sling_proc_137_p();
+      DROP PROCEDURE sling_proc_137_p;
+
+  - connection: MYSQL
+    query: select step from sling_proc_137 order by step
+    into: mysql_rows
+
+  - type: check
+    check: length(store.mysql_rows) == 2 && store.mysql_rows[0].step == "mysql delimiter 2" && store.mysql_rows[1].step == "mysql; block"
+    failure_message: 'mysql: got {store.mysql_rows}'
+
+  - type: log
+    message: 'OK mysql procedural blocks'
+
+  # ---------------------------------------------------------------- sql server
+  - connection: MSSQL
+    query: |
+      IF OBJECT_ID('dbo.sling_proc_137','U') IS NOT NULL DROP TABLE dbo.sling_proc_137;
+      CREATE TABLE dbo.sling_proc_137 (step varchar(50));
+      GO
+      CREATE OR ALTER PROCEDURE dbo.sling_proc_137_p AS
+        SET NOCOUNT ON;
+        INSERT INTO dbo.sling_proc_137 VALUES ('mssql proc; 1');
+        INSERT INTO dbo.sling_proc_137 VALUES ('mssql proc; 2');
+      GO
+      EXEC dbo.sling_proc_137_p;
+      DECLARE @n int = 0;
+      WHILE @n < 2
+      BEGIN
+        SET @n = @n + 1;
+      END
+      IF @n = 2
+      BEGIN
+        INSERT INTO dbo.sling_proc_137 VALUES ('mssql batch ' + CAST(@n AS varchar(10)));
+      END;
+      BEGIN TRY
+        INSERT INTO dbo.sling_proc_137 VALUES (CAST(1/0 AS varchar(10)));
+      END TRY
+      BEGIN CATCH
+        INSERT INTO dbo.sling_proc_137 VALUES ('mssql catch');
+      END CATCH;
+      GO
+      DROP PROCEDURE dbo.sling_proc_137_p;
+
+  - connection: MSSQL
+    query: select step from dbo.sling_proc_137 order by step
+    into: mssql_rows
+
+  - type: check
+    check: length(store.mssql_rows) == 4 && store.mssql_rows[0].step == "mssql batch 2" && store.mssql_rows[1].step == "mssql catch" && store.mssql_rows[3].step == "mssql proc; 2"
+    failure_message: 'mssql: got {store.mssql_rows}'
+
+  - type: log
+    message: 'OK mssql procedural blocks'
+
+  # ---------------------------------------------------------------- oracle
+  - connection: ORACLE
+    query: |
+      BEGIN
+        EXECUTE IMMEDIATE 'DROP TABLE sling_proc_137 PURGE';
+      EXCEPTION
+        WHEN OTHERS THEN
+          IF SQLCODE != -942 THEN RAISE; END IF;
+      END;
+      CREATE TABLE sling_proc_137 (step VARCHAR2(50));
+      CREATE OR REPLACE PROCEDURE sling_proc_137_p IS
+        v_n NUMBER := 0;
+      BEGIN
+        FOR i IN 1..2 LOOP
+          v_n := v_n + 1;
+        END LOOP;
+        INSERT INTO sling_proc_137 VALUES ('oracle proc ' || v_n);
+      END sling_proc_137_p;
+      /
+      DECLARE
+        v_s VARCHAR2(50) := q'[oracle; declare]';
+      BEGIN
+        CASE WHEN v_s IS NOT NULL THEN
+          INSERT INTO sling_proc_137 VALUES (v_s);
+        END CASE;
+      END;
+      BEGIN sling_proc_137_p; END;
+      DROP PROCEDURE sling_proc_137_p;
+
+  - connection: ORACLE
+    query: select step as "step" from sling_proc_137 order by step
+    into: oracle_rows
+
+  - type: check
+    check: length(store.oracle_rows) == 2 && store.oracle_rows[0].step == "oracle proc 2" && store.oracle_rows[1].step == "oracle; declare"
+    failure_message: 'oracle: got {store.oracle_rows}'
+
+  - type: log
+    message: 'OK oracle procedural blocks'
+
+  # ---------------------------------------------------------------- snowflake
+  - connection: SNOWFLAKE
+    query: |
+      CREATE OR REPLACE TABLE public.sling_proc_137 (step varchar);
+      DECLARE
+        n INT DEFAULT 0;
+      BEGIN
+        FOR i IN 1 TO 2 DO
+          n := n + 1;
+        END FOR;
+        INSERT INTO public.sling_proc_137 VALUES ('snowflake declare ' || :n);
+        RETURN n;
+      END;
+      EXECUTE IMMEDIATE $$
+      BEGIN
+        INSERT INTO public.sling_proc_137 VALUES ('snowflake; dollar');
+      END;
+      $$;
+
+  - connection: SNOWFLAKE
+    query: select step as "step" from public.sling_proc_137 order by step
+    into: snowflake_rows
+
+  - type: check
+    check: length(store.snowflake_rows) == 2 && store.snowflake_rows[0].step == "snowflake declare 2" && store.snowflake_rows[1].step == "snowflake; dollar"
+    failure_message: 'snowflake: got {store.snowflake_rows}'
+
+  - type: log
+    message: 'OK snowflake procedural blocks'
+
+  # ---------------------------------------------------------------- cleanup
+  - connection: MYSQL
+    query: DROP TABLE IF EXISTS sling_proc_137
+
+  - connection: MSSQL
+    query: DROP TABLE dbo.sling_proc_137
+
+  - connection: ORACLE
+    query: DROP TABLE sling_proc_137 PURGE
+
+  - connection: SNOWFLAKE
+    query: DROP TABLE public.sling_proc_137
+
+  - type: log
+    message: 'procedural blocks PASSED'

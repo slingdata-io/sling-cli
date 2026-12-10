@@ -5014,3 +5014,34 @@
     - 'postgres timestamptz to sqlserver bcp PASSED'
     - 'execution succeeded'
     - "dbo.bcp_tstz_tgt_tmp' in"
+
+# A Postgres DO $$ ... $$ hook was split on ";" in the $$ body:
+# "unterminated dollar-quoted string" (SQLSTATE 42601).
+- id: 1159
+  name: 'Postgres DO $$ block in a post hook runs as one statement'
+  run: 'sling run -d -r tests/replications/r.173.postgres_do_dollar_hook.yaml'
+  streams: 1
+  conns:
+    - postgres
+  output_contains:
+    - 'postgres DO dollar hook PASSED'
+    - 'execution succeeded'
+  output_does_not_contain:
+    - 'unterminated dollar-quoted string'
+
+# Procedural blocks in query steps stay whole on each dialect:
+# MySQL DELIMITER, T-SQL GO and batches, Oracle / and headers, Snowflake DECLARE and $$.
+- id: 1160
+  name: 'Procedural blocks run as whole statements (mysql, mssql, oracle, snowflake)'
+  run: 'sling run -d -p tests/pipelines/p.137.procedural_blocks.yaml'
+  conns:
+    - mysql
+    - mssql
+    - oracle
+    - snowflake
+  output_contains:
+    - 'OK mysql procedural blocks'
+    - 'OK mssql procedural blocks'
+    - 'OK oracle procedural blocks'
+    - 'OK snowflake procedural blocks'
+    - 'procedural blocks PASSED'
