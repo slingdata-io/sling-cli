@@ -1,0 +1,95 @@
+# Athena Iceberg DDL test: partition transforms, bucket cluster keys, smallint,
+# full-refresh over an existing table (drop and create), and add column.
+# Source: Postgres sql streams. Target: ATHENA, table sling_test.t6_ddl.
+
+env:
+  TARGET: ATHENA
+  TBL: sling_test.t6_ddl
+
+steps:
+  # drop first: a failed run skips the cleanup at the end
+  - connection: '{env.TARGET}'
+    query: drop table if exists {env.TBL} purge
+
+  # run 1: full-refresh creates a table with a transform, a column and a bucket
+  - replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: full-refresh
+        target_options:
+          table_keys:
+            partition: ['day(updated_at)', region]
+            cluster: [id]
+      streams:
+        t6_ddl_src:
+          sql: |
+            select 1::bigint as id, 'a'::text as name, 10::smallint as qty, 'east'::text as region, timestamp '2026-01-01 00:00:00' as updated_at
+            union all select 2, 'b', 20, 'west', timestamp '2026-01-02 00:00:00'
+            union all select 3, 'c', 30, 'east', timestamp '2026-01-02 00:00:00'
+          object: '{env.TBL}'
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: select count(*) as cnt from "sling_test"."t6_ddl$partitions"
+    into: parts
+
+  - type: check
+    check: int_parse(store.parts[0].cnt) > 0
+    failure_message: 'table {env.TBL} is not partitioned: {store.parts}'
+
+  # run 2: full-refresh again over the existing table (drop, create, insert)
+  - replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: full-refresh
+        target_options:
+          table_keys:
+            partition: ['day(updated_at)', region]
+            cluster: [id]
+      streams:
+        t6_ddl_src:
+          sql: |
+            select 4::bigint as id, 'd'::text as name, 40::smallint as qty, 'north'::text as region, timestamp '2026-01-03 00:00:00' as updated_at
+            union all select 5, 'e', 50, 'south', timestamp '2026-01-03 00:00:00'
+          object: '{env.TBL}'
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: select count(*) as cnt, min(id) as min_id from {env.TBL}
+    into: run2
+
+  - type: check
+    check: int_parse(store.run2[0].cnt) == 2 && int_parse(store.run2[0].min_id) == 4
+    failure_message: 'full-refresh over the existing table returned {store.run2}'
+
+  # run 3: incremental with a new column adds the column
+  - replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: incremental
+        primary_key: id
+      streams:
+        t6_ddl_src:
+          sql: |
+            select 5::bigint as id, 'e2'::text as name, 51::smallint as qty, 'south'::text as region, timestamp '2026-01-04 00:00:00' as updated_at, 'x'::text as extra
+            union all select 6, 'f', 60, 'north', timestamp '2026-01-04 00:00:00', 'y'
+          object: '{env.TBL}'
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: select count(*) as cnt, max(case when id = 5 then extra end) as extra5, max(case when id = 4 then extra end) as extra4 from {env.TBL}
+    into: run3
+
+  - type: check
+    check: int_parse(store.run3[0].cnt) == 3 && store.run3[0].extra5 == "x"
+    failure_message: 'add column run returned {store.run3}'
+
+  - type: log
+    message: 'Athena Iceberg DDL test PASSED'
+
+  # clean up
+  - connection: '{env.TARGET}'
+    query: drop table if exists {env.TBL} purge

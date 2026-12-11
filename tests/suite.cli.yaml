@@ -5646,3 +5646,14 @@
   run: 'sling conns exec ATHENA "drop table if exists sling_test.t6_hive"'
   conns:
     - athena
+
+# Athena Iceberg DDL: partition transforms, bucket cluster key, smallint, full-refresh over an existing table, add column.
+- id: 1166
+  name: 'Athena Iceberg DDL: partitions, bucket, full-refresh and add column'
+  run: 'sling run -d -p tests/pipelines/p.140.athena_iceberg_ddl.yaml'
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'Athena Iceberg DDL test PASSED'
+    - 'execution succeeded'

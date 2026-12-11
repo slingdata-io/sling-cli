@@ -1880,6 +1880,64 @@ func TestAthenaTableFormat(t *testing.T) {
 }
 
 // Athena has no timestamp() function: timestamps cast through CAST.
+func TestAthenaGenerateDDL(t *testing.T) {
+	newConn := func(bucketCount string) *AthenaConn {
+		conn := &AthenaConn{DataLocation: "s3://b/data", StagingLocation: "s3://b/stage"}
+		conn.BaseConn.Type = dbio.TypeDbAthena
+		conn.properties = map[string]string{"bucket_count": bucketCount}
+		conn.context = g.NewContext(context.Background())
+		inst := Connection(conn)
+		conn.BaseConn.instance = &inst
+		tmpl, err := dbio.TypeDbAthena.Template()
+		assert.NoError(t, err)
+		conn.template = tmpl
+		return conn
+	}
+	data := iop.NewDataset(iop.NewColumnsFromFields("id", "region", "updated_at", "qty"))
+	data.Columns[0].Type = iop.BigIntType
+	data.Columns[1].Type = iop.StringType
+	data.Columns[2].Type = iop.TimestampType
+	data.Columns[3].Type = iop.SmallIntType
+	data.Inferred = true
+
+	ddl := func(conn *AthenaConn, keys TableKeys) (string, error) {
+		return conn.GenerateDDL(Table{Schema: "s", Name: "t", Keys: keys}, data, false)
+	}
+
+	// no keys: no partitioned by, location before tblproperties
+	sql, err := ddl(newConn(""), nil)
+	assert.NoError(t, err)
+	assert.NotContains(t, sql, "partitioned by")
+	assert.NotContains(t, sql, "clustered by")
+	assert.Less(t, strings.Index(sql, "location 's3://b/data/s/t'"), strings.Index(sql, "tblproperties"))
+	assert.Contains(t, sql, "`qty` int")
+	assert.NotContains(t, sql, "smallint")
+	assert.NotContains(t, sql, "{")
+
+	// column key: no type, before location
+	sql, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"region"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (`region`)")
+	assert.Less(t, strings.Index(sql, "partitioned by"), strings.Index(sql, "location"))
+
+	// transform passes through
+	sql, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"day(updated_at)", "region"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (day(updated_at), `region`)")
+
+	// cluster key becomes bucket(), default 10
+	sql, err = ddl(newConn("4"), TableKeys{iop.ClusterKey: {"id"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (bucket(4, `id`))")
+	sql, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"region"}, iop.ClusterKey: {"id"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (`region`, bucket(10, `id`))")
+
+	// unknown key
+	_, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"nope"}})
+	assert.ErrorContains(t, err, "partition key nope is not a column or an Iceberg transform")
+}
+
 func TestAthenaCastTimestamp(t *testing.T) {
 	conn := &AthenaConn{}
 	src := iop.Column{Name: "ts", Type: iop.TimestampzType, DbType: "timestamp"}

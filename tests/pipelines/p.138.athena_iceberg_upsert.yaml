@@ -16,10 +16,13 @@ steps:
       target: '{env.TARGET}'
       defaults:
         mode: full-refresh
+        target_options:
+          table_keys:
+            partition: [region]
       streams:
         t6_upsert_src:
           sql: |
-            select 1::bigint as id, 'a'::text as name, 10::integer as qty, 'east'::text as region, timestamp '2026-01-01 00:00:00' as updated_at
+            select 1::bigint as id, 'a'::text as name, 10::smallint as qty, 'east'::text as region, timestamp '2026-01-01 00:00:00' as updated_at
             union all select 2, 'b', 20, 'west', timestamp '2026-01-01 00:00:00'
             union all select 3, 'c', 30, 'east', timestamp '2026-01-01 00:00:00'
           object: '{env.TBL}'
@@ -33,6 +36,16 @@ steps:
   - type: check
     check: int_parse(store.props[0].cnt) > 0
     failure_message: 'table sling_test.t6_upsert is not an Iceberg table'
+
+  # the table is partitioned by region (2 partitions: east, west)
+  - type: query
+    connection: '{env.TARGET}'
+    query: select count(*) as cnt from "sling_test"."t6_upsert$partitions"
+    into: parts
+
+  - type: check
+    check: int_parse(store.parts[0].cnt) == 2
+    failure_message: 'expected 2 partitions, got {store.parts}'
 
   # run 2: incremental, default strategy (update_insert): 1 changed row, 1 new row
   - replication:

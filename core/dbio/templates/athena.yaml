@@ -4,7 +4,8 @@ core:
   create_table: |
     create table {table} (
       {col_types}
-    ) 
+    )
+    {partition_by}
     location '{location}'
     tblproperties (
       'table_type'='iceberg',
@@ -12,8 +13,6 @@ core:
       'format'='PARQUET',
       'write_compression'='ZSTD'
     )
-    {partition_by}
-    {bucket_by}
   create_table_external: |
     create external table {table} (
       {col_types}
@@ -433,7 +432,7 @@ general_type_map:
   float: double
   integer: int
   json: string
-  smallint: smallint
+  smallint: int
   string: string
   text: string
   time: string

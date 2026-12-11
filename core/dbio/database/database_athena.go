@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -122,77 +123,69 @@ func (conn *AthenaConn) NewTransaction(ctx context.Context, options ...*sql.TxOp
 
 // GenerateDDL generates a DDL based on a dataset
 func (conn *AthenaConn) GenerateDDL(table Table, data iop.Dataset, temporary bool) (sql string, err error) {
-	// Athena doesn't support temporary tables
-	if temporary {
-		temporary = false
+	partitionBy, err := conn.icebergPartitionClause(table, data.Columns)
+	if err != nil {
+		return "", g.Error(err)
 	}
 
-	sql, err = conn.BaseConn.GenerateDDL(table, data, temporary)
+	location := g.F("%s/%s/%s", conn.DataLocation, table.Schema, table.Name)
+
+	// fill the placeholders here: the base method would render Hive syntax for {partition_by}
+	if table.DDL == "" {
+		table.DDL = conn.Template().Core["create_table"]
+	}
+	table.DDL = g.R(table.DDL, "partition_by", partitionBy, "location", location)
+
+	// Athena has no temporary tables: the _tmp table is a regular Iceberg table
+	sql, err = conn.BaseConn.GenerateDDL(table, data, false)
 	if err != nil {
 		return sql, g.Error(err)
 	}
 
-	// Add Athena-specific DDL modifications
-	makeNativeType := func(col *iop.Column) (nativeType string) {
-		nativeType, _ = conn.Self().GetNativeType(*col)
-		if nativeType == "" {
-			return "string"
-		}
-		return
-	}
-
-	// Process partitioning - Athena uses Hive-style PARTITIONED BY
-	partitionBy := ""
-	partitionCols := []string{}
-	if keys, ok := table.Keys[iop.PartitionKey]; ok {
-		// Use custom partition clause if defined
-		for _, key := range keys {
-			if col := data.Columns.GetColumn(key); col != nil {
-				// For partitioning, we need both column name and type
-				partitionCols = append(partitionCols, fmt.Sprintf("%s %s",
-					conn.Quote(col.Name), makeNativeType(col)))
-			}
-		}
-	} else if keyCols := data.Columns.GetKeys(iop.PartitionKey); len(keyCols) > 0 {
-		// Get columns marked as partition keys
-		for _, col := range keyCols {
-			// For partitioning, we need both column name and type
-			partitionCols = append(partitionCols, fmt.Sprintf("%s %s",
-				conn.Quote(col.Name), makeNativeType(&col)))
-		}
-	}
-	if len(partitionCols) > 0 {
-		partitionBy = fmt.Sprintf("partitioned by (%s)", strings.Join(partitionCols, ", "))
-	}
-
-	// Process bucketing/clustering if needed
-	bucketBy := ""
-	if keyCols := data.Columns.GetKeys(iop.ClusterKey); len(keyCols) > 0 {
-		colNames := conn.Template().QuoteNames(keyCols.Names()...)
-		// Default to 10 buckets, but make it configurable
-		numBuckets := 10
-		if bucketCount := cast.ToInt(conn.GetProp("bucket_count")); bucketCount > 0 {
-			numBuckets = bucketCount
-		}
-		bucketBy = fmt.Sprintf("clustered by (%s) into %d buckets", strings.Join(colNames, ", "), numBuckets)
-	}
-
-	// Process location if specified
-	location := ""
-	if temporary {
-		location = g.F("%s/%s/%s", conn.StagingLocation, table.Schema, table.Name)
-	} else {
-		location = g.F("%s/%s/%s", conn.DataLocation, table.Schema, table.Name)
-	}
-
-	sql = g.R(
-		sql,
-		"location", location,
-		"partition_by", partitionBy,
-		"bucket_by", bucketBy,
-	)
-
 	return strings.TrimSpace(sql), nil
+}
+
+var icebergTransformRegex = regexp.MustCompile(`^\w+\(.*\)$`)
+
+// icebergPartitionClause renders the Iceberg `partitioned by (...)` clause. Partition
+// keys are columns or transforms (day(ts), bucket(16, id)). Cluster keys become bucket().
+func (conn *AthenaConn) icebergPartitionClause(table Table, cols iop.Columns) (string, error) {
+	items := []string{}
+
+	partitionKeys := table.Keys[iop.PartitionKey]
+	if _, ok := table.Keys[iop.PartitionKey]; !ok {
+		partitionKeys = cols.GetKeys(iop.PartitionKey).Names()
+	}
+	for _, key := range partitionKeys {
+		if col := cols.GetColumn(key); col != nil {
+			items = append(items, conn.Quote(col.Name))
+		} else if icebergTransformRegex.MatchString(strings.TrimSpace(key)) {
+			items = append(items, strings.TrimSpace(key))
+		} else {
+			return "", g.Error("partition key %s is not a column or an Iceberg transform", key)
+		}
+	}
+
+	clusterKeys := table.Keys[iop.ClusterKey]
+	if _, ok := table.Keys[iop.ClusterKey]; !ok {
+		clusterKeys = cols.GetKeys(iop.ClusterKey).Names()
+	}
+	numBuckets := 10
+	if bucketCount := cast.ToInt(conn.GetProp("bucket_count")); bucketCount > 0 {
+		numBuckets = bucketCount
+	}
+	for _, key := range clusterKeys {
+		name := key
+		if col := cols.GetColumn(key); col != nil {
+			name = col.Name
+		}
+		items = append(items, g.F("bucket(%d, %s)", numBuckets, conn.Quote(name)))
+	}
+
+	if len(items) == 0 {
+		return "", nil
+	}
+	return g.F("partitioned by (%s)", strings.Join(items, ", ")), nil
 }
 
 // Define a type that implements sql.Result for Athena
