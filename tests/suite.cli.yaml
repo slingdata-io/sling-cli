@@ -5672,3 +5672,56 @@
     - 'SUCCESS: ducklake maintenance kept rows and cut files'
   output_does_not_contain:
     - 'lake maintenance of'
+
+# target_options.maintenance on Iceberg (iceberg-go): compaction and snapshot expiry
+# after change-capture cycles keep the rows and cut the files.
+- id: 1162
+  name: 'iceberg_sql target maintenance compacts files and keeps rows'
+  run: |
+    sling conns exec ICEBERG_SQL "drop table if exists public.lake_maint_iceberg"
+    sling run -d -p tests/pipelines/p.139.iceberg_maintenance.yaml; rc=$?
+    sling conns exec ICEBERG_SQL "drop table if exists public.lake_maint_iceberg"
+    exit $rc
+  env:
+    TARGET: ICEBERG_SQL
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: public.lake_maint_iceberg compacted'
+    - 'SUCCESS: iceberg maintenance kept rows'
+  output_does_not_contain:
+    - 'lake maintenance of'
+
+- id: 1163
+  name: 'iceberg_r2 target maintenance compacts files and keeps rows'
+  run: |
+    sling conns exec ICEBERG_R2 "drop table if exists public.lake_maint_iceberg"
+    sling run -d -p tests/pipelines/p.139.iceberg_maintenance.yaml; rc=$?
+    sling conns exec ICEBERG_R2 "drop table if exists public.lake_maint_iceberg"
+    exit $rc
+  env:
+    TARGET: ICEBERG_R2
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: public.lake_maint_iceberg compacted'
+    - 'SUCCESS: iceberg maintenance kept rows'
+  output_does_not_contain:
+    - 'lake maintenance of'
+
+- id: 1164
+  name: 'iceberg_s3 (S3 Tables) target maintenance is skipped'
+  run: |
+    sling conns exec ICEBERG_S3 "drop table if exists public.lake_maint_iceberg"
+    sling run -d -p tests/pipelines/p.139.iceberg_maintenance.yaml; rc=$?
+    sling conns exec ICEBERG_S3 "drop table if exists public.lake_maint_iceberg"
+    exit $rc
+  env:
+    TARGET: ICEBERG_S3
+  conns:
+    - postgres
+  output_contains:
+    - 'skipped (S3 Tables manages compaction and snapshot expiry)'
+    - 'SUCCESS: iceberg maintenance kept rows'
+  output_does_not_contain:
+    - 'lake maintenance of'

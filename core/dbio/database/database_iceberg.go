@@ -9,6 +9,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"math"
 	"net/http"
 	"os"
 	"path"
@@ -27,6 +28,7 @@ import (
 	sqlcat "github.com/apache/iceberg-go/catalog/sql"
 	_ "github.com/apache/iceberg-go/io/gocloud" // S3 / GCS / Azure blob IO for iceberg-go v0.6+
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/compaction"
 	"github.com/apache/iceberg-go/utils"
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
 	awsv2config "github.com/aws/aws-sdk-go-v2/config"
@@ -2919,4 +2921,178 @@ func writeMergeArrow(f *os.File, columns iop.Columns, rows [][]any) error {
 		}
 	}
 	return aw.Close()
+}
+
+// icebergCompactMinInputFiles is the smallest group of files that one rewrite merges
+const icebergCompactMinInputFiles = 2
+
+// icebergFileCount returns the data files plus delete files of a snapshot
+func icebergFileCount(snap *table.Snapshot) int {
+	if snap == nil || snap.Summary == nil {
+		return 0
+	}
+	props := snap.Summary.Properties
+	return cast.ToInt(props["total-data-files"]) + cast.ToInt(props["total-delete-files"])
+}
+
+// LakeFileCount returns the data files plus delete files of the current snapshot.
+// S3 Tables manages its own files: it returns 0.
+func (conn *IcebergConn) LakeFileCount(tgt Table) (int, error) {
+	if conn.icebergCatalogKind() == dbio.IcebergCatalogTypeS3Tables {
+		return 0, nil
+	}
+	tbl, err := conn.Catalog.LoadTable(conn.Context().Ctx, table.Identifier{tgt.Schema, tgt.Name})
+	if err != nil {
+		return 0, g.Error(err, "could not load table %s", tgt.FullName())
+	}
+	return icebergFileCount(tbl.CurrentSnapshot()), nil
+}
+
+// MaintainLake compacts the table with iceberg-go and expires its old snapshots
+// when the file count passes the gate. The write must be committed before this call.
+func (conn *IcebergConn) MaintainLake(ctx context.Context, tgt Table, opts LakeMaintenance) (res LakeMaintenanceResult, err error) {
+	start := time.Now()
+	defer func() { res.Duration = time.Since(start) }()
+
+	if conn.icebergCatalogKind() == dbio.IcebergCatalogTypeS3Tables {
+		res.Skipped = "S3 Tables manages compaction and snapshot expiry"
+		return res, nil
+	}
+
+	compact := opts.Compact != nil && *opts.Compact
+	expire, expireSet, err := opts.ExpireAfter()
+	if err != nil {
+		return res, err
+	}
+	if !compact && !expireSet {
+		res.Skipped = "cleanup_files needs expire_snapshots on Iceberg"
+		return res, nil
+	}
+
+	tbl, err := conn.Catalog.LoadTable(ctx, table.Identifier{tgt.Schema, tgt.Name})
+	if err != nil {
+		return res, g.Error(err, "could not load table %s", tgt.FullName())
+	}
+
+	res.FilesBefore = icebergFileCount(tbl.CurrentSnapshot())
+	if min := opts.MinFilesOrDefault(); res.FilesBefore < min {
+		res.Skipped = g.F("%d files < min_files %d", res.FilesBefore, min)
+		return res, nil
+	}
+
+	if compact {
+		var rewrite table.RewriteResult
+		if tbl, rewrite, err = conn.compactTable(ctx, tbl); err != nil {
+			return res, g.Error(err, "could not compact %s", tgt.FullName())
+		}
+		res.FilesCompacted = rewrite.RemovedDataFiles
+		res.FilesCreated = rewrite.AddedDataFiles
+		res.FilesRemoved = rewrite.RemovedPositionDeleteFiles + rewrite.RemovedEqualityDeleteFiles // delete files dropped from the table
+	}
+
+	if expireSet {
+		_, deleteFiles, err := opts.CleanupAfter()
+		if err != nil {
+			return res, err
+		}
+		if res.SnapshotsExpired, err = conn.expireSnapshots(ctx, tbl, expire, deleteFiles); err != nil {
+			return res, g.Error(err, "could not expire snapshots of %s", tgt.FullName())
+		}
+	}
+
+	res.FilesAfter = icebergFileCount(tbl.CurrentSnapshot())
+	return res, nil
+}
+
+// compactTable rewrites the small data files of the table and drops the equality
+// deletes that the rewrite makes dead. It returns the table after the commit.
+func (conn *IcebergConn) compactTable(ctx context.Context, tbl *table.Table) (*table.Table, table.RewriteResult, error) {
+	cfg := compaction.DefaultConfig()
+	cfg.MinInputFiles = icebergCompactMinInputFiles
+
+	plan, err := compaction.Analyze(ctx, tbl, cfg)
+	if err != nil {
+		return tbl, table.RewriteResult{}, g.Error(err, "could not plan compaction")
+	} else if len(plan.Groups) == 0 {
+		return tbl, table.RewriteResult{}, nil
+	}
+
+	groups := make([]table.CompactionTaskGroup, len(plan.Groups))
+	rewritten := map[string]struct{}{}
+	for i, group := range plan.Groups {
+		groups[i] = table.CompactionTaskGroup{
+			PartitionKey:   group.PartitionKey,
+			Tasks:          group.Tasks,
+			TotalSizeBytes: group.TotalSizeBytes,
+		}
+		for _, task := range group.Tasks {
+			rewritten[task.File.FilePath()] = struct{}{}
+		}
+	}
+
+	rewriteOpts := table.RewriteDataFilesOptions{SnapshotProps: iceberg.Properties{"source": "sling-cli"}}
+	if snap := tbl.CurrentSnapshot(); snap != nil {
+		fs, err := tbl.FS(ctx)
+		if err != nil {
+			return tbl, table.RewriteResult{}, g.Error(err, "could not open table file system")
+		}
+		if rewriteOpts.ExtraDeleteFilesToRemove, err = compaction.CollectDeadEqualityDeletes(ctx, fs, snap, rewritten); err != nil {
+			return tbl, table.RewriteResult{}, g.Error(err, "could not collect dead equality deletes")
+		}
+	}
+
+	tx := tbl.NewTransaction()
+	result, err := tx.RewriteDataFiles(ctx, groups, rewriteOpts)
+	if err != nil {
+		return tbl, table.RewriteResult{}, g.Error(err, "could not rewrite data files")
+	}
+
+	newTbl, err := tx.Commit(ctx)
+	if err != nil {
+		return tbl, table.RewriteResult{}, g.Error(err, "could not commit compaction")
+	}
+
+	return newTbl, *result, nil
+}
+
+// icebergExpiryTx stages the expiry of the snapshots of the main branch older than
+// olderThan. It keeps the last snapshot, and every tag and branch: ExpireSnapshots
+// reads the age limits from the table properties, so the age is set on an in-memory
+// copy of the metadata that the commit never sends.
+func icebergExpiryTx(tbl *table.Table, cat table.CatalogIO, olderThan time.Duration, deleteFiles bool) (*table.Transaction, error) {
+	builder, err := table.MetadataBuilderFromBase(tbl.Metadata(), tbl.MetadataLocation())
+	if err != nil {
+		return nil, err
+	}
+	err = builder.SetProperties(iceberg.Properties{
+		table.MaxSnapshotAgeMsKey: strconv.FormatInt(olderThan.Milliseconds(), 10),
+		table.MaxRefAgeMsKey:      strconv.Itoa(math.MaxInt),
+	})
+	if err != nil {
+		return nil, err
+	}
+	meta, err := builder.Build()
+	if err != nil {
+		return nil, err
+	}
+
+	tx := table.New(tbl.Identifier(), meta, tbl.MetadataLocation(), tbl.FS, cat).NewTransaction()
+	err = tx.ExpireSnapshots(table.WithRetainLast(1), table.WithPostCommit(deleteFiles))
+	return tx, err
+}
+
+// expireSnapshots removes the main-branch snapshots older than olderThan and returns their count.
+// deleteFiles also deletes the files that the removed snapshots free, at once.
+func (conn *IcebergConn) expireSnapshots(ctx context.Context, tbl *table.Table, olderThan time.Duration, deleteFiles bool) (expired int, err error) {
+	tx, err := icebergExpiryTx(tbl, conn.Catalog, olderThan, deleteFiles)
+	if err != nil {
+		return 0, g.Error(err, "could not stage snapshot expiry")
+	}
+
+	newTbl, err := tx.Commit(ctx)
+	if err != nil {
+		return 0, g.Error(err, "could not commit snapshot expiry")
+	}
+
+	return len(tbl.Metadata().Snapshots()) - len(newTbl.Metadata().Snapshots()), nil
 }

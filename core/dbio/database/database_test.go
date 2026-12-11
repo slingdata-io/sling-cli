@@ -44,6 +44,8 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog/rest"
+	iceio "github.com/apache/iceberg-go/io"
+	icetable "github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/athena"
@@ -7372,4 +7374,86 @@ func TestDuckLakeConnMaintenanceSQL(t *testing.T) {
 
 	count := conn.lakeSQL("lake_file_count", table, 0)
 	assert.Contains(t, count, "ducklake_list_files('ducklake', 'orders', schema => 'main')")
+}
+
+func TestIcebergMaintenanceFileCount(t *testing.T) {
+	assert.Equal(t, 0, icebergFileCount(nil))
+	assert.Equal(t, 0, icebergFileCount(&icetable.Snapshot{}))
+
+	snap := &icetable.Snapshot{Summary: &icetable.Summary{
+		Operation:  icetable.OpAppend,
+		Properties: iceberg.Properties{"total-data-files": "7", "total-delete-files": "3"},
+	}}
+	assert.Equal(t, 10, icebergFileCount(snap))
+
+	snap.Summary.Properties = iceberg.Properties{"total-data-files": "2"}
+	assert.Equal(t, 2, icebergFileCount(snap))
+}
+
+func TestIcebergMaintenanceSkipsS3Tables(t *testing.T) {
+	conn := &IcebergConn{CatalogType: dbio.IcebergCatalogTypeREST}
+	conn.Warehouse = "arn:aws:s3tables:us-east-1:123456789012:bucket/lake"
+
+	// no catalog is set: any catalog call would panic
+	res, err := conn.MaintainLake(context.Background(), Table{Schema: "main", Name: "orders"}, LakeMaintenance{Compact: g.Ptr(true)})
+	require.NoError(t, err)
+	assert.Equal(t, "S3 Tables manages compaction and snapshot expiry", res.Skipped)
+
+	count, err := conn.LakeFileCount(Table{Schema: "main", Name: "orders"})
+	require.NoError(t, err)
+	assert.Equal(t, 0, count)
+}
+
+func TestIcebergMaintenanceExpiryKeepsRefs(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	meta, err := icetable.NewMetadata(schema, iceberg.UnpartitionedSpec, icetable.UnsortedSortOrder,
+		"file:///tmp/sling-maintenance-test", iceberg.Properties{icetable.PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	// five snapshots from 50s to 10s old. The builder refuses older ones.
+	builder, err := icetable.MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+	now := time.Now().UnixMilli()
+	var parent *int64
+	for i := int64(1); i <= 5; i++ {
+		snap := &icetable.Snapshot{
+			SnapshotID:       i,
+			ParentSnapshotID: parent,
+			SequenceNumber:   i,
+			TimestampMs:      now - (6-i)*10_000,
+			ManifestList:     g.F("file:///tmp/sling-maintenance-test/snap-%d.avro", i),
+			Summary:          &icetable.Summary{Operation: icetable.OpAppend},
+		}
+		require.NoError(t, builder.AddSnapshot(snap))
+		parent = g.Ptr(i)
+	}
+	require.NoError(t, builder.SetSnapshotRef(icetable.MainBranch, 5, icetable.BranchRef))
+	require.NoError(t, builder.SetSnapshotRef("audit", 1, icetable.TagRef))
+	require.NoError(t, builder.SetSnapshotRef("dev", 2, icetable.BranchRef))
+	meta, err = builder.Build()
+	require.NoError(t, err)
+
+	fsF := func(ctx context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	tbl := icetable.New(icetable.Identifier{"main", "orders"}, meta, "file:///tmp/sling-maintenance-test/metadata/v1.json", fsF, nil)
+
+	tx, err := icebergExpiryTx(tbl, nil, 15*time.Second, false)
+	require.NoError(t, err)
+	staged, err := tx.StagedTable()
+	require.NoError(t, err)
+
+	// the old tag and branch stay, the old snapshots of main go
+	refs := map[string]int64{}
+	for name, ref := range staged.Metadata().Refs() {
+		refs[name] = ref.SnapshotID
+	}
+	assert.Equal(t, map[string]int64{icetable.MainBranch: 5, "audit": 1, "dev": 2}, refs)
+
+	var kept []int64
+	for _, snap := range staged.Metadata().Snapshots() {
+		kept = append(kept, snap.SnapshotID)
+	}
+	assert.ElementsMatch(t, []int64{1, 2, 5}, kept)
+
+	// the age is set on the copy only: the original table keeps its properties
+	assert.Empty(t, tbl.Properties()[icetable.MaxSnapshotAgeMsKey])
 }
