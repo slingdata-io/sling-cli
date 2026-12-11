@@ -5388,3 +5388,26 @@
     - 'CDC arrow continuous DUCKLAKE PASSED'
   output_does_not_contain:
     - 'FAIL:'
+# SLING-802: use_adbc loads libduckdb of the CLI version from the CLI folder, not a dbc install.
+- id: 1172
+  name: 'DuckDB use_adbc: libduckdb pinned to the CLI version'
+  group: duckdb
+  env:
+    SLING_HOME_DIR: /tmp/sling_1161/home
+    DUCK_1161: 'duckdb:///tmp/sling_1161/t.duckdb'
+  run: |
+    /bin/rm -rf /tmp/sling_1161 && mkdir -p /tmp/sling_1161/home
+    /bin/cp -f "$HOME/.sling/env.yaml" /tmp/sling_1161/home/env.yaml
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn "duckdb:///tmp/sling_1161/t.duckdb?use_adbc=true" --tgt-object main.t
+    SLING_ROW_CNT= sling conns exec DUCK_1161 "select 'cnt=' || count(*) as res from main.t"
+    vers=$(ls /tmp/sling_1161/home/bin/duckdb)
+    echo "versions=[$vers]"
+    test -x "/tmp/sling_1161/home/bin/duckdb/$vers/duckdb" && ls /tmp/sling_1161/home/bin/duckdb/$vers/ | grep -q '^libduckdb\.' && echo "lib next to cli $vers"
+    /bin/rm -rf /tmp/sling_1161
+  output_contains:
+    - 'execution succeeded'
+    - 'using libduckdb'
+    - 'cnt=1000'
+    - 'lib next to cli'
+  output_does_not_contain:
+    - 'installing ADBC driver duckdb via dbc'

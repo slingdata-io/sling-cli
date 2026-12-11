@@ -2178,6 +2178,86 @@ func TestEnsureBinDuckDBPathVersion(t *testing.T) {
 	assert.Equal(t, 20000, duck.version)
 }
 
+// libduckdb for ADBC comes from the release of the CLI version.
+func TestDuckDbLibAsset(t *testing.T) {
+	cases := []struct {
+		goos, goarch, version string
+		assets                []string
+		libName               string
+	}{
+		{"linux", "amd64", "1.5.5", []string{"libduckdb-linux-amd64.zip", "duckdb-shared-libs-linux-amd64.tar.gz"}, "libduckdb.so"},
+		{"linux", "arm64", "1.5.5", []string{"libduckdb-linux-arm64.zip", "duckdb-shared-libs-linux-arm64.tar.gz"}, "libduckdb.so"},
+		{"darwin", "arm64", "1.5.5", []string{"libduckdb-osx-universal.zip", "duckdb-shared-libs-osx-universal.tar.gz"}, "libduckdb.dylib"},
+		{"windows", "amd64", "1.5.5", []string{"libduckdb-windows-amd64.zip", "duckdb-shared-libs-windows-amd64.tar.gz"}, "duckdb.dll"},
+		{"windows", "arm64", "1.5.5", []string{"libduckdb-windows-arm64.zip", "duckdb-shared-libs-windows-arm64.tar.gz"}, "duckdb.dll"},
+		{"linux", "amd64", "2.0.1", []string{"duckdb-shared-libs-linux-amd64.tar.gz", "libduckdb-linux-amd64.zip"}, "libduckdb.so"},
+		{"linux", "arm64", "2.0.1", []string{"duckdb-shared-libs-linux-arm64.tar.gz", "libduckdb-linux-arm64.zip"}, "libduckdb.so"},
+		{"darwin", "arm64", "2.0.1", []string{"duckdb-shared-libs-osx-universal.tar.gz", "libduckdb-osx-universal.zip"}, "libduckdb.dylib"},
+		{"windows", "amd64", "2.0.1", []string{"duckdb-shared-libs-windows-amd64.tar.gz", "libduckdb-windows-amd64.zip"}, "duckdb.dll"},
+		{"windows", "arm64", "2.0.1", []string{"duckdb-shared-libs-windows-arm64.tar.gz", "libduckdb-windows-arm64.zip"}, "duckdb.dll"},
+	}
+	for _, c := range cases {
+		assets, libName, err := duckDbLibAssets(c.version, c.goos, c.goarch)
+		require.NoError(t, err)
+		assert.Equal(t, c.assets, assets, "%s/%s %s", c.goos, c.goarch, c.version)
+		assert.Equal(t, c.libName, libName, "%s/%s", c.goos, c.goarch)
+	}
+
+	_, _, err := duckDbLibAssets("1.5.5", "plan9", "amd64")
+	assert.ErrorContains(t, err, "OS plan9/amd64 not handled")
+
+	// the same version rule as the CLI
+	duck := NewDuckDb(context.Background())
+	t.Setenv("DUCKDB_VERSION", "")
+	assert.Equal(t, DuckDbVersion, duck.ResolveVersion(""))
+	assert.Equal(t, "2.0.0", duck.ResolveVersion("v2.0"))
+	t.Setenv("DUCKDB_VERSION", "2.0.1")
+	assert.Equal(t, "2.0.1", duck.ResolveVersion(""))
+	assert.Equal(t, "1.5.5", duck.ResolveVersion("1.5.5"))
+	t.Setenv("DUCKDB_VERSION", "")
+	assert.Equal(t, DuckDbVersionMD, NewDuckDb(context.Background(), "motherduck_token=x").ResolveVersion(""))
+
+	// DUCKDB_LIB_PATH sets the file
+	libFile := filepath.Join(t.TempDir(), "libduckdb.dylib")
+	require.NoError(t, os.WriteFile(libFile, []byte("x"), 0644))
+	t.Setenv("DUCKDB_LIB_PATH", libFile)
+	libPath, err := duck.EnsureLibDuckDB("")
+	require.NoError(t, err)
+	assert.Equal(t, libFile, libPath)
+	t.Setenv("DUCKDB_LIB_PATH", filepath.Dir(libFile))
+	_, err = duck.EnsureLibDuckDB("")
+	assert.ErrorContains(t, err, "DUCKDB_LIB_PATH provided is a directory")
+}
+
+// EnsureLibDuckDB downloads libduckdb into the folder of the CLI version.
+func TestDuckDbEnsureLib(t *testing.T) {
+	home := env.HomeDir
+	env.HomeDir = t.TempDir()
+	defer func() { env.HomeDir = home }()
+
+	duck := NewDuckDb(context.Background())
+	libPath, err := duck.EnsureLibDuckDB("1.5.5")
+	if err != nil && strings.Contains(err.Error(), "Unable to download") {
+		t.Skipf("no network: %s", err)
+	}
+	require.NoError(t, err)
+
+	_, libName, _ := duckDbLibAssets("1.5.5", runtime.GOOS, runtime.GOARCH)
+	assert.Equal(t, filepath.Join(env.HomeDir, "bin", "duckdb", "1.5.5", libName), filepath.Clean(libPath))
+	entries, err := os.ReadDir(filepath.Dir(libPath))
+	require.NoError(t, err)
+	names := []string{}
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.Equal(t, []string{libName}, names, "only the library stays")
+
+	// a second call finds the file
+	again, err := duck.EnsureLibDuckDB("1.5.5")
+	require.NoError(t, err)
+	assert.Equal(t, libPath, again)
+}
+
 func TestDuckDbSessionSQLReopen(t *testing.T) {
 	duck := NewDuckDb(context.Background())
 	defer duck.Close()

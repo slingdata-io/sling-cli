@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -2128,10 +2129,10 @@ func (duck *DuckDb) Quote(col string) (qName string) {
 	return
 }
 
-// EnsureBinDuckDB ensures duckdb binary exists
-// if missing, downloads and uses
-func (duck *DuckDb) EnsureBinDuckDB(version string) (binPath string, err error) {
-
+// ResolveVersion gives the DuckDB version to use: the argument, else
+// DUCKDB_VERSION, else the MotherDuck pin, else DuckDbVersion. The result has
+// no "v" and three parts, as the release tags.
+func (duck *DuckDb) ResolveVersion(version string) string {
 	if version == "" {
 		if val := os.Getenv("DUCKDB_VERSION"); val != "" {
 			version = val
@@ -2142,11 +2143,163 @@ func (duck *DuckDb) EnsureBinDuckDB(version string) (binPath string, err error) 
 		}
 	}
 
-	// release tags have three parts (v2.0.0), so pad "2.0" to "2.0.0"
 	version = strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if len(strings.Split(version, ".")) == 2 {
 		version += ".0"
 	}
+	return version
+}
+
+// duckDbPlatform gives the platform name of the DuckDB release assets.
+func duckDbPlatform(goos, goarch string) (string, error) {
+	switch goos + "/" + goarch {
+	case "windows/amd64":
+		return "windows-amd64", nil
+	case "windows/arm64":
+		return "windows-arm64", nil
+	case "windows/386":
+		return "windows-i386", nil
+	case "darwin/386", "darwin/arm", "darwin/arm64", "darwin/amd64":
+		return "osx-universal", nil
+	case "linux/386":
+		return "linux-i386", nil
+	case "linux/amd64":
+		return "linux-amd64", nil
+	case "linux/aarch64", "linux/arm64", "linux/arm":
+		return "linux-arm64", nil
+	}
+	return "", g.Error("OS %s/%s not handled", goos, goarch)
+}
+
+// duckDbLibAssets gives the release assets that hold libduckdb, in the order
+// to try, and the name of the library file in them. DuckDB 2.0 has only
+// duckdb-shared-libs-<platform>.tar.gz, 1.x has only libduckdb-<platform>.zip.
+func duckDbLibAssets(version, goos, goarch string) (assets []string, libName string, err error) {
+	platform, err := duckDbPlatform(goos, goarch)
+	if err != nil {
+		return nil, "", err
+	}
+	switch goos {
+	case "windows":
+		libName = "duckdb.dll"
+	case "darwin":
+		libName = "libduckdb.dylib"
+	default:
+		libName = "libduckdb.so"
+	}
+
+	assets = []string{"libduckdb-" + platform + ".zip", "duckdb-shared-libs-" + platform + ".tar.gz"}
+	if v, _ := g.VersionNumber(version); v >= 20000 {
+		assets[0], assets[1] = assets[1], assets[0]
+	}
+	return assets, libName, nil
+}
+
+// downloadRelease downloads the first release asset of the DuckDB version
+// that exists (a 404 on the first one tries the next) and extracts it into
+// folder. what names the download in the messages.
+func (duck *DuckDb) downloadRelease(what, version string, assets []string, folder string) (paths []map[string]any, err error) {
+	baseURL := g.F("https://github.com/duckdb/duckdb/releases/download/v%s/", version)
+
+	g.Info("downloading %s %s for %s/%s", what, version, runtime.GOOS, runtime.GOARCH)
+	// a unique folder, so parallel processes do not share the archive
+	tmpDir, err := os.MkdirTemp("", "sling-duckdb-")
+	if err != nil {
+		return nil, g.Error(err, "could not create temp folder for %s download", what)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	for i, asset := range assets {
+		archivePath := path.Join(tmpDir, asset)
+
+		if err = net.DownloadFile(baseURL+asset, archivePath); err != nil {
+			if i < len(assets)-1 && strings.Contains(err.Error(), "404") {
+				continue
+			}
+			return nil, g.Error(err, "Unable to download %s", what)
+		}
+
+		if strings.HasSuffix(asset, ".zip") {
+			paths, err = Unzip(archivePath, folder)
+		} else {
+			paths, err = UntarGz(archivePath, folder)
+		}
+		if err != nil {
+			return nil, g.Error(err, "could not extract %s archive %s", what, asset)
+		}
+		return paths, nil
+	}
+	return nil, g.Error("Unable to download %s: no release asset found", what)
+}
+
+// EnsureLibDuckDB gives the path of libduckdb of the DuckDB version (the same
+// rule as the CLI), for the ADBC driver. It downloads the library into the
+// folder of the CLI of that version when it is missing. DUCKDB_LIB_PATH sets
+// the file to use.
+func (duck *DuckDb) EnsureLibDuckDB(version string) (libPath string, err error) {
+	version = duck.ResolveVersion(version)
+
+	if envPath := os.Getenv("DUCKDB_LIB_PATH"); envPath != "" {
+		stat, err := os.Stat(envPath)
+		if err != nil {
+			return "", g.Error("libduckdb not found: %s", envPath)
+		} else if stat.IsDir() {
+			return "", g.Error("DUCKDB_LIB_PATH provided is a directory, should be a file: %s", envPath)
+		}
+		return envPath, nil
+	}
+
+	assets, libName, err := duckDbLibAssets(version, runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		return "", err
+	}
+
+	folderPath := path.Join(env.HomeBinDir(), "duckdb", version)
+	libPath = path.Join(folderPath, libName)
+	if g.PathExists(libPath) {
+		return libPath, nil
+	}
+
+	if err = os.MkdirAll(folderPath, 0755); err != nil {
+		return "", g.Error(err, "could not create folder %s", folderPath)
+	}
+
+	// extract into a unique folder next to the library, then move only the
+	// library: the archives also hold headers and a static library
+	stageDir, err := os.MkdirTemp(folderPath, ".libduckdb-")
+	if err != nil {
+		return "", g.Error(err, "could not create temp folder for libduckdb")
+	}
+	defer os.RemoveAll(stageDir)
+
+	paths, err := duck.downloadRelease("libduckdb", version, assets, stageDir)
+	if err != nil {
+		return "", err
+	}
+
+	var extracted string
+	for _, node := range paths {
+		uri := strings.TrimPrefix(cast.ToString(node["uri"]), "file://")
+		if !cast.ToBool(node["is_dir"]) && filepath.Base(uri) == libName {
+			extracted = uri
+			break
+		}
+	}
+	if extracted == "" {
+		return "", g.Error("cannot find %s after extraction, paths are: %s", libName, g.Marshal(paths))
+	}
+
+	if err = os.Rename(extracted, libPath); err != nil && !g.PathExists(libPath) {
+		return "", g.Error(err, "could not move %s to %s", libName, folderPath)
+	}
+
+	return libPath, nil
+}
+
+// EnsureBinDuckDB ensures duckdb binary exists
+// if missing, downloads and uses
+func (duck *DuckDb) EnsureBinDuckDB(version string) (binPath string, err error) {
+	version = duck.ResolveVersion(version)
 
 	if duck.version, err = g.VersionNumber(version); err != nil {
 		g.Warn("unable to parse duckdb version (%s): %s", version, err.Error())
@@ -2213,63 +2366,21 @@ func (duck *DuckDb) EnsureBinDuckDB(version string) (binPath string, err error) 
 
 	if !found {
 		// we need to download it ourselves
-		var platform string
-		switch runtime.GOOS + "/" + runtime.GOARCH {
-		case "windows/amd64":
-			platform = "windows-amd64"
-		case "windows/arm64":
-			platform = "windows-arm64"
-		case "windows/386":
-			platform = "windows-i386"
-		case "darwin/386", "darwin/arm", "darwin/arm64", "darwin/amd64":
-			platform = "osx-universal"
-		case "linux/386":
-			platform = "linux-i386"
-		case "linux/amd64":
-			platform = "linux-amd64"
-		case "linux/aarch64", "linux/arm64", "linux/arm":
-			platform = "linux-arm64"
-		default:
-			return "", g.Error("OS %s/%s not handled", runtime.GOOS, runtime.GOARCH)
+		platform, err := duckDbPlatform(runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			return "", err
 		}
 
 		// DuckDB 2.0 renamed the CLI asset to duckdb-cli-<platform>.tar.gz.
 		// Try the other name on a 404 (version not parsed, or a pre-release).
-		baseURL := g.F("https://github.com/duckdb/duckdb/releases/download/v%s/", version)
 		assets := []string{"duckdb_cli-" + platform + ".zip", "duckdb-cli-" + platform + ".tar.gz"}
 		if duck.version >= 20000 {
 			assets[0], assets[1] = assets[1], assets[0]
 		}
 
-		g.Info("downloading duckdb %s for %s/%s", version, runtime.GOOS, runtime.GOARCH)
-		// a unique folder, so parallel processes do not share the archive
-		var tmpDir string
-		tmpDir, err = os.MkdirTemp("", "sling-duckdb-")
+		paths, err := duck.downloadRelease("duckdb", version, assets, folderPath)
 		if err != nil {
-			return "", g.Error(err, "could not create temp folder for duckdb download")
-		}
-		defer os.RemoveAll(tmpDir)
-
-		var paths []map[string]any
-		for i, asset := range assets {
-			archivePath := path.Join(tmpDir, asset)
-
-			if err = net.DownloadFile(baseURL+asset, archivePath); err != nil {
-				if i == 0 && strings.Contains(err.Error(), "404") {
-					continue
-				}
-				return "", g.Error(err, "Unable to download duckdb binary")
-			}
-
-			if strings.HasSuffix(asset, ".zip") {
-				paths, err = Unzip(archivePath, folderPath)
-			} else {
-				paths, err = UntarGz(archivePath, folderPath)
-			}
-			if err != nil {
-				return "", g.Error(err, "could not extract duckdb archive %s", asset)
-			}
-			break
+			return "", err
 		}
 
 		if !g.PathExists(binPath) {

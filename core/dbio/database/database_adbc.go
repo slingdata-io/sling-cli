@@ -124,6 +124,11 @@ func (conn *ArrowDBConn) Init() error {
 		if (key == "username" || key == "password") && strings.EqualFold(conn.GetProp("driver_name"), "clickhouse") {
 			adbcProps[key] = val
 		}
+
+		// the duckdb driver gives unknown database options to duckdb_set_config
+		if key == "storage_compatibility_version" && strings.EqualFold(conn.GetProp("driver_name"), "duckdb") {
+			adbcProps[key] = val
+		}
 	}
 
 	// Resolve driver path if not explicitly provided
@@ -2477,13 +2482,55 @@ func NewAdbcConn(parentConn Connection) (adbcConn Connection, err error) {
 		}
 	}
 
+	// DuckDB: the driver is libduckdb of the CLI version, not a dbc install
+	var libDuckDB, libDuckDBVersion string
+	duckParent, isDuck := parentConn.Self().(interface{ DuckDb() *iop.DuckDb })
+	if isDuck && connMap["driver"] == "" && g.In(parentConn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake) {
+		duck := duckParent.DuckDb()
+		libDuckDBVersion = duck.ResolveVersion(duck.GetProp("duckdb_version"))
+		if libDuckDB, err = duck.EnsureLibDuckDB(libDuckDBVersion); err != nil {
+			return nil, g.Error(err, "could not get libduckdb %s for use_adbc (set DUCKDB_LIB_PATH or the driver property)", libDuckDBVersion)
+		}
+		connMap["driver"] = libDuckDB
+		g.Debug("using libduckdb %s for ADBC: %s", libDuckDBVersion, libDuckDB)
+
+		if sv := duck.GetProp("storage_version"); sv != "" {
+			if v, _ := g.VersionNumber(libDuckDBVersion); v >= 20000 {
+				connMap["storage_compatibility_version"] = sv
+			} else {
+				g.Warn("duckdb storage_version (%s) needs DuckDB 2.0 or later, ignoring it", sv)
+			}
+		}
+
+		// held until the library is loaded (Init), so two versions cannot race
+		loadedLibDuckDB.mu.Lock()
+		defer loadedLibDuckDB.mu.Unlock()
+		if loadedLibDuckDB.path != "" && loadedLibDuckDB.path != libDuckDB {
+			return nil, g.Error("libduckdb %s is already loaded in this process; set the same duckdb_version on each use_adbc connection", loadedLibDuckDB.version)
+		}
+	}
+
 	props := g.MapToKVArr(connMap)
 	c, err := NewConnContext(parentConn.Context().Ctx, "adbc://", props...)
 	if err != nil {
 		return nil, g.Error(err, "could not init ADBC Connection")
 	}
 
-	return c, c.Init()
+	if err = c.Init(); err != nil {
+		return c, err
+	}
+	if libDuckDB != "" {
+		loadedLibDuckDB.version, loadedLibDuckDB.path = libDuckDBVersion, libDuckDB
+	}
+	return c, nil
+}
+
+// loadedLibDuckDB is the libduckdb that this process loaded for ADBC. Two
+// builds in one process share symbol names, so a second version is refused.
+var loadedLibDuckDB struct {
+	mu      sync.Mutex
+	version string
+	path    string
 }
 
 // copyAdbcProperties copies ADBC-specific and driver properties from parent to connMap
@@ -3034,7 +3081,7 @@ func (conn *ArrowDBConn) ingestSchema(schema *arrow.Schema, cols iop.Columns) *a
 }
 
 // normalizeSchema is the schema the lane casts records to before the ingest.
-// DuckDB (driver v1.5.5) can crash when it converts a timestamp[s] or [ms]
+// DuckDB (libduckdb 1.5.5, the version of the CLI) can crash when it converts a timestamp[s] or [ms]
 // array from a Go-allocated buffer, so those units widen to microseconds.
 func (conn *ArrowDBConn) normalizeSchema(cols iop.Columns) *arrow.Schema {
 	schema := iop.ColumnsToArrowSchema(cols)

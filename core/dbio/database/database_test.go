@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -4692,6 +4693,71 @@ func TestDuckDbConnADBCSession(t *testing.T) {
 	require.NoError(t, conn.Close())
 	require.NoError(t, conn.Connect())
 	assert.Equal(t, "1", value("select a from v"))
+}
+
+// use_adbc loads libduckdb of the CLI version. Each leg runs in its own process,
+// because a process loads only one libduckdb version.
+func TestDuckDbConnADBCVersion(t *testing.T) {
+	leg := os.Getenv("SLING_TEST_ADBC_VERSION_LEG")
+	if leg == "" {
+		for _, leg := range []string{"pin", "storage"} {
+			cmd := exec.Command(os.Args[0], "-test.run", "^TestDuckDbConnADBCVersion$", "-test.count=1", "-test.v")
+			cmd.Env = append(os.Environ(), "SLING_TEST_ADBC_VERSION_LEG="+leg, "DUCKDB_VERSION=", "DUCKDB_LIB_PATH=")
+			out, err := cmd.CombinedOutput()
+			if strings.Contains(string(out), "--- SKIP") {
+				t.Skipf("leg %s skipped:\n%s", leg, out)
+			}
+			require.NoError(t, err, "leg %s:\n%s", leg, out)
+		}
+		return
+	}
+
+	newConn := func(path string, props ...string) Connection {
+		conn, err := NewConn("duckdb://"+path, append([]string{"use_adbc=true"}, props...)...)
+		if err != nil && strings.Contains(err.Error(), "Unable to download") {
+			t.Skipf("no network: %s", err)
+		}
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		return conn
+	}
+	value := func(conn Connection, sql string) string {
+		data, err := conn.Query(sql)
+		require.NoError(t, err)
+		require.Len(t, data.Rows, 1)
+		return cast.ToString(data.Rows[0][0])
+	}
+	dir := t.TempDir()
+
+	switch leg {
+	case "pin":
+		conn := newConn(filepath.Join(dir, "a.duckdb"), "duckdb_version=1.5.5")
+		defer conn.Close()
+		assert.Equal(t, "v1.5.5", value(conn, "select version() as v"))
+		driver := filepath.ToSlash(conn.(*DuckDbConn).adbc.GetProp("driver"))
+		assert.Contains(t, driver, "/bin/duckdb/1.5.5/")
+
+		_, err := NewConn("duckdb://"+filepath.Join(dir, "b.duckdb"), "use_adbc=true", "duckdb_version=2.0.1")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "libduckdb 1.5.5 is already loaded in this process; set the same duckdb_version on each use_adbc connection")
+
+	case "storage":
+		path := filepath.Join(dir, "s.duckdb")
+		conn := newConn(path, "duckdb_version=2.0.1", "storage_version=v1.5.0")
+		assert.Equal(t, "v2.0.1", value(conn, "select version() as v"))
+		_, err := conn.Exec("create table t as select 1 as a")
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+
+		header := make([]byte, 20)
+		f, err := os.Open(path)
+		require.NoError(t, err)
+		_, err = io.ReadFull(f, header)
+		f.Close()
+		require.NoError(t, err)
+		assert.Equal(t, "DUCK", string(header[8:12]))
+		assert.EqualValues(t, 68, binary.LittleEndian.Uint64(header[12:20]), "DuckDB 1.5.x opens a 68 file")
+	}
 }
 
 // DuckLake on use_adbc: the ADBC handle is in memory and attaches the catalog
