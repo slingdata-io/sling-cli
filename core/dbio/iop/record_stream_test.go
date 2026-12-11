@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/flarco/g"
 	"github.com/stretchr/testify/assert"
@@ -751,4 +753,145 @@ func TestRecordStreamNilLanePanics(t *testing.T) {
 	assert.PanicsWithValue(t, "iop.NewRecordStream: nil arrow lane", func() {
 		NewRecordStream(g.NewContext(context.Background()), nil, dsArrowTestSchema(), ArrowLaneBuffer)
 	})
+}
+
+// TestRecordStreamArrowReaderChnl checks the parts that the arrow lane writes
+// for a DuckDB import: the row and byte bounds, the values, and a consumer
+// that stops.
+func TestRecordStreamArrowReaderChnl(t *testing.T) {
+	const records, rowsPer = 25, 1000
+
+	// produce pushes the records and closes the stream; done closes after
+	produce := func(t *testing.T, e *openFakeEnv) (done chan struct{}) {
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			for r := 0; r < records; r++ {
+				rows := make([][]any, rowsPer)
+				for i := range rows {
+					id := int64(r*rowsPer + i)
+					var name any = fmt.Sprintf("n%d", id)
+					if id%7 == 0 {
+						name = nil
+					}
+					rows[i] = []any{id, name}
+				}
+				if err := e.rs.Push(openFakeRecord(t, e.alloc, e.schema, rows)); err != nil {
+					e.rs.Close(err)
+					return
+				}
+			}
+			e.rs.Close(nil)
+		}()
+		return done
+	}
+
+	// readPart reads one part back with the ipc reader and checks the values
+	readPart := func(t *testing.T, br *BatchReader, schema *arrow.Schema) (ids []int64) {
+		reader, err := ipc.NewReader(br.Reader)
+		require.NoError(t, err)
+		defer reader.Release()
+		assert.True(t, reader.Schema().Equal(schema), reader.Schema().String())
+		for reader.Next() {
+			rec := reader.RecordBatch()
+			idArr, nameArr := rec.Column(0).(*array.Int64), rec.Column(1).(*array.String)
+			for i := 0; i < int(rec.NumRows()); i++ {
+				id := idArr.Value(i)
+				ids = append(ids, id)
+				if id%7 == 0 {
+					assert.True(t, nameArr.IsNull(i), "row %d", id)
+				} else {
+					assert.Equal(t, fmt.Sprintf("n%d", id), nameArr.Value(i))
+				}
+			}
+		}
+		require.NoError(t, reader.Err())
+		return ids
+	}
+
+	waitClosed := func(t *testing.T, ch chan *BatchReader, done chan struct{}) {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the producer did not stop")
+		}
+		for range ch { // the writer goroutine closes the channel when it ends
+		}
+	}
+
+	tenParts := []int64{}
+	for i := 0; i < 10; i++ {
+		tenParts = append(tenParts, 2500)
+	}
+	cases := []struct {
+		name  string
+		sc    StreamConfig
+		parts []int64 // nil: check the bytes of each part
+	}{
+		{"file_max_rows", StreamConfig{FileMaxRows: 10000}, []int64{10000, 10000, 5000}},
+		{"a record is cut in slices", StreamConfig{FileMaxRows: 2500}, tenParts},
+		{"file_max_bytes", StreamConfig{FileMaxBytes: 40000}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := openFakeStream(t, 4)
+			done := produce(t, e)
+
+			var counts []int64
+			var ids []int64
+			readers := e.rs.NewArrowReaderChnl(c.sc)
+			for br := range readers {
+				assert.Nil(t, br.Batch)
+				assert.Equal(t, e.rs.Columns, br.Columns)
+				var size int64
+				br.Reader = io.TeeReader(br.Reader, writerFunc(func(p []byte) { size += int64(len(p)) }))
+				partIDs := readPart(t, br, e.schema)
+				if c.parts == nil {
+					// a slice can pass the bound by the estimate of one row and the stream header
+					assert.Less(t, size, 2*c.sc.FileMaxBytes, "bytes of part %d", len(counts))
+				}
+				assert.EqualValues(t, len(partIDs), br.Counter)
+				counts = append(counts, br.Counter)
+				ids = append(ids, partIDs...)
+			}
+			waitClosed(t, readers, done)
+			require.NoError(t, e.rs.Err())
+
+			if c.parts != nil {
+				assert.Equal(t, c.parts, counts)
+			} else {
+				assert.Greater(t, len(counts), 3, "the bytes bound cuts the stream")
+			}
+			require.Len(t, ids, records*rowsPer)
+			for i, id := range ids {
+				if int64(i) != id {
+					t.Fatalf("row %d has id %d", i, id)
+				}
+			}
+		})
+	}
+
+	t.Run("consumer fails", func(t *testing.T) {
+		e := openFakeStream(t, 4)
+		done := produce(t, e)
+
+		readers := e.rs.NewArrowReaderChnl(StreamConfig{FileMaxRows: 10000})
+		br := <-readers
+		boom := errors.New("consumer stopped")
+		br.Reader.(*io.PipeReader).CloseWithError(boom)
+
+		waitClosed(t, readers, done)
+		require.Error(t, e.rs.Err())
+		assert.Contains(t, e.rs.Err().Error(), "could not write arrow record")
+		e.rs.Drain()
+	})
+}
+
+// writerFunc counts the bytes of a TeeReader.
+type writerFunc func(p []byte)
+
+func (f writerFunc) Write(p []byte) (int, error) {
+	f(p)
+	return len(p), nil
 }

@@ -765,6 +765,23 @@ func (conn *DuckDbConn) importViaTempCSVs(tableFName string, df *iop.Dataflow) (
 	return df.Count(), nil
 }
 
+// importArrowLane loads the records of the arrow lane with an Arrow transport
+// (copy_method arrow_file or arrow_http). The gate declines the csv
+// transports, so a csv format here is a wiring bug.
+func (conn *DuckDbConn) importArrowLane(tableFName string, df *iop.Dataflow) (count uint64, err error) {
+	format, err := conn.duck.SessionFormat()
+	if err != nil {
+		return 0, err
+	} else if format != dbio.FileTypeArrow {
+		got := conn.GetProp("copy_method")
+		if got == "" {
+			got = "copy_format " + string(format)
+		}
+		return 0, g.Error("the arrow lane needs copy_method arrow_file or arrow_http (got %s)", got)
+	}
+	return conn.importViaStream(tableFName, df, format)
+}
+
 // importViaStream loads the dataflow in parts, one INSERT each. An Arrow
 // import reads temp Arrow files (copy_method arrow_file, the default) or a
 // local HTTP server (arrow_http). A csv import reads the HTTP server.

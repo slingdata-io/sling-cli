@@ -5276,6 +5276,10 @@
     set -e
     d="$PWD/temp/duckdb_direct_1163"
     rm -rf "$d" && mkdir -p "$d"
+    # On the arrow lane, the DuckDB source stops at the error before its first
+    # batch, so no part is loaded. The row path loads parts first. Case
+    # arrow.804 has a failed load on the lane.
+    export SLING_ARROW_LANE=false
     export DUCK_FAIL_SRC="{type: duckdb, instance: $d/src.duckdb}"
     for m in arrow_file arrow_http; do
       for kind in duckdb ducklake; do

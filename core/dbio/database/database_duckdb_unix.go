@@ -28,6 +28,9 @@ func (conn *DuckDbConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (cou
 	if files := df.ArrowFiles(); len(files) > 0 {
 		return conn.importArrowFiles(tableFName, df, files)
 	}
+	if df.ArrowOnly() {
+		return conn.importArrowLane(tableFName, df)
+	}
 	// the deprecated copy_method values csv_files and named_pipes select a
 	// csv transport of their own
 	if conn.GetProp("copy_format") == "" {

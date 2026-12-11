@@ -3000,9 +3000,98 @@ func closeBatchReader(br *BatchReader) {
 	}
 }
 
+// arrowParts gives the Arrow parts of an import, one part for each bound of sc.
+// Rows go through the arrow writer. An Arrow-only dataflow (the arrow lane)
+// writes its records as they are, stream after stream. cancel stops the
+// producer, and errFn gives the stream error.
+func (duck *DuckDb) arrowParts(df *Dataflow, sc StreamConfig) (parts chan *BatchReader, cancel func(), errFn func() error, err error) {
+	if !df.ArrowOnly() {
+		sc.MaxDecPrecision = env.DdlMaxDecLength // duckdb reads no decimal256
+		ds := MergeDataflow(df)
+		return ds.NewArrowReaderChnl(sc), ds.Context.Cancel, ds.Err, nil
+	}
+
+	var (
+		mu        sync.Mutex
+		current   *RecordStream
+		streamErr error
+		stopOnce  sync.Once
+	)
+	stop := make(chan struct{})
+	parts = make(chan *BatchReader)
+
+	setErr := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if streamErr == nil {
+			streamErr = err
+		}
+	}
+	errFn = func() error {
+		mu.Lock()
+		defer mu.Unlock()
+		if streamErr != nil {
+			return streamErr
+		} else if current != nil {
+			return current.Err()
+		}
+		return nil
+	}
+	cancel = func() {
+		stopOnce.Do(func() { close(stop) })
+		mu.Lock()
+		defer mu.Unlock()
+		if current != nil {
+			current.Fail(context.Canceled)
+		}
+	}
+
+	go func() {
+		defer close(parts)
+		for ds := range df.StreamCh {
+			if err := ds.WaitReady(); err != nil {
+				setErr(g.Error(err, "error waiting for datastream"))
+				return
+			}
+			if ds.RecordStream() == nil {
+				setErr(g.Error("the arrow lane stream %s has no records", ds.ID))
+				return
+			}
+			rs, err := ds.RecordStream().Normalize(ColumnsToArrowSchema(ds.Columns))
+			if err != nil {
+				err = g.Error(err, "could not normalize the arrow lane records for duckdb")
+				ds.RecordStream().Fail(err)
+				setErr(err)
+				return
+			}
+
+			mu.Lock()
+			current = rs
+			mu.Unlock()
+
+			for br := range rs.NewArrowReaderChnl(sc) {
+				select {
+				case parts <- br:
+				case <-stop:
+					closeBatchReader(br)
+				}
+			}
+			if err := rs.Err(); err != nil {
+				setErr(err)
+				return
+			}
+		}
+	}()
+
+	return parts, cancel, errFn, nil
+}
+
 func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamPartChn chan HttpStreamPart, err error) {
 	// create fromExprChn channel
 	streamPartChn = make(chan HttpStreamPart)
+	if sc.Format != dbio.FileTypeArrow && df.ArrowOnly() {
+		return streamPartChn, g.Error("the arrow lane cannot use the csv transport")
+	}
 
 	// Bind before duckdb gets the URL, so its HEAD request cannot reach a
 	// port that is not listening yet, or that another socket took first.
@@ -3085,14 +3174,28 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 	}
 
 	df.SetBatchLimit(sc.BatchLimit)
-	ds := MergeDataflow(df)
 
-	// Propagate hex-encoding intent from the source dataflow so CastToStringCSV
-	if sc.TargetType == "" && ds.Sp != nil && ds.Sp.Config.TargetType != "" {
-		sc.TargetType = ds.Sp.Config.TargetType
-	}
-	if ds.Sp != nil && ds.Sp.Config.BinaryAsHex {
-		sc.BinaryAsHex = true
+	var readers chan *BatchReader
+	var cancelParts func()
+	var streamErr func() error
+	if format == dbio.FileTypeArrow {
+		readers, cancelParts, streamErr, err = duck.arrowParts(df, sc)
+		if err != nil {
+			importContext.Cancel()
+			server.Close()
+			return streamPartChn, err
+		}
+	} else {
+		ds := MergeDataflow(df)
+
+		// Propagate hex-encoding intent from the source dataflow so CastToStringCSV
+		if sc.TargetType == "" && ds.Sp != nil && ds.Sp.Config.TargetType != "" {
+			sc.TargetType = ds.Sp.Config.TargetType
+		}
+		if ds.Sp != nil && ds.Sp.Config.BinaryAsHex {
+			sc.BinaryAsHex = true
+		}
+		readers, cancelParts, streamErr = ds.NewCsvReaderChnl(sc), ds.Context.Cancel, ds.Err
 	}
 
 	// the arrow writer buffers rows before it sends bytes, so new rows also
@@ -3128,11 +3231,11 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 			server.Shutdown(shutCtx)
 		}()
 		// On an early exit the arrow/csv writer may be blocked flushing into a
-		// pipe this loop will no longer read. Cancelling the merged datastream
-		// breaks that write so its goroutine can finish.
+		// pipe this loop will no longer read. Cancelling the producer breaks
+		// that write so its goroutine can finish.
 		defer func() {
 			if importContext.Ctx.Err() != nil {
-				ds.Context.Cancel()
+				cancelParts()
 			}
 		}()
 		// serve gives one batch to duckdb, and keeps it until the query of
@@ -3170,7 +3273,7 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 					g.LogError(g.Error(err, "failed to stream %s batch", format))
 				}
 				// df must have the row error before duckdb sees the short read
-				if dsErr := ds.Err(); dsErr != nil && df.Err() == nil {
+				if dsErr := streamErr(); dsErr != nil && df.Err() == nil {
 					df.Context.CaptureErr(dsErr)
 				}
 			}()
@@ -3208,24 +3311,18 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 		}
 
 		var partIndex int
-		if format == dbio.FileTypeArrow {
-			arrowSc := sc
-			arrowSc.MaxDecPrecision = env.DdlMaxDecLength // duckdb reads no decimal256
-			for batchR := range ds.NewArrowReaderChnl(arrowSc) {
-				g.Trace("processing duckdb arrow batch", g.M("id", batchR.Batch.ID(), "part_index", partIndex+1, "max_rows", sc.FileMaxRows))
-				if !serve(batchR, duck.ReadArrowExpr(httpURL), partIndex) {
-					return
-				}
-				partIndex++
+		for batchR := range readers {
+			fromExpr := duck.ReadArrowExpr(httpURL)
+			if format != dbio.FileTypeArrow {
+				fromExpr = duck.ReadCsvExpr(httpURL, batchR.Columns)
 			}
-		} else {
-			for batchR := range ds.NewCsvReaderChnl(sc) {
-				g.Trace("processing duckdb csv batch", g.M("id", batchR.Batch.ID(), "part_index", partIndex+1, "max_rows", sc.FileMaxRows))
-				if !serve(batchR, duck.ReadCsvExpr(httpURL, batchR.Columns), partIndex) {
-					return
-				}
-				partIndex++
+			if batchR.Batch != nil { // the arrow lane writes records, not batches
+				g.Trace("processing duckdb %s batch", format, g.M("id", batchR.Batch.ID(), "part_index", partIndex+1, "max_rows", sc.FileMaxRows))
 			}
+			if !serve(batchR, fromExpr, partIndex) {
+				return
+			}
+			partIndex++
 		}
 	}()
 
@@ -3255,7 +3352,12 @@ func (duck *DuckDb) DataflowToArrowFiles(df *Dataflow, sc StreamConfig) (partChn
 	}()
 
 	df.SetBatchLimit(sc.BatchLimit)
-	ds := MergeDataflow(df)
+	readers, cancelParts, streamErr, err := duck.arrowParts(df, sc)
+	if err != nil {
+		importContext.Cancel()
+		close(partChn)
+		return partChn, err
+	}
 
 	// writePart copies one batch into a new temp file
 	writePart := func(batchR *BatchReader) (path string, size int64, err error) {
@@ -3271,7 +3373,7 @@ func (duck *DuckDb) DataflowToArrowFiles(df *Dataflow, sc StreamConfig) (partChn
 		if err == nil {
 			// the writer ends the pipe without error on a row error, and a
 			// failed source can end the stream early: load no part of it
-			if err = ds.Err(); err == nil {
+			if err = streamErr(); err == nil {
 				err = df.Err()
 			}
 		}
@@ -3288,7 +3390,7 @@ func (duck *DuckDb) DataflowToArrowFiles(df *Dataflow, sc StreamConfig) (partChn
 		var paths []string // removed at the end, also when the query did not return
 		defer func() {
 			if importContext.Ctx.Err() != nil {
-				ds.Context.Cancel() // stops the arrow writer
+				cancelParts() // stops the arrow writer
 			}
 			for _, path := range paths {
 				env.RemoveLocalTempFile(path)
@@ -3308,9 +3410,6 @@ func (duck *DuckDb) DataflowToArrowFiles(df *Dataflow, sc StreamConfig) (partChn
 			}
 		}
 
-		arrowSc := sc
-		arrowSc.MaxDecPrecision = env.DdlMaxDecLength // duckdb reads no decimal256
-		readers := ds.NewArrowReaderChnl(arrowSc)
 		defer func() {
 			// on an early exit, the arrow writer must not block on a pipe that
 			// nobody reads
@@ -3346,9 +3445,8 @@ func (duck *DuckDb) DataflowToArrowFiles(df *Dataflow, sc StreamConfig) (partChn
 			done := make(chan struct{})
 			select {
 			case partChn <- HttpStreamPart{
-				Index: partIndex,
-				// a key=value folder in the temp path is not a hive partition
-				FromExpr: g.F(`read_arrow('%s', hive_partitioning=false)`, strings.ReplaceAll(path, "'", "''")),
+				Index:    partIndex,
+				FromExpr: duck.ReadArrowExpr(path),
 				Columns:  batchR.Columns,
 				Cancel:   importContext.Cancel,
 				Done: sync.OnceFunc(func() {
@@ -3434,9 +3532,10 @@ func (duck *DuckDb) ReadCsvExpr(uri string, columns Columns) string {
 	return g.F(`read_csv('%s', delim=',', header=True, columns=%s, max_line_size=%d, buffer_size=%d, parallel=false, quote='"', escape='"', nullstr='\N', auto_detect=false)`, uri, duck.GenerateCsvColumns(columns), maxLineSize, maxLineSize)
 }
 
-// ReadArrowExpr returns the read_arrow call for an Arrow IPC file or URL.
+// ReadArrowExpr returns the read_arrow call for an Arrow IPC file or URL. A
+// key=value folder in a temp path is not a hive partition.
 func (duck *DuckDb) ReadArrowExpr(uri string) string {
-	return g.F(`read_arrow('%s')`, strings.ReplaceAll(uri, "'", "''"))
+	return g.F(`read_arrow('%s', hive_partitioning=false)`, strings.ReplaceAll(uri, "'", "''"))
 }
 
 func (duck *DuckDb) GenerateCsvColumns(columns Columns) (colStr string) {

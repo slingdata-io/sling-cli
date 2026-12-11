@@ -5710,6 +5710,302 @@ func TestDuckDbConnArrowFileImportReason(t *testing.T) {
 	})
 }
 
+// duckLaneColumns are the columns of the arrow lane import test, in the stream
+// order. The target table has them in the reverse order.
+var duckLaneColumns = iop.Columns{
+	{Name: "c_bool", Type: iop.BoolType},
+	{Name: "c_small", Type: iop.SmallIntType},
+	{Name: "c_int", Type: iop.IntegerType},
+	{Name: "c_big", Type: iop.BigIntType},
+	{Name: "c_float", Type: iop.FloatType},
+	{Name: "c_dec", Type: iop.DecimalType, DbPrecision: 18, DbScale: 4},
+	{Name: "c_date", Type: iop.DateType},
+	{Name: "c_dt", Type: iop.DatetimeType},
+	{Name: "c_ts", Type: iop.TimestampType},
+	{Name: "c_tsz", Type: iop.TimestampzType},
+	{Name: "c_time", Type: iop.TimeType},
+	{Name: "c_str", Type: iop.StringType},
+	{Name: "c_json", Type: iop.JsonType},
+	{Name: "c_bin", Type: iop.BinaryType},
+}
+
+var duckLaneBaseTime = time.Date(2024, 3, 10, 1, 2, 3, 123456000, time.UTC)
+
+// duckLaneValue gives the Go value of row i in column k, nil for a null.
+func duckLaneValue(i, k int) any {
+	if (i+k)%11 == 0 {
+		return nil
+	}
+	switch duckLaneColumns[k].Name {
+	case "c_bool":
+		return i%3 == 0
+	case "c_small":
+		return int16(i%20000 - 10000)
+	case "c_int":
+		return int32(i*7 - 100000)
+	case "c_big":
+		return int64(i) * 1_000_000_007
+	case "c_float":
+		return float64(i) / 4
+	case "c_dec":
+		return int64(i)*12345 - 99999 // the unscaled value, scale 4
+	case "c_date":
+		return time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i%5000)
+	case "c_dt", "c_ts", "c_tsz":
+		return duckLaneBaseTime.Add(time.Duration(i) * 1000003 * time.Microsecond)
+	case "c_time":
+		return int64(i*37%86400) * 1_000_000 // microseconds of the day
+	case "c_str":
+		return fmt.Sprintf("s%05d", i)
+	case "c_json":
+		return fmt.Sprintf(`{"k": %d}`, i)
+	case "c_bin":
+		return bytes.Repeat([]byte{byte(i)}, i%5+1)
+	}
+	return nil
+}
+
+func duckLaneRecord(schema *arrow.Schema, from, rows int) arrow.RecordBatch {
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
+	defer b.Release()
+	for i := from; i < from+rows; i++ {
+		for k := range duckLaneColumns {
+			val := duckLaneValue(i, k)
+			if val == nil {
+				b.Field(k).AppendNull()
+				continue
+			}
+			switch fb := b.Field(k).(type) {
+			case *array.BooleanBuilder:
+				fb.Append(val.(bool))
+			case *array.Int16Builder:
+				fb.Append(val.(int16))
+			case *array.Int32Builder:
+				fb.Append(val.(int32))
+			case *array.Int64Builder:
+				fb.Append(val.(int64))
+			case *array.Float64Builder:
+				fb.Append(val.(float64))
+			case *array.Decimal128Builder:
+				fb.Append(decimal128.FromI64(val.(int64)))
+			case *array.Date32Builder:
+				fb.Append(arrow.Date32FromTime(val.(time.Time)))
+			case *array.TimestampBuilder:
+				fb.Append(arrow.Timestamp(val.(time.Time).UnixMicro()))
+			case *array.Time64Builder:
+				fb.Append(arrow.Time64(val.(int64)))
+			case *array.StringBuilder:
+				fb.Append(val.(string))
+			case *array.BinaryBuilder:
+				fb.Append(val.([]byte))
+			default:
+				panic(fmt.Sprintf("duckLaneRecord: builder %T", fb))
+			}
+		}
+	}
+	return b.NewRecordBatch()
+}
+
+// duckLaneDataflow is an Arrow-only dataflow of rows rows, in records of 1000.
+func duckLaneDataflow(t *testing.T, rows int) *iop.Dataflow {
+	ctx := g.NewContext(context.Background())
+	t.Cleanup(ctx.Cancel) // unblocks a producer that nobody reads
+
+	schema := iop.ColumnsToArrowSchema(duckLaneColumns)
+	rs := iop.NewRecordStream(ctx, fakeArrowLane{}, schema, 0)
+	go func() {
+		for from := 0; from < rows; from += 1000 {
+			if err := rs.Push(duckLaneRecord(schema, from, min(1000, rows-from))); err != nil {
+				rs.Close(err)
+				return
+			}
+		}
+		rs.Close(nil)
+	}()
+
+	ds := iop.NewDatastreamArrow(ctx.Ctx, duckLaneColumns, rs)
+	require.NoError(t, ds.Start())
+	df, err := iop.MakeDataFlow(ds)
+	require.NoError(t, err)
+	require.True(t, df.ArrowOnly())
+	return df
+}
+
+// TestDuckDbConnImportArrowLane loads the records of the arrow lane into a
+// DuckDB temp table with each Arrow transport (SLING-799).
+func TestDuckDbConnImportArrowLane(t *testing.T) {
+	const rows = 30000
+
+	newConn := func(t *testing.T, props ...string) Connection {
+		dbPath := filepath.Join(t.TempDir(), "lane.duckdb")
+		conn, err := NewConn("duckdb://"+dbPath, append([]string{"instance=" + dbPath, "file_max_rows=7000"}, props...)...)
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		t.Cleanup(func() { conn.Close() })
+		// the reverse column order, upper-case names, and one extra column
+		_, err = conn.Exec(`create temp table tmp_lane ("C_EXTRA" varchar, "C_BIN" blob, "C_JSON" json, "C_STR" varchar, "C_TIME" time, "C_TSZ" timestamptz, "C_TS" timestamp, "C_DT" timestamp, "C_DATE" date, "C_DEC" decimal(18,4), "C_FLOAT" double, "C_BIG" bigint, "C_INT" integer, "C_SMALL" smallint, "C_BOOL" boolean)`)
+		require.NoError(t, err)
+		return conn
+	}
+
+	// the Go side of each check: null count, and an aggregate of the values
+	type colCheck struct {
+		nulls int
+		agg   string // the SQL aggregate of the column
+		want  any
+	}
+	expected := func() map[string]*colCheck {
+		checks := map[string]*colCheck{}
+		var sumBool, sumSmall, sumInt, sumDec, sumTime, sumStrLen, sumJSON, sumBin int64
+		var sumBig float64
+		var sumFloat float64
+		var minDate, maxDate, minTs, maxTs time.Time
+		for k, col := range duckLaneColumns {
+			checks[col.Name] = &colCheck{}
+			for i := 0; i < rows; i++ {
+				val := duckLaneValue(i, k)
+				if val == nil {
+					checks[col.Name].nulls++
+					continue
+				}
+				switch col.Name {
+				case "c_bool":
+					if val.(bool) {
+						sumBool++
+					}
+				case "c_small":
+					sumSmall += int64(val.(int16))
+				case "c_int":
+					sumInt += int64(val.(int32))
+				case "c_big":
+					sumBig += float64(val.(int64))
+				case "c_float":
+					sumFloat += val.(float64)
+				case "c_dec":
+					sumDec += val.(int64)
+				case "c_date":
+					if d := val.(time.Time); minDate.IsZero() || d.Before(minDate) {
+						minDate = d
+					} else if d.After(maxDate) {
+						maxDate = d
+					}
+				case "c_ts":
+					if ts := val.(time.Time); minTs.IsZero() || ts.Before(minTs) {
+						minTs = ts
+					} else if ts.After(maxTs) {
+						maxTs = ts
+					}
+				case "c_time":
+					sumTime += val.(int64)
+				case "c_str":
+					sumStrLen += int64(len(val.(string)))
+				case "c_json":
+					sumJSON += int64(i)
+				case "c_bin":
+					sumBin += int64(len(val.([]byte)))
+				}
+			}
+		}
+		set := func(col, agg string, want any) { checks[col].agg, checks[col].want = agg, want }
+		set("c_bool", `sum("C_BOOL"::int)`, sumBool)
+		set("c_small", `sum("C_SMALL")`, sumSmall)
+		set("c_int", `sum("C_INT")`, sumInt)
+		set("c_big", `sum("C_BIG")::double`, sumBig)
+		set("c_float", `sum("C_FLOAT")`, sumFloat)
+		set("c_dec", `(sum("C_DEC") * 10000)::bigint`, sumDec)
+		set("c_date", `min("C_DATE")::varchar || '/' || max("C_DATE")::varchar`, minDate.Format("2006-01-02")+"/"+maxDate.Format("2006-01-02"))
+		set("c_ts", `min(epoch_us("C_TS")) || '/' || max(epoch_us("C_TS"))`, g.F("%d/%d", minTs.UnixMicro(), maxTs.UnixMicro()))
+		// the zone-less datetime columns get the same values, shifted by none (UTC session)
+		set("c_dt", `min(epoch_us("C_DT")) || '/' || max(epoch_us("C_DT"))`, g.F("%d/%d", minTs.UnixMicro(), maxTs.UnixMicro()))
+		set("c_tsz", `min(epoch_us("C_TSZ")) || '/' || max(epoch_us("C_TSZ"))`, g.F("%d/%d", minTs.UnixMicro(), maxTs.UnixMicro()))
+		set("c_time", `sum(epoch_us('1970-01-01'::date + "C_TIME"))`, sumTime)
+		set("c_str", `sum(length("C_STR"))`, sumStrLen)
+		set("c_json", `sum(("C_JSON"->>'k')::bigint)`, sumJSON)
+		set("c_bin", `sum(octet_length("C_BIN"))`, sumBin)
+		return checks
+	}()
+
+	// the min and max of the datetime columns come from c_ts: they have the
+	// same values, but the nulls fall on other rows, so check them apart
+	for _, name := range []string{"c_dt", "c_tsz"} {
+		k := lo.IndexOf(duckLaneColumns.Names(), name)
+		var lo_, hi time.Time
+		for i := 0; i < rows; i++ {
+			if val := duckLaneValue(i, k); val != nil {
+				if ts := val.(time.Time); lo_.IsZero() || ts.Before(lo_) {
+					lo_ = ts
+				} else if ts.After(hi) {
+					hi = ts
+				}
+			}
+		}
+		expected[name].want = g.F("%d/%d", lo_.UnixMicro(), hi.UnixMicro())
+	}
+
+	noTempFiles := func(t *testing.T, dir string) {
+		t.Helper()
+		var left []string
+		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() {
+				left = append(left, path)
+			}
+			return nil
+		})
+		assert.Empty(t, left, "files left in the import temp folder")
+	}
+
+	legs := []struct {
+		name  string
+		props []string
+		part  string // the debug line of a part
+	}{
+		{"arrow_file", nil, "duckdb arrow file"},
+		{"arrow_http", []string{"copy_method=arrow_http", "http_spool=file"}, "duckdb http batch"},
+	}
+	for _, leg := range legs {
+		t.Run(leg.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("SLING_TEMP_DIR", tempDir)
+			conn := newConn(t, leg.props...)
+			df := duckLaneDataflow(t, rows)
+
+			count, err := conn.BulkImportFlow("tmp_lane", df)
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, count)
+			assert.EqualValues(t, rows, df.Count())
+
+			data, err := conn.Query(`select count(*) as cnt, count("C_EXTRA") as extra from tmp_lane`)
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, cast.ToInt(data.Rows[0][0]))
+			assert.EqualValues(t, 0, cast.ToInt(data.Rows[0][1]), "a column that is not in the stream stays null")
+
+			for _, col := range duckLaneColumns {
+				check := expected[col.Name]
+				upper := strings.ToUpper(col.Name)
+				data, err := conn.Query(g.F(`select count(*) - count("%s") as nulls, %s as agg from tmp_lane`, upper, check.agg))
+				require.NoError(t, err, col.Name)
+				assert.EqualValues(t, check.nulls, cast.ToInt(data.Rows[0][0]), "nulls of %s", col.Name)
+				switch want := check.want.(type) {
+				case float64:
+					assert.InDelta(t, want, cast.ToFloat64(data.Rows[0][1]), want*1e-12, col.Name)
+				case int64:
+					assert.EqualValues(t, want, cast.ToInt64(data.Rows[0][1]), col.Name)
+				default:
+					assert.Equal(t, want, cast.ToString(data.Rows[0][1]), col.Name)
+				}
+			}
+			noTempFiles(t, tempDir)
+		})
+	}
+
+	t.Run("csv transport", func(t *testing.T) {
+		conn := newConn(t, "copy_format=csv")
+		_, err := conn.BulkImportFlow("tmp_lane", duckLaneDataflow(t, 3000))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "the arrow lane needs copy_method arrow_file or arrow_http (got copy_format csv)")
+	})
+}
+
 // An Arrow import gets a default bound of bytes for each INSERT (SLING-780).
 func TestDuckDbConnImportMaxBytes(t *testing.T) {
 	t.Run("config", func(t *testing.T) {
