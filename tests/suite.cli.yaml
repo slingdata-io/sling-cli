@@ -5231,3 +5231,87 @@
   output_does_not_contain:
     - 'duckdb reads the http batch again'
     - 'is deprecated'
+
+- id: 1169
+  name: 'DuckDB, DuckLake and MotherDuck load directly into the final table in one transaction'
+  group: duckdb
+  run: |
+    set -e
+    d="$PWD/temp/duckdb_direct_1162"
+    rm -rf "$d" && mkdir -p "$d/ducklake_data"
+    export DUCK_DIRECT_SRC="{type: duckdb, instance: $d/src.duckdb}"
+    sed 's/^target: DUCK_DIRECT$/target: MOTHERDUCK/' tests/replications/r.175.duckdb_direct_load.yaml > "$d/r.175.motherduck.yaml"
+    drop_tables() { sling conns exec $1 "drop table if exists main.direct_load_fr; drop table if exists main.direct_load_tr; drop table if exists main.direct_load_snap; drop table if exists main.direct_load_inc; drop table if exists main.direct_load_empty"; }
+    load_twice() {
+      for r in 1 2; do
+        n=$([ $r = 1 ] && echo 1000 || echo 0)
+        sling conns exec DUCK_DIRECT_SRC "create or replace table main.direct_src as select range::int as id, 'v' || range as v, $r as run from range(1000); create or replace table main.direct_src_empty as select range::int as id from range($n)"
+        DIRECT_RUN=$r sling run -d -r $1
+      done
+    }
+    export DUCK_DIRECT="{type: duckdb, instance: $d/t.duckdb}"
+    load_twice tests/replications/r.175.duckdb_direct_load.yaml
+    export DUCK_DIRECT="{type: ducklake, catalog_conn_string: \"$d/meta.sqlite\", data_path: \"$d/ducklake_data/\"}"
+    load_twice tests/replications/r.175.duckdb_direct_load.yaml
+    drop_tables MOTHERDUCK
+    load_twice "$d/r.175.motherduck.yaml" || { drop_tables MOTHERDUCK; exit 1; }
+    drop_tables MOTHERDUCK
+  output_contains:
+    - 'streaming data (direct insert)'
+    - 'SUCCESS: one ducklake snapshot for the full-refresh'
+    - 'SUCCESS: DUCK_DIRECT direct load run 1'
+    - 'SUCCESS: DUCK_DIRECT direct load run 2'
+    - 'SUCCESS: MOTHERDUCK direct load run 1'
+    - 'SUCCESS: MOTHERDUCK direct load run 2'
+  output_does_not_contain:
+    - 'from temp table'
+    - 'create temp table'
+    - 'wrong row counts'
+    - 'expected one snapshot'
+
+- id: 1170
+  name: 'A failed multi-part load into DuckDB and DuckLake keeps the old rows (arrow_file and arrow_http)'
+  group: duckdb
+  run: |
+    set -e
+    d="$PWD/temp/duckdb_direct_1163"
+    rm -rf "$d" && mkdir -p "$d"
+    export DUCK_FAIL_SRC="{type: duckdb, instance: $d/src.duckdb}"
+    for m in arrow_file arrow_http; do
+      for kind in duckdb ducklake; do
+        l="$d/$kind.$m" && mkdir -p "$l/data"
+        if [ $kind = duckdb ]; then
+          export DUCK_FAIL="{type: duckdb, instance: $l/t.duckdb, copy_method: $m}"
+        else
+          export DUCK_FAIL="{type: ducklake, catalog_conn_string: \"$l/meta.sqlite\", data_path: \"$l/data/\", copy_method: $m}"
+        fi
+        sling run -d -p tests/pipelines/p.138.duckdb_direct_load_failure.yaml > "$l.log" 2>&1 || { cat "$l.log"; exit 1; }
+        cat "$l.log"
+        if [ "$(grep -c 'SUCCESS: old rows kept' "$l.log")" != 3 ]; then echo "FAIL: $kind $m did not keep the old rows"; exit 1; fi
+        echo "SUCCESS: $kind $m kept the old rows"
+      done
+    done
+  output_contains:
+    - 'duckdb arrow file 2:'
+    - 'duckdb http batch 2:'
+    - 'boom'
+    - 'SUCCESS: duckdb arrow_file kept the old rows'
+    - 'SUCCESS: ducklake arrow_file kept the old rows'
+    - 'SUCCESS: duckdb arrow_http kept the old rows'
+    - 'SUCCESS: ducklake arrow_http kept the old rows'
+
+- id: 1171
+  name: 'DuckDB direct_insert false keeps the temp table load'
+  group: duckdb
+  run: |
+    set -e
+    d="$PWD/temp/duckdb_direct_1164"
+    rm -rf "$d" && mkdir -p "$d"
+    export DUCK_TMP="{type: duckdb, instance: $d/t.duckdb}"
+    sling run -d --src-stream file://tests/files/test1.csv --tgt-conn DUCK_TMP --tgt-object main.direct_opt_out --mode full-refresh --tgt-options '{direct_insert: false}'
+    sling conns exec DUCK_TMP "select count(*) as cnt from main.direct_opt_out"
+  output_contains:
+    - '_sling_duckdb_tmp'
+    - 'from temp table'
+  output_does_not_contain:
+    - 'streaming data (direct insert)'

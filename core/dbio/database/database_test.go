@@ -5300,6 +5300,238 @@ func TestDuckDbConnImportMethod(t *testing.T) {
 	}
 }
 
+// duckTxCount gives the row count of a table, for the transaction tests.
+func duckTxCount(t *testing.T, conn Connection, table string) int64 {
+	t.Helper()
+	data, err := conn.Query("select count(*) as cnt from " + table)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 1)
+	return cast.ToInt64(data.Rows[0][0])
+}
+
+// TestDuckDbConnTransaction checks the sidecar transactions (SLING-779).
+// newDuckTxConn connects to a new DuckDB file, for the transaction tests.
+func newDuckTxConn(t *testing.T, props ...string) Connection {
+	path := filepath.Join(t.TempDir(), "x.duckdb")
+	conn, err := NewConn("duckdb://"+path, append([]string{"instance=" + path}, props...)...)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func TestDuckDbConnTransaction(t *testing.T) {
+	conn := newDuckTxConn(t)
+	ctx := context.Background()
+
+	_, err := conn.Exec("create table main.t (id int); insert into main.t values (1), (2)")
+	require.NoError(t, err)
+
+	// rollback keeps the old rows
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("insert into main.t values (3)")
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, duckTxCount(t, conn, "main.t"))
+	require.NoError(t, conn.Rollback())
+	assert.EqualValues(t, 2, duckTxCount(t, conn, "main.t"))
+
+	// drop, create and insert commit together
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("drop table main.t; create table main.t (id int, v varchar); insert into main.t values (7, 'a'), (8, 'b'), (9, 'c')")
+	require.NoError(t, err)
+	require.NoError(t, conn.Commit())
+	require.NoError(t, conn.Rollback(), "a rollback after the commit does nothing")
+	assert.EqualValues(t, 3, duckTxCount(t, conn, "main.t"))
+
+	// a statement after the commit runs in auto-commit mode
+	_, err = conn.Exec("insert into main.t values (10, 'd')")
+	require.NoError(t, err)
+	require.NoError(t, conn.Rollback())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+
+	// the process ends in the transaction: commit fails, nothing is kept
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("delete from main.t")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	err = conn.Commit()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "process ended before the commit")
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+	require.NoError(t, conn.Rollback())
+
+	// a second connection object on the same session joins the transaction
+	// and does not end it
+	dc := conn.(*DuckDbConn)
+	require.NoError(t, dc.BeginContext(ctx))
+	otherConn, err := NewConn("duckdb://"+dc.GetProp("instance"), "instance="+dc.GetProp("instance"))
+	require.NoError(t, err)
+	other := otherConn.(*DuckDbConn)
+	other.duck = dc.duck // as USE_POOL does
+	require.NoError(t, other.BeginContext(ctx))
+	assert.Zero(t, other.txID)
+	_, err = conn.Exec("delete from main.t")
+	require.NoError(t, err)
+	require.NoError(t, other.Commit())
+	require.NoError(t, dc.Rollback())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+}
+
+// TestDuckDbConnTransactionAbortedRollback checks that a rollback clears an
+// aborted transaction, and that a commit of it fails (SLING-779).
+func TestDuckDbConnTransactionAbortedRollback(t *testing.T) {
+	conn := newDuckTxConn(t)
+	dc := conn.(*DuckDbConn)
+	ctx := context.Background()
+
+	_, err := conn.Exec("create table main.t (id int check (id < 5)); insert into main.t values (1)")
+	require.NoError(t, err)
+
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("insert into main.t values (2)")
+	require.NoError(t, err)
+	_, err = conn.Exec("insert into main.t values (9)")
+	require.Error(t, err)
+	_, err = conn.Query("select 1 as a")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Current transaction is aborted")
+
+	require.NoError(t, conn.Rollback())
+	assert.Zero(t, dc.txID)
+	data, err := conn.Query("select 1 as a")
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, cast.ToInt64(data.Rows[0][0]))
+	assert.EqualValues(t, 1, duckTxCount(t, conn, "main.t"))
+
+	// DuckDB rolls back an aborted transaction on COMMIT without an error
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("insert into main.t values (3)")
+	require.NoError(t, err)
+	_, err = conn.Exec("insert into main.t values (9)")
+	require.Error(t, err)
+	err = conn.Commit()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Current transaction is aborted")
+	assert.Zero(t, dc.txID)
+	assert.EqualValues(t, 1, duckTxCount(t, conn, "main.t"))
+}
+
+// TestDuckDbConnTransactionImportFails loads a dataflow in parts. Without a
+// transaction a failure leaves the parts before it in the table. In a
+// transaction the rollback keeps the old rows only (SLING-779).
+func TestDuckDbConnTransactionImportFails(t *testing.T) {
+	defer func(v int64) { iop.DuckDbArrowImportMaxBytes = v }(iop.DuckDbArrowImportMaxBytes)
+	iop.DuckDbArrowImportMaxBytes = 256 << 10
+
+	const rows, failAt = 200000, 150000
+	makeDf := func(t *testing.T, sourceFails bool) *iop.Dataflow {
+		columns := iop.NewColumnsFromFields("id", "name")
+		columns[0].Type = iop.BigIntType
+		columns[1].Type = iop.StringType
+		i := 0
+		ds := iop.NewDatastreamIt(context.Background(), columns, func(it *iop.Iterator) bool {
+			if i == failAt && sourceFails {
+				it.Context.CaptureErr(g.Error("boom after %d rows", i))
+				return false
+			} else if i >= rows {
+				return false
+			}
+			i++
+			name := any("name-" + cast.ToString(i))
+			if i == failAt && !sourceFails {
+				name = nil // fails the not null column
+			}
+			it.Row = []any{int64(i), name}
+			return true
+		})
+		require.NoError(t, ds.Start())
+		df, err := iop.MakeDataFlow(ds)
+		require.NoError(t, err)
+		return df
+	}
+
+	for _, method := range []string{iop.DuckDbCopyArrowFile, iop.DuckDbCopyArrowHttp} {
+		for _, sourceFails := range []bool{true, false} {
+			name := g.F("method=%s/source_fails=%t", method, sourceFails)
+			t.Run(name, func(t *testing.T) {
+				conn := newDuckTxConn(t, "copy_method="+method)
+				ctx := context.Background()
+
+				_, err := conn.Exec("create table main.t (id bigint, name varchar not null); insert into main.t values (-1, 'old'), (-2, 'old')")
+				require.NoError(t, err)
+
+				// without a transaction, the parts before the failure stay
+				_, err = conn.BulkImportFlow("main.t", makeDf(t, sourceFails))
+				require.Error(t, err)
+				partial := duckTxCount(t, conn, "main.t") - 2
+				assert.Greater(t, partial, int64(0), "parts before the failure are loaded")
+				_, err = conn.Exec("delete from main.t where id > 0")
+				require.NoError(t, err)
+
+				require.NoError(t, conn.BeginContext(ctx))
+				_, err = conn.BulkImportFlow("main.t", makeDf(t, sourceFails))
+				require.Error(t, err)
+				require.NoError(t, conn.Rollback())
+
+				data, err := conn.Query("select count(*) as cnt, max(name) as v from main.t")
+				require.NoError(t, err)
+				assert.EqualValues(t, 2, cast.ToInt64(data.Rows[0][0]))
+				assert.Equal(t, "old", cast.ToString(data.Rows[0][1]))
+			})
+		}
+	}
+}
+
+// TestDuckLakeConnTransaction checks that a full-refresh shape (drop, create,
+// insert) in one transaction makes one DuckLake snapshot, and that a
+// rollback makes none (SLING-779).
+func TestDuckLakeConnTransaction(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "meta.ducklake"),
+		"data_path="+filepath.Join(dir, "data")+"/",
+	)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+	ctx := context.Background()
+
+	snapshots := func() int64 {
+		return duckTxCount(t, conn, "ducklake_snapshots('ducklake')")
+	}
+
+	_, err = conn.Exec("create table main.t (id int); insert into main.t values (1), (2)")
+	require.NoError(t, err)
+
+	before := snapshots()
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("drop table main.t")
+	require.NoError(t, err)
+	table, err := ParseTableName("main.t", conn.GetType())
+	require.NoError(t, err)
+	exists, err := conn.TableExists(table)
+	require.NoError(t, err)
+	assert.False(t, exists, "the columns query sees the drop of the transaction")
+	_, err = conn.Exec("create table main.t (id int, v varchar); insert into main.t values (7, 'a'), (8, 'b'), (9, 'c')")
+	require.NoError(t, err)
+	columns, err := conn.GetColumns("main.t")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"id", "v"}, columns.Names())
+	_, err = conn.Exec("insert into main.t values (10, 'd')")
+	require.NoError(t, err)
+	require.NoError(t, conn.Commit())
+	assert.EqualValues(t, before+1, snapshots())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+
+	before = snapshots()
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("drop table main.t; create table main.t (id int); insert into main.t values (1)")
+	require.NoError(t, err)
+	require.NoError(t, conn.Rollback())
+	assert.EqualValues(t, before, snapshots())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+}
+
 func TestSQLServerOrderByOffset(t *testing.T) {
 	cases := []struct {
 		name     string

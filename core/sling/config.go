@@ -1168,6 +1168,7 @@ func (cfg *Config) FormatTargetObjectName() (err error) {
 		if tgtOpts := cfg.Target.Options; tgtOpts != nil {
 			tgtOpts.TableTmp = strings.TrimSpace(g.Rm(tgtOpts.TableTmp, m))
 			if tgtOpts.TableTmp != "" {
+				cfg.Target.TmpTableSet = true
 				tableTmp, err := database.ParseTableName(tgtOpts.TableTmp, dbType)
 				if err != nil {
 					return g.Error(err, "could not parse temp table name")
@@ -1803,6 +1804,45 @@ func (cfg *Config) icebergNeedsMerge(tgtConn database.Connection) bool {
 	return cfg.Mode == IncrementalMode && len(cfg.Source.PrimaryKey()) > 0
 }
 
+// duckSidecarTarget reports whether the target is a DuckDB, DuckLake or
+// MotherDuck connection that runs on the CLI sidecar (not ADBC, not Quack).
+func (cfg *Config) duckSidecarTarget(tgtConn database.Connection) bool {
+	return g.In(tgtConn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck) &&
+		!tgtConn.UseADBC() &&
+		!strings.HasPrefix(cast.ToString(cfg.TgtConn.Data["instance"]), "quack:")
+}
+
+// duckDirectLoad reports whether the stream loads into the final table in
+// one sidecar transaction, without a temp table. Merge modes, chunks,
+// pre_merge hooks and a user table_tmp keep the temp table, and so does
+// direct_insert: false (option or SLING_DIRECT_INSERT).
+func (cfg *Config) duckDirectLoad(tgtConn database.Connection) bool {
+	if !cfg.duckSidecarTarget(tgtConn) {
+		return false
+	}
+
+	switch cfg.Mode {
+	case FullRefreshMode, TruncateMode, SnapshotMode:
+	case IncrementalMode:
+		if len(cfg.Source.PrimaryKey()) > 0 {
+			return false
+		}
+	default:
+		return false
+	}
+
+	if cfg.WithChunking() || cfg.Target.TmpTableSet {
+		return false
+	} else if opts := cfg.Target.Options; opts != nil && opts.DirectInsert != nil {
+		return false
+	} else if val := os.Getenv("SLING_DIRECT_INSERT"); val != "" && !cast.ToBool(val) {
+		return false
+	} else if rs := cfg.ReplicationStream; rs != nil && len(rs.Hooks.PreMerge) > 0 {
+		return false
+	}
+	return true
+}
+
 // CDCSlotLevel returns the effective slot level after applying defaults
 func (cfg *Config) CDCSlotLevel() database.CDCSlotLevel {
 	supported := cfg.SrcConn.Type.IsPostgresLike() || cfg.SrcConn.Type.IsMySQLLike()
@@ -1920,6 +1960,7 @@ type Target struct {
 	Data map[string]any `json:"-" yaml:"-"`
 
 	TmpTableCreated bool        `json:"-" yaml:"-"`
+	TmpTableSet     bool        `json:"-" yaml:"-"` // the user gave table_tmp
 	columns         iop.Columns `json:"-" yaml:"-"`
 }
 

@@ -220,6 +220,9 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 	// point to different template if is a temp table
 	if name == "columns" && strings.HasSuffix(tableName, "_sling_duckdb_tmp") {
 		name = "columns_temp"
+	} else if name == "columns" && conn.duck.InTx() {
+		// the ducklake metadata tables do not show the changes of an open transaction
+		name = "columns_tx"
 	}
 
 	template, ok := templateMap[name]
@@ -293,6 +296,22 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 	}
 
 	return
+}
+
+// TableExists uses the columns query of SubmitTemplate in an open
+// transaction, so that it sees a table that the transaction dropped or made.
+func (conn *DuckLakeConn) TableExists(table Table) (exists bool, err error) {
+	if !conn.duck.InTx() {
+		return conn.BaseConn.TableExists(table)
+	}
+	colData, err := conn.SubmitTemplate(
+		"single", conn.Template().Metadata, "columns",
+		g.M("schema", table.Schema, "table", table.Name, "database", table.Database),
+	)
+	if err != nil {
+		return false, g.Error(err, "could not check table existence: "+table.FullName())
+	}
+	return len(colData.Rows) > 0, nil
 }
 
 // isView returns true if the named object of the schema is a view

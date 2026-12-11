@@ -92,6 +92,8 @@ type DuckDb struct {
 	query       *duckDbQuery // only one active query at a time
 	version     int
 	stderrTail  duckDbStderrTail
+	session     int // counts the sidecar processes: a new process has no open transaction
+	txSession   int // the session of the open transaction, 0 when none
 
 	arrowOnce    sync.Once
 	arrowLoadErr error // the CLI session could not load the arrow extension
@@ -868,6 +870,8 @@ func (duck *DuckDb) openOnce(timeOut ...int) (err error) {
 	duck.Proc.SysProcAttr = duckDbSysProcAttr()
 	duck.stderrTail.reset()
 	duck.initialized = false // a new session loads extensions and secrets again
+	duck.session++
+	duck.txSession = 0
 	args := duck.cliArgs()
 	duck.Proc.Env = g.KVArrToMap(os.Environ()...)
 
@@ -1023,6 +1027,77 @@ func (duck *DuckDb) ExecMultiContext(ctx context.Context, sqls ...string) (resul
 		}
 	}
 	return total, nil
+}
+
+// BeginTx opens a transaction in the session and returns its id. It returns
+// 0 when the session already has an open transaction: the caller then works
+// in that transaction and does not end it.
+func (duck *DuckDb) BeginTx(ctx context.Context) (txID int, err error) {
+	if duck.txSession != 0 {
+		return 0, nil
+	}
+	if _, err = duck.ExecContext(ctx, "begin transaction"); err != nil {
+		return 0, g.Error(err, "could not begin duckdb transaction")
+	}
+	duck.txSession = duck.session
+	return duck.txSession, nil
+}
+
+// InTx reports whether the session has an open transaction.
+func (duck *DuckDb) InTx() bool {
+	return duck.txSession != 0
+}
+
+// CommitTx commits the transaction txID. DuckDB rolls back an aborted
+// transaction on COMMIT without an error, so a probe checks the state first.
+func (duck *DuckDb) CommitTx(ctx context.Context, txID int) (err error) {
+	if txID == 0 {
+		return nil
+	} else if txID != duck.txSession || !cast.ToBool(duck.GetProp("connected")) {
+		if txID == duck.txSession {
+			duck.txSession = 0
+		}
+		return g.Error("could not commit duckdb transaction: the duckdb process ended before the commit")
+	}
+	duck.txSession = 0
+
+	if _, err = duck.ExecContext(ctx, "select 1"+env.NoDebugKey); err == nil {
+		_, err = duck.ExecContext(ctx, "commit")
+	}
+	if err != nil {
+		g.LogError(duck.rollback(ctx))
+		return g.Error(err, "could not commit duckdb transaction")
+	}
+	return nil
+}
+
+// RollbackTx rolls back the transaction txID. It does nothing after the
+// commit, or when the process ended (that also ended the transaction).
+func (duck *DuckDb) RollbackTx(ctx context.Context, txID int) error {
+	if txID == 0 || txID != duck.txSession {
+		return nil
+	}
+	duck.txSession = 0
+	if !cast.ToBool(duck.GetProp("connected")) {
+		return nil
+	}
+	return duck.rollback(ctx)
+}
+
+func (duck *DuckDb) rollback(ctx context.Context) error {
+	_, err := duck.ExecContext(ctx, "rollback")
+	if err == nil || strings.Contains(err.Error(), "no transaction is active") {
+		return nil
+	} else if !strings.Contains(err.Error(), "Current transaction is aborted") {
+		return g.Error(err, "could not roll back duckdb transaction")
+	}
+
+	// in an aborted transaction the start marker of the query fails, but the
+	// ROLLBACK after it runs. Check that the session works again.
+	if _, err = duck.ExecContext(ctx, "select 1"+env.NoDebugKey); err != nil {
+		return g.Error(err, "could not roll back duckdb transaction")
+	}
+	return nil
 }
 
 type duckDbResult struct {

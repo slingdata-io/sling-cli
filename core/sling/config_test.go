@@ -12,6 +12,7 @@ import (
 	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/slingdata-io/sling-cli/core/dbio/connection"
+	"github.com/slingdata-io/sling-cli/core/dbio/database"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
@@ -363,4 +364,117 @@ func TestCheckIncrementalFileUpdateKey(t *testing.T) {
 	assert.ErrorContains(t, newTask("id").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
 	assert.ErrorContains(t, newTask("name").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
 	assert.ErrorContains(t, newTask("missing").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
+}
+
+// TestDuckDirectLoad checks when a DuckDB-family stream loads into the final
+// table in one transaction, without a temp table (SLING-779).
+func TestDuckDirectLoad(t *testing.T) {
+	dir := t.TempDir()
+	newConn := func(url string, props ...string) database.Connection {
+		conn, err := database.NewConn(url, props...)
+		assert.NoError(t, err)
+		return conn
+	}
+	duckConn := newConn("duckdb://" + filepath.Join(dir, "x.duckdb"))
+	conns := map[string]database.Connection{
+		"duckdb":     duckConn,
+		"ducklake":   newConn("ducklake://", "catalog_conn_string="+filepath.Join(dir, "m.ducklake")),
+		"motherduck": newConn("motherduck://my_db", "motherduck_token=x"),
+		"lancedb":    newConn("lancedb://", "path="+dir),
+		"postgres":   newConn("postgres://u:p@localhost:5432/db"),
+		"adbc":       newConn("duckdb://"+filepath.Join(dir, "y.duckdb"), "use_adbc=true"),
+	}
+	assert.Equal(t, dbio.TypeDbDuckLake, conns["ducklake"].GetType())
+	assert.Equal(t, dbio.TypeDbMotherDuck, conns["motherduck"].GetType())
+	assert.Equal(t, dbio.TypeDbLanceDB, conns["lancedb"].GetType())
+
+	type tcase struct {
+		name   string
+		conn   string
+		mode   Mode
+		pk     bool
+		setup  func(cfg *Config)
+		env    string // SLING_DIRECT_INSERT
+		direct bool
+	}
+	cases := []tcase{
+		{name: "duckdb full-refresh", conn: "duckdb", mode: FullRefreshMode, direct: true},
+		{name: "duckdb truncate", conn: "duckdb", mode: TruncateMode, direct: true},
+		{name: "duckdb snapshot", conn: "duckdb", mode: SnapshotMode, direct: true},
+		{name: "duckdb incremental", conn: "duckdb", mode: IncrementalMode, direct: true},
+		{name: "duckdb incremental pk", conn: "duckdb", mode: IncrementalMode, pk: true},
+		{name: "duckdb backfill", conn: "duckdb", mode: BackfillMode},
+		{name: "duckdb change-capture", conn: "duckdb", mode: ChangeCaptureMode},
+		{name: "duckdb definition-only", conn: "duckdb", mode: DefinitionOnlyMode},
+		{name: "ducklake full-refresh", conn: "ducklake", mode: FullRefreshMode, direct: true},
+		{name: "ducklake incremental", conn: "ducklake", mode: IncrementalMode, direct: true},
+		{name: "ducklake incremental pk", conn: "ducklake", mode: IncrementalMode, pk: true},
+		{name: "motherduck truncate", conn: "motherduck", mode: TruncateMode, direct: true},
+		{name: "lancedb full-refresh", conn: "lancedb", mode: FullRefreshMode},
+		{name: "postgres full-refresh", conn: "postgres", mode: FullRefreshMode},
+		{name: "adbc full-refresh", conn: "adbc", mode: FullRefreshMode},
+		{name: "quack full-refresh", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.TgtConn.Data["instance"] = "quack:localhost:9494"
+		}},
+		{name: "chunk size", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Source.Options.ChunkSize = g.String("1d")
+		}},
+		{name: "chunk count", conn: "duckdb", mode: IncrementalMode, setup: func(cfg *Config) {
+			cfg.Source.Options.ChunkCount = g.Int(4)
+		}},
+		{name: "direct_insert true", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Target.Options.DirectInsert = g.Bool(true) // goes direct through IsDirectInsert
+		}},
+		{name: "direct_insert false", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Target.Options.DirectInsert = g.Bool(false)
+		}},
+		{name: "SLING_DIRECT_INSERT false", conn: "duckdb", mode: FullRefreshMode, env: "false"},
+		{name: "SLING_DIRECT_INSERT true", conn: "duckdb", mode: FullRefreshMode, env: "true", direct: true},
+		{name: "pre_merge hook", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.ReplicationStream = &ReplicationStreamConfig{Hooks: HookMap{PreMerge: []any{g.M("type", "log")}}}
+		}},
+		{name: "post_merge hook", conn: "duckdb", mode: FullRefreshMode, direct: true, setup: func(cfg *Config) {
+			cfg.ReplicationStream = &ReplicationStreamConfig{Hooks: HookMap{PostMerge: []any{g.M("type", "log")}}}
+		}},
+		{name: "user table_tmp", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Target.Options.TableTmp = "main.my_tmp"
+		}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("SLING_DIRECT_INSERT", c.env)
+			cfg := &Config{
+				Mode:   c.mode,
+				Source: Source{Conn: "SRC", Stream: "main.src", Options: &SourceOptions{}},
+				Target: Target{Conn: "TGT", Object: "main.t", Options: &TargetOptions{}},
+			}
+			cfg.SrcConn.Type = dbio.TypeDbDuckDb
+			cfg.TgtConn.Type = conns[c.conn].GetType()
+			cfg.TgtConn.Data = g.M()
+			if c.pk {
+				cfg.Source.PrimaryKeyI = []string{"id"}
+			}
+			if c.setup != nil {
+				c.setup(cfg)
+			}
+			cfg.initEvaluator()
+			assert.NoError(t, cfg.FormatTargetObjectName())
+			assert.Equal(t, c.direct, cfg.duckDirectLoad(conns[c.conn]))
+		})
+	}
+
+	// the default temp table name does not count as a user table_tmp
+	cfg := &Config{
+		Mode:   FullRefreshMode,
+		Source: Source{Conn: "SRC", Stream: "main.src", Options: &SourceOptions{}},
+		Target: Target{Conn: "TGT", Object: "main.t", Options: &TargetOptions{}},
+	}
+	cfg.TgtConn.Type = dbio.TypeDbDuckDb
+	cfg.TgtConn.Data = g.M()
+	cfg.initEvaluator()
+	assert.NoError(t, cfg.FormatTargetObjectName())
+	assert.Contains(t, cfg.Target.Options.TableTmp, "_sling_duckdb_tmp")
+	assert.False(t, cfg.Target.TmpTableSet)
+	assert.True(t, cfg.duckDirectLoad(duckConn))
 }

@@ -30,6 +30,8 @@ type DuckDbConn struct {
 	extensions []string // from the 'extensions' property
 
 	isInteractive bool
+
+	txID int // the sidecar transaction that this connection opened, 0 when none
 }
 
 var DuckDbUseTempFile = false
@@ -292,6 +294,47 @@ func (conn *DuckDbConn) Connect(timeOut ...int) (err error) {
 	return nil
 }
 
+// sidecarTx reports whether transactions run in the CLI sidecar session.
+// ADBC, Quack and LanceDB keep the BaseConn behavior.
+func (conn *DuckDbConn) sidecarTx() bool {
+	return !conn.useADBC() && !conn.isQuack() && conn.GetType() != dbio.TypeDbLanceDB
+}
+
+// BeginContext opens a transaction in the sidecar session. The options are
+// ignored: DuckDB has one isolation level. When the session already has an
+// open transaction (a shared session), the statements run in it.
+func (conn *DuckDbConn) BeginContext(ctx context.Context, options ...*sql.TxOptions) (err error) {
+	if !conn.sidecarTx() {
+		return conn.BaseConn.BeginContext(ctx, options...)
+	}
+	if err = reconnectIfClosed(conn); err != nil {
+		return g.Error(err, "could not reconnect")
+	}
+	conn.txID, err = conn.duck.BeginTx(ctx)
+	return err
+}
+
+// Commit commits the sidecar transaction of this connection.
+func (conn *DuckDbConn) Commit() error {
+	if conn.txID == 0 {
+		return conn.BaseConn.Commit()
+	}
+	txID := conn.txID
+	conn.txID = 0
+	return conn.duck.CommitTx(conn.Context().Ctx, txID)
+}
+
+// Rollback rolls back the sidecar transaction of this connection. It does
+// nothing after Commit.
+func (conn *DuckDbConn) Rollback() error {
+	if conn.txID == 0 {
+		return conn.BaseConn.Rollback()
+	}
+	txID := conn.txID
+	conn.txID = 0
+	return conn.duck.RollbackTx(conn.Context().Ctx, txID)
+}
+
 // ExecContext runs a sql query with context, returns `error`
 func (conn *DuckDbConn) ExecMultiContext(ctx context.Context, sqls ...string) (result sql.Result, err error) {
 	// connect first, so that session SQL (e.g. DuckLake ATTACH / USE) is set
@@ -365,7 +408,8 @@ func (conn *DuckDbConn) InsertStream(tableFName string, ds *iop.Datastream) (cou
 
 // generateImportSelectExprs returns the select list for an import insert.
 // A geometry column that the table stores as native geometry is parsed from
-// its hex WKB csv encoding. It returns "*" when no column needs parsing.
+// its hex WKB csv encoding. A non-geometry table column gets plain hex WKB.
+// It returns "*" when the stream has no geometry column.
 func (conn *DuckDbConn) generateImportSelectExprs(table *Table, columns iop.Columns) (string, error) {
 	hasGeometry := false
 	for _, col := range columns {
@@ -395,22 +439,22 @@ func (conn *DuckDbConn) generateImportSelectExprs(table *Table, columns iop.Colu
 
 	nativeGeometry := map[string]bool{} // lower name -> table column is geometry
 	for _, col := range tgtColumns {
-		if col.Type.IsGeometry() {
-			nativeGeometry[strings.ToLower(col.Name)] = true
-		}
-	}
-	if len(nativeGeometry) == 0 {
-		return "*", nil
+		nativeGeometry[strings.ToLower(col.Name)] = col.Type.IsGeometry()
 	}
 
 	exprs := make([]string, len(columns))
 	for i, col := range columns {
 		qName := dbio.TypeDbDuckDb.Quote(col.Name)
-		if col.Type.IsGeometry() && nativeGeometry[strings.ToLower(col.Name)] {
+		native, exists := nativeGeometry[strings.ToLower(col.Name)]
+		switch {
+		case !col.Type.IsGeometry() || !exists:
+			exprs[i] = qName
+		case native:
 			// try() makes malformed hex a null instead of failing the insert
 			exprs[i] = g.F("try(st_geomfromwkb(unhex(%s))) as %s", qName, qName)
-		} else {
-			exprs[i] = qName
+		default:
+			// plain hex WKB (no EWKB SRID), as CastColumnForSelect from a temp table
+			exprs[i] = g.F("hex(st_aswkb(try(st_geomfromwkb(unhex(%s))))) as %s", qName, qName)
 		}
 	}
 	return strings.Join(exprs, ", "), nil
@@ -550,7 +594,8 @@ func (conn *DuckDbConn) importViaStream(tableFName string, df *iop.Dataflow, for
 		}
 	}
 
-	return df.Count(), nil
+	// a failed source ends the stream early, so the caller must not commit
+	return df.Count(), df.Err()
 }
 
 // importConfig gives the stream config of an import in format. Each part of

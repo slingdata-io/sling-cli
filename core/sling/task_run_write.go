@@ -266,6 +266,10 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 
 	// set direct insert mode
 	directInsert := cfg.Target.Options.IsDirectInsert()
+	if !directInsert && cfg.duckDirectLoad(tgtConn) {
+		directInsert = true
+		g.Debug("loading %s directly in one transaction (no temp table)", cfg.Target.Object)
+	}
 
 	// write directly to the final table (no temp table)
 	if directInsert || writeDirectly {
@@ -646,9 +650,15 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 		return 0, err
 	}
 
+	// The DuckDB family loads in one sidecar transaction: prepareFinal creates
+	// the table in it, so a rollback leaves no new table.
+	duckTx := cfg.duckSidecarTarget(tgtConn)
+
 	// Create final table
-	if _, err := createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
-		return 0, err
+	if !duckTx {
+		if _, err := createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
+			return 0, err
+		}
 	}
 
 	df.Columns = sampleData.Columns
@@ -667,6 +677,14 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 	if err = prepareFinal(t, cfg, tgtConn, targetTable, df); err != nil {
 		err = g.Error(err, "error preparing final table")
 		return 0, err
+	}
+
+	// an append cannot compare the stream count with the table count
+	countBefore := int64(-1)
+	if duckTx && g.In(cfg.Mode, IncrementalMode, SnapshotMode) {
+		if countBefore, err = tgtConn.GetCount(targetTable.FullName()); err != nil {
+			return 0, g.Error(err, "could not get count from final table %s", targetTable.FullName())
+		}
 	}
 
 	if err := t.checkTableDDLColumns(cfg, tgtConn, targetTable, df.Columns); err != nil {
@@ -700,6 +718,31 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 		tgtConn.Rollback()
 		err = g.Error(err, "could not insert into "+targetTable.FullName())
 		return 0, err
+	}
+
+	if duckTx {
+		if err = df.Err(); err != nil {
+			return 0, g.Error(err, "could not insert into "+targetTable.FullName())
+		}
+
+		// as the temp table path: no data leaves the final table as it was
+		if cnt == 0 && !cast.ToBool(os.Getenv("SLING_ALLOW_EMPTY_TABLES")) && !cast.ToBool(os.Getenv("SLING_ALLOW_EMPTY")) {
+			if err = tgtConn.Rollback(); err != nil {
+				return 0, g.Error(err, "could not roll back the load of "+targetTable.FullName())
+			}
+			g.Warn("no data or records found in stream. Nothing to do. To allow Sling to create empty tables, set SLING_ALLOW_EMPTY=TRUE")
+			return 0, nil
+		}
+
+		if countBefore >= 0 {
+			countAfter, err := tgtConn.GetCount(targetTable.FullName())
+			if err != nil {
+				return 0, g.Error(err, "could not get count from final table %s", targetTable.FullName())
+			} else if countAfter >= 0 && cast.ToUint64(countAfter-countBefore) != cnt {
+				err = g.Error("post-load row count check returned a mismatch on table %s: inserted (%d) != stream count (%d). Aborting", targetTable.FullName(), countAfter-countBefore, cnt)
+				return 0, err
+			}
+		}
 	}
 
 	// Sync columns and stats from stream processors (needed for incremental state)

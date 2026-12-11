@@ -162,6 +162,15 @@ metadata:
       and table_name = '{table}'
     order by ordinal_position
 
+  # in an open transaction (the metadata tables show committed changes only)
+  columns_tx: |
+    select column_name, data_type, coalesce(numeric_precision, character_maximum_length) as precision, numeric_scale as scale
+    from information_schema.columns
+    where table_catalog = current_database()
+      and table_schema = '{schema}'
+      and table_name = '{table}'
+    order by ordinal_position
+
   primary_keys: |
     select '{table}.key' as pk_name,
            constraint_index as position,
