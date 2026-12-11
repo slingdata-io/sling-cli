@@ -148,19 +148,10 @@ func (b *Batch) Close() {
 // When the iteration ends, the batch drops the tail and Previous. Read the batch once.
 func (b *Batch) Rows() iter.Seq[[]any] {
 	return func(yield func([]any) bool) {
-		defer func() {
-			b.mu.Lock()
-			b.tail, b.Previous = nil, nil
-			b.mu.Unlock()
-		}()
+		defer b.release()
 		send := func(rows [][]any) bool {
 			for i, row := range rows {
-				for _, f := range b.transforms {
-					row = f(row)
-				}
-				for len(row) < len(b.Columns) {
-					row = append(row, nil)
-				}
+				row = b.shapeRow(row)
 				rows[i] = row
 				atomic.AddUint64(&b.ds.Count, 1)
 				if !yield(row) {
@@ -177,6 +168,49 @@ func (b *Batch) Rows() iter.Seq[[]any] {
 		}
 		send(b.tail) // Close sets the tail before it closes chunks
 	}
+}
+
+// Chunks gives the rows of the batch in the chunks that the producer sent, with
+// the batch transforms. The consumer owns each chunk. Do not mix with Rows.
+func (b *Batch) Chunks() iter.Seq[[][]any] {
+	return func(yield func([][]any) bool) {
+		defer b.release()
+		send := func(rows [][]any) bool {
+			if len(rows) == 0 {
+				return true
+			}
+			for i, row := range rows {
+				rows[i] = b.shapeRow(row)
+			}
+			atomic.AddUint64(&b.ds.Count, uint64(len(rows)))
+			return yield(rows)
+		}
+
+		for chunk := range b.chunks {
+			if !send(chunk) {
+				return
+			}
+		}
+		send(b.tail)
+	}
+}
+
+// shapeRow applies the batch transforms and pads the row to the batch columns.
+func (b *Batch) shapeRow(row []any) []any {
+	for _, f := range b.transforms {
+		row = f(row)
+	}
+	for len(row) < len(b.Columns) {
+		row = append(row, nil)
+	}
+	return row
+}
+
+// release drops the tail and Previous after the consumer read the batch.
+func (b *Batch) release() {
+	b.mu.Lock()
+	b.tail, b.Previous = nil, nil
+	b.mu.Unlock()
 }
 
 func (b *Batch) Closed() bool {

@@ -254,6 +254,113 @@ func TestDatastreamMergeDataflowNoRelayBytes(t *testing.T) {
 	assert.Equal(t, want, inBytes)
 }
 
+// relayDataflow makes a dataflow of started source streams of n rows each. The
+// row values are "<name>-<i>", "v", and "x<i>" for each extra column. It feeds
+// the streams like PushStreamChan does, and merges the columns of each stream
+// into the dataflow while the relay runs. It does not add columns to a stream
+// that runs: that is a race in PushStreamChan, outside of MergeDataflow.
+func relayDataflow(t testing.TB, n int, names []string, cols []Columns) *Dataflow {
+	var sources []*Datastream
+	for k, name := range names {
+		i := 0
+		ds := NewDatastreamIt(context.Background(), cols[k], func(it *Iterator) bool {
+			if i >= n {
+				return false
+			}
+			i++
+			row := []any{fmt.Sprintf("%s-%d", name, i), "v"}
+			for len(row) < len(cols[k]) {
+				row = append(row, fmt.Sprintf("x%d", i))
+			}
+			it.Row = row
+			return true
+		})
+		ds.Inferred = true
+		require.NoError(t, ds.Start())
+		sources = append(sources, ds)
+	}
+
+	df := NewDataflow()
+	df.mux.Lock()
+	df.Columns = sources[0].Columns.Clone()
+	df.mux.Unlock()
+	df.SetReady()
+	go func() {
+		defer close(df.StreamCh)
+		for k, ds := range sources {
+			if k > 0 {
+				df.MergeColumns(ds.Columns.Clone(), false)
+			}
+			df.StreamCh <- ds
+		}
+	}()
+	return df
+}
+
+// MergeDataflow relays rows in chunks, and the relay asks dsN for new columns.
+// Three sources, the second one adds a column. Run with -race.
+func TestDatastreamMergeDataflowChunked(t *testing.T) {
+	strCol := func(name string) Column { return Column{Name: name, Type: StringType} }
+	for _, n := range []int{1, 255, 256, 257, 10000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			df := relayDataflow(t, n, []string{"a", "b", "c"}, []Columns{
+				NewColumns(strCol("id"), strCol("name")),
+				NewColumns(strCol("id"), strCol("name"), strCol("extra")),
+				NewColumns(strCol("id"), strCol("name")),
+			})
+			dsN := MergeDataflow(df)
+
+			var rows [][]any
+			for row := range dsN.Rows() {
+				rows = append(rows, row)
+			}
+			require.NoError(t, df.Err())
+			require.NoError(t, dsN.Err())
+			require.Len(t, rows, 3*n)
+			require.Len(t, dsN.Columns, 3)
+
+			for k, name := range []string{"a", "b", "c"} {
+				for i := 1; i <= n; i++ {
+					row := rows[k*n+i-1]
+					for len(row) < 3 {
+						row = append(row, nil) // dsN pads with the batch columns
+					}
+					var extra any
+					if name == "b" {
+						extra = fmt.Sprintf("x%d", i)
+					}
+					require.Equal(t, []any{fmt.Sprintf("%s-%d", name, i), "v", extra}, row)
+				}
+			}
+			assert.Zero(t, dsN.Bytes.Load())
+		})
+	}
+}
+
+// Two sources, the second one adds a column. Each dsN batch has rows of its own width.
+func TestDatastreamMergeDataflowColumnAdd(t *testing.T) {
+	strCol := func(name string) Column { return Column{Name: name, Type: StringType} }
+	const n = 5000
+	for range 20 {
+		df := relayDataflow(t, n, []string{"a", "b"}, []Columns{
+			NewColumns(strCol("id"), strCol("name")),
+			NewColumns(strCol("id"), strCol("name"), strCol("extra")),
+		})
+		dsN := MergeDataflow(df)
+
+		cnt := 0
+		for batch := range dsN.BatchChan {
+			cols := len(batch.Columns)
+			for row := range batch.Rows() {
+				require.Len(t, row, cols)
+				cnt++
+			}
+		}
+		require.NoError(t, df.Err())
+		require.Equal(t, 2*n, cnt)
+	}
+}
+
 // TestDataflowBufferAfterClose checks that a small stream which closes before
 // the dataflow takes it still gives its buffer to the dataflow.
 func TestDataflowBufferAfterClose(t *testing.T) {
@@ -1523,6 +1630,43 @@ func TestDeepCloneConcurrentSetMetadata(t *testing.T) {
 // BenchmarkDatastreamStartRows runs rows through Start, MakeDataFlow and
 // ds.Rows, without and with a status URL. With a status URL, a reader takes
 // df.StatsSnapshot every 10 ms, like the status ticker.
+func BenchmarkDatastreamMergeDataflow(b *testing.B) {
+	const total = 300000
+	b.ReportAllocs()
+	for range b.N {
+		cols := NewColumns(Column{Name: "id", Type: BigIntType}, Column{Name: "name", Type: StringType})
+		var sources []*Datastream
+		for range 2 {
+			i := 0
+			ds := NewDatastreamIt(context.Background(), cols.Clone(), func(it *Iterator) bool {
+				if i >= total/2 {
+					return false
+				}
+				i++
+				it.Row = []any{int64(i), "abc"}
+				return true
+			})
+			ds.Inferred = true
+			if err := ds.Start(); err != nil {
+				b.Fatal(err)
+			}
+			sources = append(sources, ds)
+		}
+		df, err := MakeDataFlow(sources...)
+		if err != nil {
+			b.Fatal(err)
+		}
+		dsN := MergeDataflow(df)
+		n := 0
+		for range dsN.Rows() {
+			n++
+		}
+		if n != total {
+			b.Fatalf("got %d rows", n)
+		}
+	}
+}
+
 func BenchmarkDatastreamStartRows(b *testing.B) {
 	const total = 300000
 	run := func(b *testing.B, withStatus bool) {

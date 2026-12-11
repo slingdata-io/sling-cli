@@ -390,8 +390,11 @@ func (df *Dataflow) ChangeColumn(i int, newType ColumnType, exceptDs ...string) 
 	// wait for current batches to close
 	df.CloseCurrentBatches()
 
+	df.mux.Lock()
 	setChangedType(&df.Columns[i], newType)
-	if err := df.OnColumnChanged(df.Columns[i]); err != nil {
+	col := df.Columns[i]
+	df.mux.Unlock()
+	if err := df.OnColumnChanged(col); err != nil {
 		df.Context.CaptureErr(err)
 	} else {
 		df.incrementVersion()
@@ -913,20 +916,71 @@ func MakeDataFlow(dss ...*Datastream) (df *Dataflow, err error) {
 	return df, nil
 }
 
-// MergeDataflow merges the dataflow streams into one
+// relayChunk is one handoff from the relay goroutine of MergeDataflow to dsN.
+// Either it carries rows, or it asks dsN to add columns.
+type relayChunk struct {
+	rows     [][]any
+	endBatch bool // the source batch ended with this chunk
+
+	addCols Columns      // columns to add before the next rows
+	done    chan Columns // gets the columns of dsN after the add
+}
+
+// columnsNotIn returns a copy of the dataflow columns when cols is not similar to them.
+func (df *Dataflow) columnsNotIn(cols Columns) Columns {
+	df.mux.Lock()
+	defer df.mux.Unlock()
+	if cols.IsSimilarTo(df.Columns) {
+		return nil
+	}
+	return df.Columns.Clone()
+}
+
+// MergeDataflow merges the dataflow streams into one.
+// A goroutine relays the rows of the source streams to dsN in chunks. Only the
+// goroutine of dsN changes dsN: the relay asks for new columns and waits for
+// the answer, so rows of the old shape reach dsN first.
 func MergeDataflow(df *Dataflow) (dsN *Datastream) {
 
-	rows := MakeRowsChan()
+	chunks := make(chan relayChunk, 2)
+	stop := make(chan struct{}) // closed when dsN closes
+	var stopOnce sync.Once
+
+	var pending [][]any // consumer side: the rows of the current chunk
+	var endBatch bool
 	nextFunc := func(it *Iterator) bool {
-		for it.Row = range rows {
-			return true
+		for {
+			if len(pending) > 0 {
+				it.Row, pending[0] = pending[0], nil
+				pending = pending[1:]
+				return true
+			}
+			if endBatch {
+				endBatch = false
+				dsN.CurrentBatch.Close() // Close accepts nil
+			}
+
+			c, ok := <-chunks
+			if !ok {
+				return false
+			}
+			if c.addCols != nil {
+				dsN.AddColumns(c.addCols, false)
+				dsN.NewBatch(dsN.Columns)
+				c.done <- dsN.Columns
+				continue
+			}
+			pending, endBatch = c.rows, c.endBatch
 		}
-		return false
 	}
-	dsN = NewDatastreamIt(df.Context.Ctx, df.Columns, nextFunc)
+	df.mux.Lock()
+	cols := df.Columns // the slice is shared with dsN, as it was
+	df.mux.Unlock()
+	dsN = NewDatastreamIt(df.Context.Ctx, cols, nextFunc)
 	dsN.it.IsCasted = true
 	dsN.Inferred = true
 	dsN.bwOn = false // nobody reads the relay count
+	dsN.Defer(func() { stopOnce.Do(func() { close(stop) }) })
 
 	// set the config before dsN starts. The source streams already applied the
 	// transforms, and transforms2 holds source state, so dsN must not run them.
@@ -936,39 +990,59 @@ func MergeDataflow(df *Dataflow) (dsN *Datastream) {
 		dsN.Sp.Config.Transforms = nil
 	}
 
+	tgtCols := dsN.Columns
 	go func() {
-		defer close(rows)
+		defer close(chunks)
+
+		send := func(c relayChunk) bool {
+			select {
+			case chunks <- c:
+				return true
+			case <-stop:
+			case <-dsN.Context.Ctx.Done():
+			}
+			return false
+		}
+
 		for ds := firstDs; ds != nil; ds = <-df.StreamCh {
 			for batch := range ds.BatchChan {
-				if !dsN.Columns.IsSimilarTo(df.Columns) {
-					dsN.AddColumns(df.Columns, false)
-					dsN.NewBatch(dsN.Columns)
+				if cols := df.columnsNotIn(tgtCols); cols != nil {
+					done := make(chan Columns, 1)
+					if !send(relayChunk{addCols: cols, done: done}) {
+						return
+					}
+					select {
+					case tgtCols = <-done:
+					case <-stop:
+						return
+					case <-dsN.Context.Ctx.Done():
+						return
+					}
 				}
 
-				shaper, err := batch.Columns.MakeShaper(dsN.Columns)
+				shaper, err := batch.Columns.MakeShaper(tgtCols)
 				if err != nil {
 					dsN.Context.CaptureErr(g.Error(err, "could not MakeShaper"))
 					dsN.Close()
 					return
 				}
-				if shaper == nil {
-					shaper = &Shaper{
-						Func:       func(row []any) []any { return row },
-						SrcColumns: batch.Columns,
-						TgtColumns: dsN.Columns,
-						ColMap:     map[int]int{},
+
+				for rows := range batch.Chunks() {
+					if shaper != nil {
+						for i, row := range rows {
+							rows[i] = shaper.Func(row)
+						}
+					}
+					if !send(relayChunk{rows: rows}) {
+						return
 					}
 				}
-
-				for row := range batch.Rows() {
-					rows <- shaper.Func(row)
-				}
-				if dsN.CurrentBatch != nil {
-					dsN.CurrentBatch.Close()
+				if !send(relayChunk{endBatch: true}) {
+					return
 				}
 			}
 
-			ds.Buffer = nil // clear buffer
+			// Close clears ds.Buffer
 		}
 	}()
 
