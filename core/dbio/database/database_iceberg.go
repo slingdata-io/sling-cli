@@ -1,15 +1,21 @@
 package database
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"database/sql"
+	"errors"
+	"io"
 	"iter"
 	"maps"
+	"net/http"
 	"os"
 	"path"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -45,6 +51,80 @@ type IcebergConn struct {
 	Catalog        catalog.Catalog
 	Warehouse      string
 	duck           *iop.DuckDb
+	restTransport  *icebergRESTTransport
+}
+
+// icebergRESTFailure is the last failed HTTP call to a REST catalog
+type icebergRESTFailure struct {
+	Method string
+	Path   string
+	Status int
+	Body   string
+}
+
+func (f icebergRESTFailure) String() string {
+	body := strings.Join(strings.Fields(f.Body), " ")
+	if len(body) > 1024 {
+		body = body[:1024]
+	}
+	return g.F("HTTP %d %s %s: %s", f.Status, f.Method, f.Path, body)
+}
+
+// icebergRESTTransport records the status and body of failed REST calls.
+// iceberg-go drops them when the error body is not JSON.
+type icebergRESTTransport struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	last *icebergRESTFailure
+}
+
+func newIcebergRESTTransport(tlsConfig *tls.Config) *icebergRESTTransport {
+	return &icebergRESTTransport{
+		base: &http.Transport{Proxy: http.ProxyFromEnvironment, TLSClientConfig: tlsConfig},
+	}
+}
+
+func (t *icebergRESTTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil || resp.StatusCode < 400 {
+		return resp, err
+	}
+
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	t.mu.Lock()
+	t.last = &icebergRESTFailure{
+		Method: req.Method,
+		Path:   req.URL.Path,
+		Status: resp.StatusCode,
+		Body:   string(head),
+	}
+	t.mu.Unlock()
+
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
+	return resp, nil
+}
+
+// takeFailure returns the last failure and clears it
+func (t *icebergRESTTransport) takeFailure() *icebergRESTFailure {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	f := t.last
+	t.last = nil
+	return f
+}
+
+// restError wraps err and adds the HTTP detail of the last failed REST call
+func (conn *IcebergConn) restError(err error, format string, args ...any) error {
+	msg := g.F(format, args...)
+	if conn.restTransport != nil && errors.Is(err, rest.ErrRESTError) {
+		if f := conn.restTransport.takeFailure(); f != nil {
+			msg += " (" + f.String() + ")"
+		}
+	}
+	return g.Error(err, "%s", msg)
 }
 
 // Init initiates the object
@@ -141,10 +221,15 @@ func (conn *IcebergConn) connectREST() error {
 	}
 
 	if tlsConfig, err := conn.makeTlsConfig(); tlsConfig != nil && err == nil {
-		opts = append(opts, rest.WithTLSConfig(tlsConfig))
+		conn.restTransport = newIcebergRESTTransport(tlsConfig)
 	} else if err != nil {
 		return g.Error(err, "invalid TLS config")
 	}
+
+	if conn.restTransport == nil {
+		conn.restTransport = newIcebergRESTTransport(nil)
+	}
+	opts = append(opts, rest.WithCustomTransport(conn.restTransport))
 
 	if metaLoc := conn.GetProp("rest_metadata_location"); metaLoc != "" {
 		opts = append(opts, rest.WithMetadataLocation(metaLoc))
@@ -1108,9 +1193,12 @@ func (conn *IcebergConn) CreateTable(tableName string, cols iop.Columns, tableDD
 	// Create the table
 	conn.LogSQL(g.F("create table %s (%s)", tableName, g.Marshal(icebergSchema)))
 
+	if conn.restTransport != nil {
+		conn.restTransport.takeFailure()
+	}
 	table, err := conn.Catalog.CreateTable(conn.Context().Ctx, tableID, icebergSchema, createOpts...)
 	if err != nil {
-		return g.Error(err, "Failed to create table %s", tableName)
+		return conn.restError(err, "Failed to create table %s", tableName)
 	}
 	if table == nil {
 		return g.Error("CreateTable returned nil table for %s", tableName)
@@ -1276,10 +1364,13 @@ func (conn *IcebergConn) SwapTable(srcTable string, tgtTable string) (err error)
 		}
 	}
 
+	if conn.restTransport != nil {
+		conn.restTransport.takeFailure()
+	}
 	// Rename target table to temp
 	_, err = conn.Catalog.RenameTable(conn.Context().Ctx, tgtID, tempID)
 	if err != nil {
-		return g.Error(err, "could not rename table %s to %s", tgtTable, tempT.FullName())
+		return conn.restError(err, "could not rename table %s to %s", tgtTable, tempT.FullName())
 	}
 
 	// Rename source table to target
@@ -1287,7 +1378,7 @@ func (conn *IcebergConn) SwapTable(srcTable string, tgtTable string) (err error)
 	if err != nil {
 		// Try to rollback
 		conn.Catalog.RenameTable(conn.Context().Ctx, tempID, tgtID)
-		return g.Error(err, "could not rename table %s to %s", srcTable, tgtTable)
+		return conn.restError(err, "could not rename table %s to %s", srcTable, tgtTable)
 	}
 
 	// Rename temp table to source
@@ -1296,7 +1387,7 @@ func (conn *IcebergConn) SwapTable(srcTable string, tgtTable string) (err error)
 		// Try to rollback
 		conn.Catalog.RenameTable(conn.Context().Ctx, tgtID, srcID)
 		conn.Catalog.RenameTable(conn.Context().Ctx, tempID, tgtID)
-		return g.Error(err, "could not rename table %s to %s", tempT.FullName(), srcTable)
+		return conn.restError(err, "could not rename table %s to %s", tempT.FullName(), srcTable)
 	}
 
 	g.Debug("successfully swapped tables %s and %s", srcTable, tgtTable)
@@ -1411,9 +1502,12 @@ func (conn *IcebergConn) BulkImportStream(tableFName string, ds *iop.Datastream)
 		}
 
 		// Commit the transaction
+		if conn.restTransport != nil {
+			conn.restTransport.takeFailure()
+		}
 		newTable, err := tx.Commit(conn.Context().Ctx)
 		if err != nil {
-			return count, g.Error(err, "Failed to commit data to Iceberg table %s", tableFName)
+			return count, conn.restError(err, "Failed to commit data to Iceberg table %s", tableFName)
 		}
 
 		details := g.M("location", tbl.Location(), "batch_rows", arrowTable.NumRows())
@@ -2159,10 +2253,7 @@ func (conn *IcebergConn) mergeStreamGo(tableFName string, split icebergMergeSpli
 		return g.Error(err, "could not load table: %s", tableFName)
 	}
 
-	tbl, err = conn.ensureIdentifierFields(tbl, pkFields)
-	if err != nil {
-		return err
-	}
+	tbl = conn.ensureIdentifierFields(tbl, pkFields)
 
 	pkFieldIDs, err := conn.pkFieldIDs(tbl.Schema(), pkFields)
 	if err != nil {
@@ -2225,12 +2316,15 @@ func (conn *IcebergConn) mergeStreamGo(tableFName string, split icebergMergeSpli
 		delta.AddRows(dataFiles...)
 	}
 	if err = delta.Commit(conn.Context().Ctx); err != nil {
-		return g.Error(err, "could not commit Iceberg row delta")
+		return conn.restError(err, "could not commit Iceberg row delta")
 	}
 
+	if conn.restTransport != nil {
+		conn.restTransport.takeFailure()
+	}
 	newTable, err := tx.Commit(conn.Context().Ctx)
 	if err != nil {
-		return g.Error(err, "could not commit Iceberg merge transaction")
+		return conn.restError(err, "could not commit Iceberg merge transaction")
 	}
 
 	details := g.M("location", tbl.Location(), "engine", "go", "eq_deletes", len(eqFiles), "data_files", len(dataFiles))
@@ -2241,38 +2335,65 @@ func (conn *IcebergConn) mergeStreamGo(tableFName string, split icebergMergeSpli
 	return nil
 }
 
-func (conn *IcebergConn) ensureIdentifierFields(tbl *table.Table, pkFields []string) (*table.Table, error) {
-	if tbl == nil || len(pkFields) == 0 {
-		return tbl, nil
-	}
-	schema := tbl.Schema()
-	if len(schema.IdentifierFieldIDs) > 0 {
-		return tbl, nil
-	}
+func oneLine(err error) string {
+	return strings.Join(strings.Fields(err.Error()), " ")
+}
 
-	paths := make([][]string, 0, len(pkFields))
+// icebergIdentifierPaths returns the identifier field paths to set, or the
+// reason to skip. The spec needs identifier fields to be required, non float.
+func icebergIdentifierPaths(schema *iceberg.Schema, pkFields []string) (paths [][]string, skip string) {
+	if len(schema.IdentifierFieldIDs) > 0 {
+		return nil, "identifier fields already set"
+	}
 	for _, pk := range pkFields {
 		field, ok := schema.FindFieldByNameCaseInsensitive(pk)
 		if !ok {
-			g.Warn("iceberg identifier field %s not found in schema", pk)
-			continue
+			return nil, g.F("primary-key column %s not found", pk)
+		}
+		if !field.Required {
+			return nil, g.F("column %s is optional", pk)
+		}
+		switch field.Type.(type) {
+		case iceberg.Float32Type, iceberg.Float64Type:
+			return nil, g.F("column %s is float or double", pk)
 		}
 		paths = append(paths, []string{field.Name})
 	}
 	if len(paths) == 0 {
-		return tbl, nil
+		return nil, "no primary-key columns"
+	}
+	return paths, ""
+}
+
+// ensureIdentifierFields sets the identifier fields on a best-effort basis.
+// The merge needs only the PK field ids, so a failure never fails the run.
+func (conn *IcebergConn) ensureIdentifierFields(tbl *table.Table, pkFields []string) *table.Table {
+	if tbl == nil || len(pkFields) == 0 {
+		return tbl
+	}
+
+	paths, skip := icebergIdentifierPaths(tbl.Schema(), pkFields)
+	if skip != "" {
+		g.Debug("iceberg identifier fields not set for %s: %s", tbl.Identifier(), skip)
+		return tbl
 	}
 
 	tx := tbl.NewTransaction()
 	if err := tx.UpdateSchema(false, false).SetIdentifierField(paths).Commit(); err != nil {
-		return nil, g.Error(err, "could not set Iceberg identifier fields %v", pkFields)
+		g.Warn("could not set Iceberg identifier fields %v, merge uses equality field ids: %s", pkFields, oneLine(err))
+		return tbl
+	}
+	if conn.restTransport != nil {
+		conn.restTransport.takeFailure()
 	}
 	newTable, err := tx.Commit(conn.Context().Ctx)
 	if err != nil {
-		return nil, g.Error(err, "could not commit Iceberg identifier fields")
+		err = conn.restError(err, "could not commit Iceberg identifier fields")
+		g.Warn("could not set Iceberg identifier fields %v, merge uses equality field ids: %s", pkFields, oneLine(err))
+		return tbl
 	}
 	g.Debug("set iceberg identifier fields %v", pkFields)
-	return newTable, nil
+	return newTable
 }
 
 func (conn *IcebergConn) pkFieldIDs(schema *iceberg.Schema, pkFields []string) ([]int, error) {

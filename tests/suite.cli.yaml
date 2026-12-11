@@ -5524,3 +5524,30 @@
     - 'catalog version is 1.1, but the extension requires version 1.0'
     - 'A DuckDB 2.x made or migrated this DuckLake catalog'
     - 'old read failed 1167'
+# A table made by full-refresh (optional columns, no identifier fields) merges on R2.
+- id: 1187
+  name: Run sling iceberg_r2 full-refresh then CDC (no identifier fields)
+  run: |
+    sling run -d -r tests/replications/r.174.iceberg_fullrefresh_then_cdc.yaml
+  env:
+    TARGET: iceberg_r2
+  after: [604]
+  output_contains:
+    - iceberg identifier fields not set
+    - iceberg merge engine=go
+    - committed iceberg snapshot
+    - iceberg fr cdc counts
+    - execution succeeded
+  output_does_not_contain:
+    - could not set Iceberg identifier fields
+
+- id: 1188
+  name: Run sling iceberg_s3 full-refresh then CDC
+  run: |
+    sling run -d -r tests/replications/r.174.iceberg_fullrefresh_then_cdc.yaml
+  env:
+    TARGET: iceberg_s3
+  after: [1161]
+  output_contains:
+    - committed iceberg snapshot
+    - execution succeeded

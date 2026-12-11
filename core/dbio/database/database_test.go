@@ -39,6 +39,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/catalog/rest"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	zerobus "github.com/databricks/zerobus-sdk/go"
 	"github.com/dustin/go-humanize"
@@ -2364,6 +2366,93 @@ func TestIcebergStorageKind(t *testing.T) {
 	s3.setContext(context.Background(), 1)
 	s3.SetProp("s3_region", "us-east-1")
 	assert.Equal(t, icebergStorageS3, s3.icebergStorageKind())
+}
+
+func TestIcebergIdentifierPaths(t *testing.T) {
+	str := func(id int, name string, req bool) iceberg.NestedField {
+		return iceberg.NestedField{ID: id, Name: name, Type: iceberg.PrimitiveTypes.String, Required: req}
+	}
+	req := iceberg.NewSchema(0, str(1, "id", true), str(2, "name", false))
+
+	paths, skip := icebergIdentifierPaths(req, []string{"id"})
+	assert.Empty(t, skip)
+	assert.Equal(t, [][]string{{"id"}}, paths)
+
+	paths, skip = icebergIdentifierPaths(req, []string{"ID"})
+	assert.Empty(t, skip)
+	assert.Equal(t, [][]string{{"id"}}, paths)
+
+	_, skip = icebergIdentifierPaths(iceberg.NewSchema(0, str(1, "id", false)), []string{"id"})
+	assert.Equal(t, "column id is optional", skip)
+
+	withIDs := iceberg.NewSchemaWithIdentifiers(0, []int{1}, str(1, "id", true))
+	_, skip = icebergIdentifierPaths(withIDs, []string{"id"})
+	assert.Equal(t, "identifier fields already set", skip)
+
+	_, skip = icebergIdentifierPaths(req, []string{"missing"})
+	assert.Equal(t, "primary-key column missing not found", skip)
+
+	fl := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Float64, Required: true})
+	_, skip = icebergIdentifierPaths(fl, []string{"id"})
+	assert.Equal(t, "column id is float or double", skip)
+}
+
+func TestIcebergRESTTransportKeepsErrorBody(t *testing.T) {
+	const body = "Failed to validate schema: identifier field must be required"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.WriteHeader(200)
+			return
+		}
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	tr := newIcebergRESTTransport(nil)
+	client := &http.Client{Transport: tr}
+
+	resp, err := client.Post(srv.URL+"/v1/tables/x", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, body, string(got))
+
+	f := tr.takeFailure()
+	require.NotNil(t, f)
+	assert.Equal(t, 400, f.Status)
+	assert.Equal(t, http.MethodPost, f.Method)
+	assert.Equal(t, "/v1/tables/x", f.Path)
+	assert.Equal(t, body, f.Body)
+	assert.Nil(t, tr.takeFailure())
+
+	resp, err = client.Get(srv.URL + "/ok")
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Nil(t, tr.takeFailure())
+}
+
+func TestIcebergRESTErrorAddsStatus(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	conn.restTransport = newIcebergRESTTransport(nil)
+	failure := func() {
+		conn.restTransport.last = &icebergRESTFailure{
+			Method: "POST", Path: "/v1/tables/x", Status: 400,
+			Body: "Failed to validate\nschema",
+		}
+	}
+
+	failure()
+	restErr := fmt.Errorf("%w: failed to decode error response: invalid character 'F'", rest.ErrRESTError)
+	msg := conn.restError(restErr, "could not commit").Error()
+	assert.Contains(t, msg, "HTTP 400")
+	assert.Contains(t, msg, "Failed to validate schema")
+	assert.Contains(t, msg, "could not commit")
+
+	failure()
+	msg = conn.restError(fmt.Errorf("boom"), "could not commit").Error()
+	assert.NotContains(t, msg, "HTTP 400")
 }
 
 func TestIcebergGoHasRowDelta(t *testing.T) {
