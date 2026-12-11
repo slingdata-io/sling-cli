@@ -1,0 +1,28 @@
+# Athena Hive target: merge modes stop before anything is staged.
+# Step 1 makes a Hive table (CTAS without table_type). Step 2 runs an incremental load with a primary key.
+# The suite expects step 2 to fail. Suite checks use case-sensitive text, so keep the CTAS in upper case.
+
+env:
+  TARGET: ATHENA
+  TBL: sling_test.t6_hive
+
+steps:
+  # drop first: a failed run skips the cleanup
+  - connection: '{env.TARGET}'
+    query: DROP TABLE IF EXISTS sling_test.t6_hive
+
+  - connection: '{env.TARGET}'
+    query: CREATE TABLE sling_test.t6_hive WITH (format = 'PARQUET') AS SELECT CAST(1 AS bigint) AS id, 'a' AS name, CAST(timestamp '2026-01-01 00:00:00' AS timestamp) AS updated_at
+
+  - replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: incremental
+        primary_key: id
+      streams:
+        t6_hive_src:
+          sql: |
+            select 1::bigint as id, 'a2'::text as name, timestamp '2026-01-02 00:00:00' as updated_at
+            union all select 2, 'b', timestamp '2026-01-02 00:00:00'
+          object: '{env.TBL}'

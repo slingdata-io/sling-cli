@@ -198,6 +198,30 @@ func checkGeneratedColumns(cfg *Config, df *iop.Dataflow, tgtConn database.Conne
 	)
 }
 
+// rowLevelDMLChecker is a target whose existing tables may not accept DELETE, UPDATE or MERGE.
+type rowLevelDMLChecker interface {
+	CheckRowLevelDML(ctx context.Context, table database.Table, operation string) error
+}
+
+// checkRowLevelDML fails early when the target table cannot take the DML of the run.
+func checkRowLevelDML(cfg *Config, df *iop.Dataflow, tgtConn database.Connection) error {
+	if !cfg.needsRowLevelDML() {
+		return nil
+	}
+	checker, ok := tgtConn.Self().(rowLevelDMLChecker)
+	if !ok {
+		return nil
+	}
+
+	table, err := database.ParseTableName(cfg.Target.Object, tgtConn.GetType())
+	if err != nil {
+		return g.Error(err, "could not parse object table name")
+	}
+
+	operation := cfg.rowLevelDMLOperation(tgtConn.GetTemplateValue("variable.default_merge_strategy"))
+	return checker.CheckRowLevelDML(df.Context.Ctx, table, operation)
+}
+
 // WriteToDb writes to a target DB
 // create temp table
 // load into temp table
@@ -256,6 +280,10 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 	// Iceberg incremental+PK and CDC use MergeStream (row delta), not append and not SQL temp tables.
 	if cfg.icebergNeedsMerge(tgtConn) {
 		return t.writeToIcebergMerge(cfg, df, tgtConn)
+	}
+
+	if err = checkRowLevelDML(cfg, df, tgtConn); err != nil {
+		return 0, err
 	}
 
 	if !writeDirectly {

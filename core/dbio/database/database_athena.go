@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -847,6 +848,77 @@ func (conn *AthenaConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 	}
 
 	return conn.BulkImportFlow(tableFName, df)
+}
+
+// AthenaTableFormat is the storage format of an Athena table
+type AthenaTableFormat string
+
+const (
+	AthenaTableFormatNone    AthenaTableFormat = ""
+	AthenaTableFormatIceberg AthenaTableFormat = "iceberg"
+	AthenaTableFormatHive    AthenaTableFormat = "hive"
+	AthenaTableFormatView    AthenaTableFormat = "view"
+)
+
+// TableFormat returns the format of an existing table. None means the table does not exist.
+func (conn *AthenaConn) TableFormat(ctx context.Context, table Table) (AthenaTableFormat, error) {
+	schema := table.Schema
+	if schema == "" {
+		schema = conn.GetProp("schema")
+	}
+
+	out, err := conn.Client.GetTableMetadata(ctx, &athena.GetTableMetadataInput{
+		CatalogName:  aws.String(conn.GetProp("catalog")),
+		DatabaseName: aws.String(schema),
+		TableName:    aws.String(table.Name),
+		WorkGroup:    aws.String(conn.GetProp("workgroup")),
+	})
+	if err != nil {
+		var metaErr *types.MetadataException
+		var notFoundErr *types.ResourceNotFoundException
+		if (errors.As(err, &metaErr) || errors.As(err, &notFoundErr)) && strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return AthenaTableFormatNone, nil
+		}
+		return AthenaTableFormatNone, g.Error(err, "could not get Athena table metadata for %s.%s", schema, table.Name)
+	}
+
+	md := out.TableMetadata
+	if md == nil {
+		return AthenaTableFormatHive, nil
+	}
+	if strings.EqualFold(g.PtrVal(md.TableType), "VIRTUAL_VIEW") {
+		return AthenaTableFormatView, nil
+	}
+	if strings.EqualFold(md.Parameters["table_type"], "iceberg") {
+		return AthenaTableFormatIceberg, nil
+	}
+	return AthenaTableFormatHive, nil
+}
+
+// CheckRowLevelDML fails when the existing target table cannot take DELETE, UPDATE or MERGE.
+// A failed metadata call only warns, so a run that works without the check still works.
+func (conn *AthenaConn) CheckRowLevelDML(ctx context.Context, table Table, operation string) error {
+	format, err := conn.TableFormat(ctx, table)
+	if err != nil {
+		g.Warn("could not check the format of target table %s.%s, going on: %s", table.Schema, table.Name, g.ErrMsg(err))
+		return nil
+	}
+
+	name := table.Schema + "." + table.Name
+	if table.Schema == "" {
+		name = table.Name
+	}
+
+	switch format {
+	case AthenaTableFormatHive:
+		return g.Error(
+			"target table %s is a Hive table. Athena runs DELETE, UPDATE and MERGE only on Iceberg tables, so %s cannot write to it. Run the stream once with mode full-refresh (Sling creates an Iceberg table), or convert the table to Iceberg, or use mode incremental without a primary_key (append).",
+			name, operation,
+		)
+	case AthenaTableFormatView:
+		return g.Error("target %s is a view. Athena cannot write to a view.", name)
+	}
+	return nil
 }
 
 // GenerateMergeSQL generates the merge SQL using the database default strategy.

@@ -44,6 +44,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog/rest"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/athena"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	zerobus "github.com/databricks/zerobus-sdk/go"
 	"github.com/dustin/go-humanize"
@@ -1795,6 +1798,85 @@ func TestAthenaEnsureQuotes(t *testing.T) {
 	for _, c := range cases {
 		assert.Equal(t, c.out, conn.ensureQuotes(c.in), c.name)
 	}
+}
+
+func TestAthenaTableFormat(t *testing.T) {
+	respond := map[string]string{
+		"iceberg_upper": `{"TableMetadata":{"Name":"x","TableType":"EXTERNAL_TABLE","Parameters":{"table_type":"ICEBERG"}}}`,
+		"iceberg_lower": `{"TableMetadata":{"Name":"x","TableType":"EXTERNAL_TABLE","Parameters":{"table_type":"iceberg"}}}`,
+		"hive":          `{"TableMetadata":{"Name":"x","TableType":"EXTERNAL_TABLE","Parameters":{"classification":"parquet"}}}`,
+		"view":          `{"TableMetadata":{"Name":"x","TableType":"VIRTUAL_VIEW","Parameters":{}}}`,
+	}
+	var gotDatabase string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		in := g.M()
+		g.Unmarshal(string(body), &in)
+		gotDatabase = cast.ToString(in["DatabaseName"])
+		name := cast.ToString(in["TableName"])
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		switch name {
+		case "missing":
+			w.Header().Set("X-Amzn-Errortype", "MetadataException")
+			w.WriteHeader(400)
+			w.Write([]byte(`{"__type":"MetadataException","Message":"Table missing not found."}`))
+		case "denied":
+			w.Header().Set("X-Amzn-Errortype", "AccessDeniedException")
+			w.WriteHeader(400)
+			w.Write([]byte(`{"__type":"AccessDeniedException","Message":"not allowed"}`))
+		default:
+			w.Write([]byte(respond[name]))
+		}
+	}))
+	defer srv.Close()
+
+	conn := &AthenaConn{}
+	conn.BaseConn.Type = dbio.TypeDbAthena
+	conn.context = g.NewContext(context.Background())
+	conn.properties = map[string]string{"schema": "prop_schema"}
+	conn.Client = athena.New(athena.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(srv.URL),
+		Credentials:  credentials.NewStaticCredentialsProvider("k", "s", ""),
+	})
+
+	cases := []struct {
+		table  string
+		format AthenaTableFormat
+	}{
+		{"iceberg_upper", AthenaTableFormatIceberg},
+		{"iceberg_lower", AthenaTableFormatIceberg},
+		{"hive", AthenaTableFormatHive},
+		{"view", AthenaTableFormatView},
+		{"missing", AthenaTableFormatNone},
+	}
+	for _, c := range cases {
+		format, err := conn.TableFormat(context.Background(), Table{Schema: "s", Name: c.table})
+		assert.NoError(t, err, c.table)
+		assert.Equal(t, c.format, format, c.table)
+		assert.Equal(t, "s", gotDatabase)
+	}
+
+	// no schema in the table name: use the schema prop
+	_, err := conn.TableFormat(context.Background(), Table{Name: "hive"})
+	assert.NoError(t, err)
+	assert.Equal(t, "prop_schema", gotDatabase)
+
+	// other API errors are returned
+	_, err = conn.TableFormat(context.Background(), Table{Schema: "s", Name: "denied"})
+	assert.ErrorContains(t, err, "could not get Athena table metadata for s.denied")
+
+	ctx := context.Background()
+	err = conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "hive"}, "mode 'change-capture'")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "target table s.hive is a Hive table")
+		assert.Contains(t, err.Error(), "only on Iceberg tables")
+		assert.Contains(t, err.Error(), "mode 'change-capture' cannot write to it")
+	}
+	assert.ErrorContains(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "view"}, "x"), "is a view")
+	assert.NoError(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "iceberg_upper"}, "x"))
+	assert.NoError(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "missing"}, "x"))
+	assert.NoError(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "denied"}, "x"), "API errors only warn")
 }
 
 // Athena has no timestamp() function: timestamps cast through CAST.

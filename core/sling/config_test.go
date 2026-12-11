@@ -478,3 +478,53 @@ func TestDuckDirectLoad(t *testing.T) {
 	assert.False(t, cfg.Target.TmpTableSet)
 	assert.True(t, cfg.duckDirectLoad(duckConn))
 }
+
+func TestNeedsRowLevelDML(t *testing.T) {
+	strategy := func(s database.MergeStrategy) *database.MergeStrategy { return &s }
+
+	cases := []struct {
+		name     string
+		mode     Mode
+		pk       []string
+		strategy *database.MergeStrategy
+		dml      bool
+		merge    bool
+	}{
+		{"full-refresh", FullRefreshMode, nil, nil, false, false},
+		{"snapshot", SnapshotMode, nil, nil, false, false},
+		{"incremental no pk", IncrementalMode, nil, nil, false, false},
+		{"incremental pk default", IncrementalMode, []string{"id"}, nil, true, true},
+		{"incremental pk insert", IncrementalMode, []string{"id"}, strategy(database.MergeStrategyInsert), false, true},
+		{"incremental pk update", IncrementalMode, []string{"id"}, strategy(database.MergeStrategyUpdate), true, true},
+		{"backfill pk", BackfillMode, []string{"id"}, nil, true, false},
+		{"backfill no pk", BackfillMode, nil, nil, false, false},
+		{"truncate", TruncateMode, nil, nil, true, false},
+		{"change-capture", ChangeCaptureMode, []string{"id"}, nil, true, true},
+	}
+
+	iceberg := &database.IcebergConn{}
+	iceberg.BaseConn.Type = dbio.TypeDbIceberg
+	postgres := &database.PostgresConn{}
+	postgres.BaseConn.Type = dbio.TypeDbPostgres
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Mode: tc.mode}
+			cfg.Source.PrimaryKeyI = tc.pk
+			cfg.Target.Options = &TargetOptions{MergeStrategy: tc.strategy}
+
+			assert.Equal(t, tc.dml, cfg.needsRowLevelDML())
+			assert.Equal(t, tc.merge, cfg.needsMergeByPK())
+			assert.Equal(t, tc.merge, cfg.icebergNeedsMerge(iceberg))
+			assert.False(t, cfg.icebergNeedsMerge(postgres))
+		})
+	}
+
+	cfg := &Config{Mode: IncrementalMode}
+	cfg.Target.Options = &TargetOptions{}
+	assert.Equal(t, "mode 'incremental' with primary_key (merge strategy update_insert)", cfg.rowLevelDMLOperation("update_insert"))
+	cfg.Target.Options = &TargetOptions{MergeStrategy: strategy(database.MergeStrategyUpdate)}
+	assert.Equal(t, "mode 'incremental' with primary_key (merge strategy update)", cfg.rowLevelDMLOperation("update_insert"))
+	cfg.Mode = ChangeCaptureMode
+	assert.Equal(t, "mode 'change-capture'", cfg.rowLevelDMLOperation("update_insert"))
+}

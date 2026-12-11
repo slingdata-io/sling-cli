@@ -1798,10 +1798,43 @@ func (cfg *Config) icebergNeedsMerge(tgtConn database.Connection) bool {
 	if tgtConn.GetType() != dbio.TypeDbIceberg {
 		return false
 	}
+	return cfg.needsMergeByPK()
+}
+
+// needsMergeByPK is true for change-capture and for incremental with a primary key.
+func (cfg *Config) needsMergeByPK() bool {
 	if cfg.Mode == ChangeCaptureMode {
 		return true
 	}
 	return cfg.Mode == IncrementalMode && len(cfg.Source.PrimaryKey()) > 0
+}
+
+// needsRowLevelDML is true when the run sends DELETE, UPDATE or MERGE to the target.
+func (cfg *Config) needsRowLevelDML() bool {
+	switch cfg.Mode {
+	case ChangeCaptureMode, TruncateMode:
+		return true
+	case IncrementalMode, BackfillMode:
+		if len(cfg.Source.PrimaryKey()) == 0 {
+			return false
+		}
+		ms := cfg.Target.Options.MergeStrategy
+		return ms == nil || *ms != database.MergeStrategyInsert
+	}
+	return false
+}
+
+// rowLevelDMLOperation describes the run for the Hive table error.
+func (cfg *Config) rowLevelDMLOperation(defaultStrategy string) string {
+	switch cfg.Mode {
+	case ChangeCaptureMode, TruncateMode:
+		return g.F("mode '%s'", cfg.Mode)
+	}
+	strategy := defaultStrategy
+	if ms := cfg.Target.Options.MergeStrategy; ms != nil && *ms != database.MergeStrategyNone {
+		strategy = string(*ms)
+	}
+	return g.F("mode '%s' with primary_key (merge strategy %s)", cfg.Mode, strategy)
 }
 
 // duckSidecarTarget reports whether the target is a DuckDB, DuckLake or
