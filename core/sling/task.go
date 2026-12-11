@@ -56,6 +56,7 @@ type TaskExecution struct {
 	cleanupFuncs   []func()
 	cleanedUp      bool
 	cdcTruncate    bool // WriteToDb empties the target table first
+	keepTgtOpen    bool // the cleanup drops the temp table but keeps the target connection open
 }
 
 // ExecutionStatus is an execution status object
@@ -476,7 +477,9 @@ func (t *TaskExecution) setGetMetadata() (metadata iop.Metadata) {
 	return metadata
 }
 
-func (t *TaskExecution) isUsingPool() bool {
+func (t *TaskExecution) isUsingPool() bool { return usingPool() }
+
+func usingPool() bool {
 	if val := os.Getenv("SLING_POOL"); val != "" {
 		return cast.ToBool(val)
 	}

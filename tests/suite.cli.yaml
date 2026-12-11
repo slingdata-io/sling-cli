@@ -5364,3 +5364,27 @@
   output_does_not_contain:
     - 'falling back to row-based'
     - 'FAIL: HTTP import in the CDC run'
+
+# SLING-783: a continuous CDC run keeps one warm target connection for the
+# hard and the soft stream across the write cycles.
+- id: 1180
+  name: 'CDC continuous MySQL -> DUCKDB keeps one warm target session'
+  group: cdc_arrow_duckdb_family
+  run: 'bash tests/pipelines/cdc/p.44.cdc_arrow_continuous.sh'
+  env:
+    TARGET: DUCKDB
+  output_contains:
+    - 'CDC arrow continuous DUCKDB PASSED'
+  output_does_not_contain:
+    - 'FAIL:'
+
+- id: 1181
+  name: 'CDC continuous MySQL -> DUCKLAKE keeps one warm target session'
+  group: cdc_arrow_duckdb_family
+  run: 'bash tests/pipelines/cdc/p.44.cdc_arrow_continuous.sh'
+  env:
+    TARGET: DUCKLAKE
+  output_contains:
+    - 'CDC arrow continuous DUCKLAKE PASSED'
+  output_does_not_contain:
+    - 'FAIL:'

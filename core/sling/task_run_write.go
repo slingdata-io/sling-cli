@@ -388,7 +388,9 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 		}
 		t.Context.Map.Set(tmpDroppedKey, true)
 		g.LogError(conn.DropTable(tableTmp.FullName()))
-		conn.Close()
+		if conn != tgtConn || !t.keepTgtOpen {
+			conn.Close()
+		}
 	})
 
 	if err := t.checkTableDDLColumns(cfg, tgtConn, tableTmp, sampleData.Columns); err != nil {
