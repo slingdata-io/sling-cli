@@ -871,13 +871,7 @@ func (t *TaskExecution) writeToIcebergMerge(cfg *Config, df *iop.Dataflow, tgtCo
 	df.Unpause()
 	t.SetProgress("streaming data (iceberg merge)")
 
-	data, err := df.Collect()
-	if err != nil {
-		return 0, g.Error(err, "could not collect Iceberg merge rows")
-	}
-	cnt = uint64(len(data.Rows))
-
-	ds := data.Stream()
+	ds := iop.MergeDataflow(df)
 	pk := cfg.Source.PrimaryKey()
 	if casing := cfg.Target.Options.ColumnCasing; casing != nil {
 		for i, col := range pk {
@@ -885,12 +879,18 @@ func (t *TaskExecution) writeToIcebergMerge(cfg *Config, df *iop.Dataflow, tgtCo
 		}
 	}
 
-	merged, err := icebergConn.MergeStream(targetTable.FullName(), ds, pk, cfg.Target.Options.MergeStrategy)
+	batchRows := database.IcebergMergeBatchRowsDefault
+	if bl := cfg.Target.Options.BatchLimit; bl != nil {
+		batchRows = *bl
+	}
+
+	cnt, err = icebergConn.MergeStream(targetTable.FullName(), ds, database.IcebergMergeOptions{
+		PKFields:  pk,
+		Strategy:  cfg.Target.Options.MergeStrategy,
+		BatchRows: batchRows,
+	})
 	if err != nil {
 		return 0, g.Error(err, "could not merge into "+targetTable.FullName())
-	}
-	if merged > 0 {
-		cnt = merged
 	}
 
 	df.SyncColumns()

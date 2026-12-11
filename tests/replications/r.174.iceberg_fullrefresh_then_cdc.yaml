@@ -39,7 +39,7 @@ hooks:
         select count(*) as cnt, count(distinct id) as did,
                count(*) filter (where id = 1) as id1,
                count(*) filter (where id = 6) as id6,
-               count(*) filter (where id = 3) as id3,
+               count(*) filter (where id = 3 and name = 'Carol Again') as id3,
                count(*) filter (where id = 2 and name = 'Bob Updated') as id2
         from iceberg_catalog.public.iceberg_fr_cdc
       into: counts
@@ -48,16 +48,16 @@ hooks:
       message: 'iceberg fr cdc counts => { store.counts[0] }'
 
     - type: check
-      check: int_parse(store.counts[0].cnt) == 4 && int_parse(store.counts[0].did) == 4
-      message: 'expected 4 distinct rows, got {store.counts[0]}'
+      check: int_parse(store.counts[0].cnt) == 5 && int_parse(store.counts[0].did) == 5
+      message: 'expected 5 distinct rows, got {store.counts[0]}'
 
     - type: check
       check: int_parse(store.counts[0].id1) == 0 && int_parse(store.counts[0].id6) == 1
       message: 'id=1 should be deleted and id=6 inserted, got {store.counts[0]}'
 
     - type: check
-      check: int_parse(store.counts[0].id3) == 0 && int_parse(store.counts[0].id2) == 1
-      message: 'id=3 should be deleted and id=2 should be updated, got {store.counts[0]}'
+      check: int_parse(store.counts[0].id3) == 1 && int_parse(store.counts[0].id2) == 1
+      message: 'id=3 should be deleted then inserted once and id=2 should be updated, got {store.counts[0]}'
 
 streams:
   seed:
@@ -72,7 +72,8 @@ streams:
         UNION ALL SELECT 1, 'Alice Updated', 150, now(), 'D', 2
         UNION ALL SELECT 2, 'Bob Updated', 250, now(), 'U', 3
         UNION ALL SELECT 3, 'Carol', 300, now(), 'D', 4
-        UNION ALL SELECT 6, 'Frank', 600, now(), 'I', 5
+        UNION ALL SELECT 3, 'Carol Again', 300, now(), 'I', 5
+        UNION ALL SELECT 6, 'Frank', 600, now(), 'I', 6
       ) e
       where {incremental_where_cond}
     object: public.iceberg_fr_cdc

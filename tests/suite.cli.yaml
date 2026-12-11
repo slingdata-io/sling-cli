@@ -5551,3 +5551,27 @@
   output_contains:
     - committed iceberg snapshot
     - execution succeeded
+
+# CDC larger than batch_limit: staged snapshots in one transaction.
+- id: 1163
+  name: Run sling iceberg_r2 CDC larger than batch_limit
+  run: |
+    sling run -d -r tests/replications/r.175.iceberg_cdc_batches.yaml
+  env:
+    TARGET: iceberg_r2
+  after: [1161]
+  output_contains:
+    - 'iceberg merge batch 5:'
+    - iceberg cdc batch merge OK
+    - execution succeeded
+
+- id: 1164
+  name: Run sling iceberg_s3 CDC larger than batch_limit
+  run: |
+    sling run -d -r tests/replications/r.175.iceberg_cdc_batches.yaml
+  env:
+    TARGET: iceberg_s3
+  after: [1163]
+  output_contains:
+    - iceberg cdc batch merge OK
+    - execution succeeded

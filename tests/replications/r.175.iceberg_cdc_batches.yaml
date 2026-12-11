@@ -1,0 +1,99 @@
+# CDC events larger than batch_limit: one transaction, one staged snapshot per
+# batch. Events cross batch borders (update then delete, delete then insert).
+source: postgres
+target: '{target}'
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.iceberg_cdc_batch_base;
+        DROP TABLE IF EXISTS public.iceberg_cdc_batch_events;
+        CREATE TABLE public.iceberg_cdc_batch_base (id int, name text, amount int, updated_at timestamp);
+        INSERT INTO public.iceberg_cdc_batch_base
+          SELECT i, 'base ' || i, i, timestamp '2020-01-01' FROM generate_series(1, 3000) i;
+        CREATE TABLE public.iceberg_cdc_batch_events (
+          id int, name text, amount int, updated_at timestamp,
+          _sling_synced_op text, _sling_cdc_seq bigint
+        );
+        INSERT INTO public.iceberg_cdc_batch_events
+        SELECT id, 'ev ' || seq, amount, timestamp '2021-01-01', op, seq FROM (
+                    SELECT i AS id, i * 2 AS amount, 'U' AS op, i AS seq FROM generate_series(1, 1000) i
+          UNION ALL SELECT i, i, 'I', 1000 + i - 3000 FROM generate_series(3001, 4000) i
+          UNION ALL SELECT i, i + 1, 'U', 2000 + i - 3000 FROM generate_series(3001, 4000) i
+          UNION ALL SELECT i, i, 'D', 3000 + i FROM generate_series(1, 1000) i
+          UNION ALL SELECT i, i, 'D', 4000 + i - 1000 FROM generate_series(1001, 1500) i
+          UNION ALL SELECT i, i * 3, 'I', 4500 + i - 1000 FROM generate_series(1001, 1500) i
+        ) e;
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: check
+      id: target_check
+      check: lower(target.name) != "iceberg_gcp" && lower(target.name) != "iceberg_sql" && lower(target.name) != "iceberg_glue"
+      failure_message: skipping duckdb verify for {target.name}
+      on_failure: break
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        with latest as (
+          select distinct on (id) id, _sling_synced_op as op, amount
+          from public.iceberg_cdc_batch_events order by id, _sling_cdc_seq desc
+        ), final as (
+          select id, amount from public.iceberg_cdc_batch_base b
+          where not exists (select 1 from latest l where l.id = b.id)
+          union all
+          select id, amount from latest where op <> 'D'
+        )
+        select count(*) as cnt, sum(amount) as total from final
+      into: expected
+
+    - type: query
+      connection: '{target}'
+      query: |
+        select count(*) as cnt, count(distinct id) as did, sum(amount) as total
+        from iceberg_catalog.public.iceberg_cdc_batch
+      into: actual
+
+    - type: log
+      message: 'iceberg cdc batch counts => expected { store.expected[0] } actual { store.actual[0] }'
+
+    - type: check
+      check: int_parse(store.actual[0].cnt) == int_parse(store.expected[0].cnt) && int_parse(store.actual[0].did) == int_parse(store.expected[0].cnt)
+      message: 'row count differs or duplicate PKs: expected {store.expected[0]}, got {store.actual[0]}'
+
+    - type: check
+      check: int_parse(store.actual[0].total) == int_parse(store.expected[0].total)
+      message: 'amount sum differs: expected {store.expected[0]}, got {store.actual[0]}'
+
+    - type: log
+      message: 'iceberg cdc batch merge OK'
+
+streams:
+  seed:
+    sql: select id, name, amount, updated_at from public.iceberg_cdc_batch_base
+    object: public.iceberg_cdc_batch
+    mode: full-refresh
+    primary_key: [id]
+
+  cdc:
+    sql: |
+      select id, name, amount, updated_at, _sling_synced_op, _sling_cdc_seq
+      from public.iceberg_cdc_batch_events
+      where {incremental_where_cond}
+      order by _sling_cdc_seq
+    object: public.iceberg_cdc_batch
+    mode: incremental
+    primary_key: [id]
+    update_key: updated_at
+    target_options:
+      merge_strategy: change_capture
+      batch_limit: 1000
+
+env:
+  target: ${TARGET}

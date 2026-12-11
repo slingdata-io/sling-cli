@@ -2014,11 +2014,25 @@ func icebergGoHasRowDelta() bool {
 	return ok
 }
 
+// IcebergMergeBatchRowsDefault is the default number of rows in one merge batch.
+const IcebergMergeBatchRowsDefault int64 = 250000
+
+// IcebergMergeOptions are the inputs of one Iceberg merge run.
+type IcebergMergeOptions struct {
+	PKFields  []string
+	Strategy  *MergeStrategy
+	BatchRows int64 // <= 0 means one batch for the whole stream
+}
+
 type icebergMergeSplit struct {
 	Columns iop.Columns
 	Upserts [][]any
-	Deletes [][]any // PK rows to equality-delete (may include upsert PKs)
+	Deletes [][]any // PK rows to equality-delete (every upsert PK is included)
 	Count   uint64
+	Batch   int
+	HasSeq  bool  // some row has _sling_cdc_seq > 0
+	MinSeq  int64 // over the rows with _sling_cdc_seq > 0
+	MaxSeq  int64
 }
 
 func icebergPKKey(row []any, pkIdx []int) string {
@@ -2121,47 +2135,248 @@ func (conn *IcebergConn) CheckMergeSupported() error {
 }
 
 // MergeStream applies incremental upsert or CDC (insert/update/delete) to an
-// Iceberg table without a temp catalog table. Buffers one batch in memory.
-func (conn *IcebergConn) MergeStream(tableFName string, ds *iop.Datastream, pkFields []string, strategy *MergeStrategy) (count uint64, err error) {
+// Iceberg table without a temp catalog table. It reads the stream in batches
+// of at most opts.BatchRows rows and commits once at the end.
+func (conn *IcebergConn) MergeStream(tableFName string, ds *iop.Datastream, opts IcebergMergeOptions) (count uint64, err error) {
 	err = reconnectIfClosed(conn)
 	if err != nil {
 		return 0, g.Error(err, "Could not reconnect")
 	}
-	if len(pkFields) == 0 {
-		return 0, g.Error("Iceberg merge requires a primary-key")
-	}
 
-	data, err := ds.Collect(0)
-	if err != nil {
-		return 0, g.Error(err, "could not collect merge rows")
-	}
-	if len(data.Rows) == 0 {
-		return 0, nil
-	}
-
-	split, err := conn.dedupMergeRows(data.Columns, data.Rows, pkFields, strategy)
-	if err != nil {
-		return 0, err
-	}
-	count = split.Count
-
-	engine, err := conn.mergeEngine(true)
+	m, err := conn.newIcebergMerge(tableFName, opts)
 	if err != nil {
 		return 0, err
 	}
 
-	switch engine {
-	case icebergMergeEngineGo:
-		err = conn.mergeStreamGo(tableFName, split, pkFields)
-	case icebergMergeEngineDuckDB:
-		err = conn.mergeStreamDuckDB(tableFName, split, pkFields, strategy)
-	default:
-		err = g.Error("Iceberg merge is not supported for catalog=%s storage=%s", conn.icebergCatalogKind(), conn.icebergStorageKind())
+	for split, serr := range m.splits(ds) {
+		if serr != nil {
+			return count, serr
+		}
+		if err = m.apply(split); err != nil {
+			return count, err
+		}
+		count += split.Count
 	}
-	if err != nil {
+	if err = ds.Err(); err != nil {
+		return count, g.Error(err, "could not read merge rows")
+	}
+
+	if err = m.commit(); err != nil {
 		return count, err
 	}
 	return count, nil
+}
+
+// icebergMerge owns one merge run. The go engine stages one RowDelta snapshot
+// per batch in one transaction and commits it once.
+//
+// Why the result is right across batches:
+//  1. In a batch there is one row per PK (highest seq, then latest position).
+//     An equality delete never removes rows of its own snapshot.
+//  2. A later batch is a later snapshot. Its equality deletes cover every key
+//     that it touches, so they remove the rows of earlier batches and of
+//     before the run. Then its insert adds the latest version.
+//  3. For each key, the last batch decides. This is "highest seq wins" when
+//     the rows come in seq order. splits fails on a row out of seq order.
+//  4. Every kept key has an equality delete, so a replay gives no duplicate.
+type icebergMerge struct {
+	conn       *IcebergConn
+	tableFName string
+	engine     icebergMergeEngine
+	opts       IcebergMergeOptions
+	tbl        *table.Table
+	tx         *table.Transaction
+	pkFieldIDs []int
+	prevMaxSeq int64
+	batches    int // batches read
+	staged     int // batches staged in the transaction
+	eqFiles    int
+	dataFiles  int
+}
+
+func (conn *IcebergConn) newIcebergMerge(tableFName string, opts IcebergMergeOptions) (*icebergMerge, error) {
+	if len(opts.PKFields) == 0 {
+		return nil, g.Error("Iceberg merge requires a primary-key")
+	}
+	engine, err := conn.mergeEngine(true)
+	if err != nil {
+		return nil, err
+	}
+	return &icebergMerge{conn: conn, tableFName: tableFName, engine: engine, opts: opts}, nil
+}
+
+// open loads the table on the first batch, so an empty stream costs no catalog call.
+func (m *icebergMerge) open() error {
+	if m.engine != icebergMergeEngineGo || m.tx != nil {
+		return nil
+	}
+	conn := m.conn
+	t, err := ParseTableName(m.tableFName, conn.Type)
+	if err != nil {
+		return g.Error(err, "could not parse table name: %s", m.tableFName)
+	}
+	tbl, err := conn.Catalog.LoadTable(conn.Context().Ctx, table.Identifier{t.Schema, t.Name})
+	if err != nil {
+		return g.Error(err, "could not load table: %s", m.tableFName)
+	}
+	if v := tbl.Metadata().Version(); v < 2 {
+		return g.Error("Iceberg merge needs table format version 2 or higher; %s is v%d", m.tableFName, v)
+	}
+
+	tbl = conn.ensureIdentifierFields(tbl, m.opts.PKFields)
+	m.pkFieldIDs, err = conn.pkFieldIDs(tbl.Schema(), m.opts.PKFields)
+	if err != nil {
+		return err
+	}
+	m.tbl = tbl
+	m.tx = tbl.NewTransaction()
+	return nil
+}
+
+// splits reads the stream into batches and yields each one after the dedup.
+func (m *icebergMerge) splits(ds *iop.Datastream) iter.Seq2[icebergMergeSplit, error] {
+	return func(yield func(icebergMergeSplit, error) bool) {
+		if err := ds.WaitReady(); err != nil {
+			yield(icebergMergeSplit{}, g.Error(err))
+			return
+		}
+
+		var buf [][]any
+		flush := func() bool {
+			if len(buf) == 0 {
+				return true
+			}
+			m.batches++
+			// read the columns at flush time: MergeDataflow can add columns
+			split, err := m.conn.dedupMergeRows(ds.Columns, buf, m.opts.PKFields, m.opts.Strategy)
+			split.Batch = m.batches
+			if err == nil && split.HasSeq && m.prevMaxSeq > 0 && split.MinSeq < m.prevMaxSeq {
+				err = g.Error("Iceberg merge: _sling_cdc_seq %d in batch %d is lower than %d of an earlier batch. The rows must come in _sling_cdc_seq order when batch_limit splits them; set batch_limit: 0 to merge in one batch", split.MinSeq, split.Batch, m.prevMaxSeq)
+			}
+			if err != nil {
+				yield(icebergMergeSplit{}, err)
+				return false
+			}
+			m.prevMaxSeq = max(m.prevMaxSeq, split.MaxSeq)
+
+			ok := yield(split, nil)
+			clear(buf)
+			buf = buf[:0]
+			return ok
+		}
+
+		for row := range ds.Rows() {
+			buf = append(buf, row)
+			if m.opts.BatchRows > 0 && int64(len(buf)) >= m.opts.BatchRows {
+				if !flush() {
+					return
+				}
+			}
+		}
+		flush()
+	}
+}
+
+// apply stages one batch. The go engine adds one RowDelta snapshot to the
+// transaction. The DuckDB engine commits the batch at once.
+func (m *icebergMerge) apply(split icebergMergeSplit) error {
+	if m.engine == icebergMergeEngineDuckDB {
+		return m.conn.mergeStreamDuckDB(m.tableFName, split, m.opts.PKFields, m.opts.Strategy)
+	}
+	if m.engine != icebergMergeEngineGo {
+		return g.Error("Iceberg merge is not supported for catalog=%s storage=%s", m.conn.icebergCatalogKind(), m.conn.icebergStorageKind())
+	}
+	if err := m.open(); err != nil {
+		return err
+	}
+
+	conn, ctx, pkFields := m.conn, m.conn.Context().Ctx, m.opts.PKFields
+
+	var eqFiles []iceberg.DataFile
+	if len(split.Deletes) > 0 {
+		delCols, delRows := conn.projectPKRows(split.Columns, split.Deletes, pkFields)
+		delArrow, err := conn.pkArrowSchema(m.tbl.Schema(), pkFields)
+		if err != nil {
+			return err
+		}
+		eqRecords, err := conn.rowsToArrowRecords(delCols, delRows, delArrow)
+		if err != nil {
+			return g.Error(err, "could not build equality-delete records")
+		}
+		// WriteEqualityDeletes does not take ownership of batches.
+		defer releaseArrowRecords(eqRecords)
+
+		eqFiles, err = m.tx.WriteEqualityDeletes(ctx, m.pkFieldIDs, icebergRecordIter(eqRecords))
+		if err != nil {
+			return conn.restError(err, "could not write Iceberg equality deletes")
+		}
+	}
+
+	var dataFiles []iceberg.DataFile
+	if len(split.Upserts) > 0 {
+		upCols := conn.columnsInSchema(split.Columns, m.tbl.Schema())
+		upArrow := conn.annotateArrowFieldIDs(conn.icebergArrowSchema(upCols), m.tbl.Schema())
+		upRecords, err := conn.rowsToArrowRecords(split.Columns, split.Upserts, upArrow)
+		if err != nil {
+			return g.Error(err, "could not build upsert records")
+		}
+		// WriteRecords releases each yielded batch; retain so our defer is safe.
+		defer releaseArrowRecords(upRecords)
+
+		for df, werr := range table.WriteRecords(ctx, m.tbl, upArrow, icebergRecordIterRetain(upRecords)) {
+			if werr != nil {
+				return conn.restError(werr, "could not write Iceberg upsert data files")
+			}
+			dataFiles = append(dataFiles, df)
+		}
+	}
+
+	g.Debug("iceberg merge batch %d: rows=%d upserts=%d deletes=%d", split.Batch, split.Count, len(split.Upserts), len(split.Deletes))
+	if len(eqFiles) == 0 && len(dataFiles) == 0 {
+		return nil
+	}
+
+	delta := m.tx.NewRowDelta(iceberg.Properties{
+		"source":            "sling-cli",
+		"sling-merge-batch": strconv.Itoa(split.Batch),
+	})
+	if len(eqFiles) > 0 {
+		delta.AddDeletes(eqFiles...)
+	}
+	if len(dataFiles) > 0 {
+		delta.AddRows(dataFiles...)
+	}
+	if err := delta.Commit(ctx); err != nil {
+		return conn.restError(err, "could not commit Iceberg row delta")
+	}
+
+	m.staged++
+	m.eqFiles += len(eqFiles)
+	m.dataFiles += len(dataFiles)
+	return nil
+}
+
+// commit sends the staged batches to the catalog in one commit.
+func (m *icebergMerge) commit() error {
+	if m.engine != icebergMergeEngineGo || m.staged == 0 {
+		return nil
+	}
+
+	conn := m.conn
+	if conn.restTransport != nil {
+		conn.restTransport.takeFailure()
+	}
+	newTable, err := m.tx.Commit(conn.Context().Ctx)
+	if err != nil {
+		return conn.restError(err, "could not commit Iceberg merge transaction (%d batches)", m.staged)
+	}
+
+	details := g.M("location", m.tbl.Location(), "engine", "go", "batches", m.staged, "eq_deletes", m.eqFiles, "data_files", m.dataFiles)
+	if currSnapshot := newTable.CurrentSnapshot(); currSnapshot != nil {
+		details["snapshot_id"] = currSnapshot.SnapshotID
+	}
+	g.Debug("committed iceberg snapshot", details)
+	return nil
 }
 
 func (conn *IcebergConn) dedupMergeRows(columns iop.Columns, rows [][]any, pkFields []string, strategy *MergeStrategy) (icebergMergeSplit, error) {
@@ -2209,6 +2424,13 @@ func (conn *IcebergConn) dedupMergeRows(columns iop.Columns, rows [][]any, pkFie
 		if seqIdx >= 0 && seqIdx < len(row) {
 			seq = cast.ToInt64(row[seqIdx])
 		}
+		if seq > 0 {
+			if !out.HasSeq {
+				out.HasSeq, out.MinSeq, out.MaxSeq = true, seq, seq
+			}
+			out.MinSeq = min(out.MinSeq, seq)
+			out.MaxSeq = max(out.MaxSeq, seq)
+		}
 		op := ""
 		if opIdx >= 0 && opIdx < len(row) {
 			op = strings.ToUpper(strings.TrimSpace(cast.ToString(row[opIdx])))
@@ -2228,9 +2450,8 @@ func (conn *IcebergConn) dedupMergeRows(columns iop.Columns, rows [][]any, pkFie
 			out.Deletes = append(out.Deletes, k.row)
 			out.Upserts = append(out.Upserts, k.row)
 		case isCDC && (op == "U" || op == "I" || op == "S" || op == ""):
-			if op == "U" {
-				out.Deletes = append(out.Deletes, k.row)
-			}
+			// delete also for I and S: the key can exist (D then I, replay, earlier batch)
+			out.Deletes = append(out.Deletes, k.row)
 			out.Upserts = append(out.Upserts, k.row)
 		default:
 			// incremental merge: equality-delete every PK, then append
@@ -2240,99 +2461,6 @@ func (conn *IcebergConn) dedupMergeRows(columns iop.Columns, rows [][]any, pkFie
 	}
 
 	return out, nil
-}
-
-func (conn *IcebergConn) mergeStreamGo(tableFName string, split icebergMergeSplit, pkFields []string) error {
-	t, err := ParseTableName(tableFName, conn.Type)
-	if err != nil {
-		return g.Error(err, "could not parse table name: %s", tableFName)
-	}
-	tableID := table.Identifier{t.Schema, t.Name}
-	tbl, err := conn.Catalog.LoadTable(conn.Context().Ctx, tableID)
-	if err != nil {
-		return g.Error(err, "could not load table: %s", tableFName)
-	}
-
-	tbl = conn.ensureIdentifierFields(tbl, pkFields)
-
-	pkFieldIDs, err := conn.pkFieldIDs(tbl.Schema(), pkFields)
-	if err != nil {
-		return err
-	}
-
-	tx := tbl.NewTransaction()
-	snapshotProps := iceberg.Properties{
-		"source": "sling-cli",
-	}
-
-	var eqFiles []iceberg.DataFile
-	if len(split.Deletes) > 0 {
-		delCols, delRows := conn.projectPKRows(split.Columns, split.Deletes, pkFields)
-		delArrow, err := conn.pkArrowSchema(tbl.Schema(), pkFields)
-		if err != nil {
-			return err
-		}
-		eqRecords, err := conn.rowsToArrowRecords(delCols, delRows, delArrow)
-		if err != nil {
-			return g.Error(err, "could not build equality-delete records")
-		}
-		// WriteEqualityDeletes does not take ownership of batches.
-		defer releaseArrowRecords(eqRecords)
-
-		eqFiles, err = tx.WriteEqualityDeletes(conn.Context().Ctx, pkFieldIDs, icebergRecordIter(eqRecords))
-		if err != nil {
-			return g.Error(err, "could not write Iceberg equality deletes")
-		}
-	}
-
-	var dataFiles []iceberg.DataFile
-	if len(split.Upserts) > 0 {
-		upCols := conn.columnsInSchema(split.Columns, tbl.Schema())
-		upArrow := conn.annotateArrowFieldIDs(conn.icebergArrowSchema(upCols), tbl.Schema())
-		upRecords, err := conn.rowsToArrowRecords(split.Columns, split.Upserts, upArrow)
-		if err != nil {
-			return g.Error(err, "could not build upsert records")
-		}
-		// WriteRecords releases each yielded batch; retain so our defer is safe.
-		defer releaseArrowRecords(upRecords)
-
-		for df, werr := range table.WriteRecords(conn.Context().Ctx, tbl, upArrow, icebergRecordIterRetain(upRecords)) {
-			if werr != nil {
-				return g.Error(werr, "could not write Iceberg upsert data files")
-			}
-			dataFiles = append(dataFiles, df)
-		}
-	}
-
-	if len(eqFiles) == 0 && len(dataFiles) == 0 {
-		return nil
-	}
-
-	delta := tx.NewRowDelta(snapshotProps)
-	if len(eqFiles) > 0 {
-		delta.AddDeletes(eqFiles...)
-	}
-	if len(dataFiles) > 0 {
-		delta.AddRows(dataFiles...)
-	}
-	if err = delta.Commit(conn.Context().Ctx); err != nil {
-		return conn.restError(err, "could not commit Iceberg row delta")
-	}
-
-	if conn.restTransport != nil {
-		conn.restTransport.takeFailure()
-	}
-	newTable, err := tx.Commit(conn.Context().Ctx)
-	if err != nil {
-		return conn.restError(err, "could not commit Iceberg merge transaction")
-	}
-
-	details := g.M("location", tbl.Location(), "engine", "go", "eq_deletes", len(eqFiles), "data_files", len(dataFiles))
-	if currSnapshot := newTable.CurrentSnapshot(); currSnapshot != nil {
-		details["snapshot_id"] = currSnapshot.SnapshotID
-	}
-	g.Debug("committed iceberg snapshot", details)
-	return nil
 }
 
 func oneLine(err error) string {

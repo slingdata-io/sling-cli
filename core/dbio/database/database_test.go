@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2309,6 +2312,208 @@ func TestIcebergDedupMergeWithoutPK(t *testing.T) {
 	_, err := newTestIcebergConn(t).dedupMergeRows(icebergCdcCols(), [][]any{{1, "a", "I", int64(1)}}, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "primary-key")
+}
+
+func TestIcebergDedupCDCInsertAlsoDeletes(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	for _, op := range []string{"I", "S", ""} {
+		rows := [][]any{{1, "a", op, int64(1)}}
+		split, err := newTestIcebergConn(t).dedupMergeRows(icebergCdcCols(), rows, []string{"id"}, &st)
+		require.NoError(t, err)
+		upsertIDs, deleteIDs := icebergPkOf(split)
+		assert.Equal(t, []any{1}, upsertIDs, "op %q", op)
+		assert.Equal(t, []any{1}, deleteIDs, "op %q", op)
+	}
+}
+
+func TestIcebergDedupCDCDeleteThenInsert(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	rows := [][]any{
+		{1, "old", "D", int64(1)},
+		{1, "new", "I", int64(2)},
+	}
+	split, err := newTestIcebergConn(t).dedupMergeRows(icebergCdcCols(), rows, []string{"id"}, &st)
+	require.NoError(t, err)
+	require.Len(t, split.Upserts, 1)
+	assert.Equal(t, "new", split.Upserts[0][1])
+	_, deleteIDs := icebergPkOf(split)
+	assert.Equal(t, []any{1}, deleteIDs)
+}
+
+func TestIcebergDedupCDCSeqRange(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	conn := newTestIcebergConn(t)
+
+	split, err := conn.dedupMergeRows(icebergCdcCols(), [][]any{
+		{1, "a", "U", int64(7)},
+		{2, "b", "U", int64(0)},
+		{3, "c", "I", int64(4)},
+	}, []string{"id"}, &st)
+	require.NoError(t, err)
+	assert.True(t, split.HasSeq)
+	assert.Equal(t, int64(4), split.MinSeq)
+	assert.Equal(t, int64(7), split.MaxSeq)
+
+	split, err = conn.dedupMergeRows(icebergCdcCols(), [][]any{{1, "a", "U", int64(0)}}, []string{"id"}, &st)
+	require.NoError(t, err)
+	assert.False(t, split.HasSeq)
+
+	split, err = conn.dedupMergeRows(iop.NewColumnsFromFields("id", "val"), [][]any{{1, "a"}}, []string{"id"}, nil)
+	require.NoError(t, err)
+	assert.False(t, split.HasSeq)
+}
+
+func icebergTestMerge(t *testing.T, st *MergeStrategy, batchRows int64) *icebergMerge {
+	t.Helper()
+	return &icebergMerge{
+		conn: newTestIcebergConn(t),
+		opts: IcebergMergeOptions{PKFields: []string{"id"}, Strategy: st, BatchRows: batchRows},
+	}
+}
+
+func icebergTestStream(cols iop.Columns, rows [][]any) *iop.Datastream {
+	data := iop.NewDataset(cols)
+	data.Rows = rows
+	return data.Stream()
+}
+
+func TestIcebergMergeSplitsBatchSizes(t *testing.T) {
+	cols := iop.NewColumnsFromFields("id", "val")
+	rows := [][]any{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}, {5, "e"}, {6, "f"}, {7, "g"}}
+
+	collect := func(batchRows int64) (counts []uint64, total uint64) {
+		m := icebergTestMerge(t, nil, batchRows)
+		for split, err := range m.splits(icebergTestStream(cols, rows)) {
+			require.NoError(t, err)
+			counts = append(counts, split.Count)
+			total += split.Count
+			assert.Equal(t, len(counts), split.Batch)
+		}
+		return
+	}
+
+	counts, total := collect(3)
+	assert.Equal(t, []uint64{3, 3, 1}, counts)
+	assert.Equal(t, uint64(7), total)
+
+	counts, total = collect(0)
+	assert.Equal(t, []uint64{7}, counts)
+	assert.Equal(t, uint64(7), total)
+
+	counts, total = collect(7)
+	assert.Equal(t, []uint64{7}, counts)
+	assert.Equal(t, uint64(7), total)
+
+	counts, _ = collect(1)
+	assert.Len(t, counts, 7)
+}
+
+func TestIcebergMergeSplitsEmptyStream(t *testing.T) {
+	m := icebergTestMerge(t, nil, 3)
+	n := 0
+	for _, err := range m.splits(icebergTestStream(iop.NewColumnsFromFields("id", "val"), nil)) {
+		require.NoError(t, err)
+		n++
+	}
+	assert.Equal(t, 0, n)
+}
+
+func TestIcebergMergeSplitsMatchOneBatch(t *testing.T) {
+	soft := MergeStrategyChangeCaptureSoft
+	hard := MergeStrategyChangeCapture
+	cols := icebergCdcCols()
+
+	// the RowDelta rule: delete the Deletes keys, then add the Upserts
+	apply := func(state map[int]string, split icebergMergeSplit, tag bool) {
+		for _, row := range split.Deletes {
+			delete(state, row[0].(int))
+		}
+		for _, row := range split.Upserts {
+			v := row[1].(string)
+			if tag {
+				v += "/" + row[2].(string)
+			}
+			state[row[0].(int)] = v
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		st  *MergeStrategy
+		seq bool
+	}{
+		"change_capture":      {&hard, true},
+		"change_capture_soft": {&soft, true},
+		"incremental":         {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rng := mrand.New(mrand.NewSource(42))
+			ops := []string{"U", "D", "I"}
+			var rows [][]any
+			want := map[int]string{}
+			for k := 1; k <= 50; k++ {
+				want[k] = "base"
+			}
+			base := maps.Clone(want)
+			for seq := 1; seq <= 400; seq++ {
+				key := 1 + rng.Intn(50)
+				op := ops[rng.Intn(len(ops))]
+				val := fmt.Sprintf("v%d", seq)
+				if tc.seq {
+					rows = append(rows, []any{key, val, op, int64(seq)})
+				} else {
+					rows = append(rows, []any{key, val, "", int64(0)})
+					op = "U"
+				}
+				switch {
+				case op == "D" && tc.st != nil && *tc.st == MergeStrategyChangeCapture:
+					delete(want, key)
+				case op == "D":
+					want[key] = val + "/D"
+				case tc.st != nil && *tc.st == MergeStrategyChangeCaptureSoft:
+					want[key] = val + "/" + op
+				default:
+					want[key] = val
+				}
+			}
+			tag := tc.st != nil && *tc.st == MergeStrategyChangeCaptureSoft
+
+			for _, batchRows := range []int64{1, 2, 7, 1000} {
+				state := maps.Clone(base)
+				m := icebergTestMerge(t, tc.st, batchRows)
+				for split, err := range m.splits(icebergTestStream(cols, slices.Clone(rows))) {
+					require.NoError(t, err)
+					apply(state, split, tag)
+				}
+				assert.Equal(t, want, state, "batch rows %d", batchRows)
+			}
+		})
+	}
+}
+
+func TestIcebergMergeSplitsSeqOutOfOrder(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	rows := [][]any{
+		{1, "a", "U", int64(10)},
+		{2, "b", "U", int64(11)},
+		{3, "c", "U", int64(12)},
+		{4, "d", "U", int64(5)},
+	}
+
+	m := icebergTestMerge(t, &st, 3)
+	var gotErr error
+	for _, err := range m.splits(icebergTestStream(icebergCdcCols(), rows)) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	require.Error(t, gotErr)
+	assert.Contains(t, gotErr.Error(), "set batch_limit: 0")
+
+	m = icebergTestMerge(t, &st, 0)
+	for _, err := range m.splits(icebergTestStream(icebergCdcCols(), rows)) {
+		require.NoError(t, err)
+	}
 }
 
 func TestIcebergMergeEngineRouter(t *testing.T) {
