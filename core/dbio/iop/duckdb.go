@@ -2,6 +2,7 @@ package iop
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/flarco/g"
 	"github.com/flarco/g/net"
 	"github.com/flarco/g/process"
@@ -248,19 +250,36 @@ func (duck *DuckDb) CopyFormat() (format dbio.FileType, explicit bool, err error
 
 	for _, key := range []string{"copy_method", "duckdb_copy_method"} {
 		val := strings.ToLower(duck.GetProp(key))
-		if val == "" {
+		switch val {
+		case "":
 			continue
-		}
-		copyMethodOnce.Do(func() {
-			g.Warn("the %s property is deprecated, use copy_format (csv or arrow)", key)
-		})
-		if val == "arrow_http" {
+		case DuckDbCopyArrowFile, DuckDbCopyArrowHttp:
 			return dbio.FileTypeArrow, true, nil
 		}
+		copyMethodOnce.Do(func() {
+			g.Warn("the %s value %s is deprecated, use copy_format (csv or arrow)", key, val)
+		})
 		return dbio.FileTypeCsv, true, nil // csv_http, csv_files, named_pipes
 	}
 
 	return dbio.FileTypeArrow, false, nil
+}
+
+// The copy_method values of an Arrow import into the CLI.
+const (
+	DuckDbCopyArrowFile = "arrow_file" // temp Arrow files, one INSERT each (default)
+	DuckDbCopyArrowHttp = "arrow_http" // a local HTTP server
+)
+
+// ArrowCopyMethod returns how an Arrow import reaches the CLI: DuckDbCopyArrowFile
+// (the default) or DuckDbCopyArrowHttp.
+func (duck *DuckDb) ArrowCopyMethod() string {
+	for _, key := range []string{"copy_method", "duckdb_copy_method"} {
+		if strings.ToLower(duck.GetProp(key)) == DuckDbCopyArrowHttp {
+			return DuckDbCopyArrowHttp
+		}
+	}
+	return DuckDbCopyArrowFile
 }
 
 // SessionFormat returns the format that moves data in and out of the CLI
@@ -2273,64 +2292,228 @@ type HttpStreamPart struct {
 	// Done tells the producer that the query of this part returned. Consumers
 	// MUST call it after each query: until then, duckdb can read the source
 	// of the query again, so the producer keeps the batch and the server.
+	// For an Arrow file part, Done also deletes the file.
 	Done func()
 }
 
+// HttpSpool says which bytes of an http import batch sling keeps, to serve
+// a second read of the same query source.
+type HttpSpool string
+
+const (
+	HttpSpoolFile   HttpSpool = "file"   // all bytes: memory, then a temp file
+	HttpSpoolMemory HttpSpool = "memory" // the first HttpReplayMemMax bytes only
+)
+
+// HttpReplayMemMax is the number of batch bytes that the replay keeps in memory.
+var HttpReplayMemMax int64 = 16 << 20
+
+// httpSpool returns the spool of an http import in format. MotherDuck can read
+// the source of one query again (SLING-109), and the csv path keeps all bytes
+// as before. Local DuckDB reads an arrow batch one time.
+func (duck *DuckDb) httpSpool(format dbio.FileType) HttpSpool {
+	switch val := HttpSpool(strings.ToLower(duck.GetProp("http_spool"))); val {
+	case HttpSpoolFile, HttpSpoolMemory:
+		return val
+	case "":
+	default:
+		g.Warn("invalid http_spool value %q: use file or memory", val)
+	}
+	if duck.isMotherDuck() || format == dbio.FileTypeCsv {
+		return HttpSpoolFile
+	}
+	return HttpSpoolMemory
+}
+
+func (duck *DuckDb) isMotherDuck() bool {
+	return duck.GetProp("motherduck_token") != "" ||
+		strings.EqualFold(duck.GetProp("type"), string(dbio.TypeDbMotherDuck)) ||
+		strings.HasPrefix(duck.GetProp("instance"), "md:")
+}
+
+var errHttpReplayLost = g.Error("the http batch replay did not keep all bytes")
+
+// httpReplay keeps the bytes of a batch that duckdb already read.
+type httpReplay struct {
+	mu     sync.Mutex
+	mode   HttpSpool
+	memMax int64
+	mem    bytes.Buffer
+	file   *os.File
+	size   int64 // the bytes read from the batch pipe
+	kept   int64 // the bytes kept before the replay was lost
+	lost   bool
+	err    error // why the file spool failed
+	closed bool  // removed: keep nothing more
+}
+
+// Write keeps p. A replay error does not fail the stream: a later read gets it.
+func (r *httpReplay) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.size += int64(len(p))
+	switch {
+	case r.lost || r.closed:
+	case r.file != nil:
+		if _, err := r.file.Write(p); err != nil {
+			r.drop(g.Error(err, "could not spool duckdb http batch"))
+		}
+	case int64(r.mem.Len()+len(p)) <= r.memMax:
+		r.mem.Write(p)
+	case r.mode == HttpSpoolMemory:
+		r.drop(nil)
+	default:
+		file, err := os.CreateTemp(env.GetTempFolder(), "duckdb-http-*.batch")
+		if err != nil {
+			r.drop(g.Error(err, "could not spool duckdb http batch"))
+			break
+		}
+		r.file = file
+		if _, err = r.file.Write(r.mem.Bytes()); err == nil {
+			_, err = r.file.Write(p)
+		}
+		r.mem = bytes.Buffer{}
+		if err != nil {
+			r.drop(g.Error(err, "could not spool duckdb http batch"))
+		}
+	}
+	return len(p), nil
+}
+
+// drop stops keeping bytes and frees the kept ones.
+func (r *httpReplay) drop(err error) {
+	r.kept = int64(r.mem.Len())
+	if r.file != nil {
+		r.kept, _ = r.file.Seek(0, io.SeekCurrent)
+	}
+	r.lost, r.err = true, err
+	r.free()
+}
+
+// open returns the kept bytes.
+func (r *httpReplay) open() (io.ReadSeeker, func(), error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lost || r.closed {
+		return nil, nil, errHttpReplayLost
+	}
+	if r.file == nil {
+		return bytes.NewReader(r.mem.Bytes()), func() {}, nil
+	}
+	f, err := os.Open(r.file.Name())
+	if err != nil {
+		return nil, nil, g.Error(err, "could not open the duckdb http spool")
+	}
+	return io.NewSectionReader(f, 0, r.size), func() { f.Close() }, nil
+}
+
+// remove frees the kept bytes and stops the replay. It returns the bytes sent.
+func (r *httpReplay) remove() (size int64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closed = true
+	r.free()
+	return r.size
+}
+
+func (r *httpReplay) free() {
+	r.mem = bytes.Buffer{}
+	if r.file != nil {
+		r.file.Close()
+		os.Remove(r.file.Name())
+		r.file = nil
+	}
+}
+
+func (r *httpReplay) sent() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.size
+}
+
+// lostError explains a second read that the replay cannot serve.
+func (r *httpReplay) lostError() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.err != nil {
+		return g.Error(r.err, "duckdb read the http import batch again after %s were sent", humanize.IBytes(uint64(r.size)))
+	}
+	return g.Error("duckdb read the http import batch again after %s were sent, and sling kept only %s (http_spool=%s). Set `http_spool: file` on the connection.",
+		humanize.IBytes(uint64(r.size)), humanize.IBytes(uint64(r.kept)), r.mode)
+}
+
 // httpBatch is one batch that the local server gives to duckdb. duckdb can
-// read the source of one query more than once (MotherDuck does), so the first
-// read also writes the batch to a spool file, which serves each later read.
+// read the source of one query more than once (MotherDuck does): each read
+// serves the bytes that the replay kept, then the rest of the batch pipe.
 type httpBatch struct {
 	reader  io.Reader
-	spool   *os.File
-	spooled chan struct{} // closed when the spool has the full batch, or err
-	err     error
+	replay  *httpReplay
+	readMu  sync.Mutex
+	drained chan struct{} // closed when a read gets to the end of the pipe, or the pipe fails
+	eof     bool          // the pipe ended without error; set before drained closes
 }
 
-func newHttpBatch(reader io.Reader) (*httpBatch, error) {
-	spool, err := os.CreateTemp(env.GetTempFolder(), "duckdb-http-*.batch")
+func newHttpBatch(reader io.Reader, mode HttpSpool) *httpBatch {
+	b := &httpBatch{
+		replay:  &httpReplay{mode: mode, memMax: HttpReplayMemMax},
+		drained: make(chan struct{}),
+	}
+	var once sync.Once
+	b.reader = &drainNotifier{Reader: reader, done: func(err error) {
+		once.Do(func() {
+			b.eof = err == io.EOF
+			close(b.drained)
+		})
+	}}
+	return b
+}
+
+// serve sends the batch to one GET. If duckdb drops the response, the rest of
+// the batch stays in the pipe for the next GET.
+func (b *httpBatch) serve(c echo.Context, contentType string, duck *DuckDb, capture func(error)) error {
+	b.readMu.Lock()
+	defer b.readMu.Unlock()
+
+	var reader io.Reader = io.TeeReader(b.reader, b.replay)
+	if size := b.replay.sent(); size > 0 {
+		kept, closeKept, err := b.replay.open()
+		if err == errHttpReplayLost {
+			err = b.replay.lostError()
+			capture(err)
+		}
+		if err != nil {
+			return c.String(http.StatusInternalServerError, err.Error())
+		}
+		defer closeKept()
+		g.Debug("duckdb reads the http batch again (%s sent)", humanize.IBytes(uint64(size)))
+
+		select {
+		case <-b.drained:
+			if b.eof {
+				// all bytes are kept: serve them with range support, as a file
+				c.Response().Header().Set(echo.HeaderContentType, contentType)
+				http.ServeContent(c.Response(), c.Request(), "", time.Time{}, kept)
+				return nil
+			}
+		default:
+		}
+		reader = io.MultiReader(kept, reader)
+	}
+	return c.Stream(http.StatusOK, contentType, &activityReader{Reader: reader, duck: duck})
+}
+
+// drainNotifier calls done when the reader returns EOF or an error.
+type drainNotifier struct {
+	io.Reader
+	done func(err error)
+}
+
+func (dr *drainNotifier) Read(p []byte) (n int, err error) {
+	n, err = dr.Reader.Read(p)
 	if err != nil {
-		return nil, g.Error(err, "could not create spool file for duckdb http import")
+		dr.done(err)
 	}
-	return &httpBatch{reader: reader, spool: spool, spooled: make(chan struct{})}, nil
-}
-
-// serveFirst streams the batch and writes it to the spool. If duckdb drops
-// the response, the rest of the batch still goes to the spool.
-func (b *httpBatch) serveFirst(c echo.Context, contentType string, duck *DuckDb) error {
-	defer close(b.spooled)
-	err := c.Stream(http.StatusOK, contentType, &activityReader{Reader: io.TeeReader(b.reader, b.spool), duck: duck})
-	if err != nil {
-		_, b.err = io.Copy(b.spool, b.reader)
-	}
-	return err
-}
-
-// serveAgain serves the spool when the first read has completed it.
-func (b *httpBatch) serveAgain(ctx context.Context, c echo.Context, contentType string) error {
-	select {
-	case <-b.spooled:
-	case <-ctx.Done():
-		return c.NoContent(http.StatusServiceUnavailable)
-	}
-	if b.err != nil {
-		return c.String(http.StatusInternalServerError, b.err.Error())
-	}
-
-	f, err := os.Open(b.spool.Name())
-	if err != nil {
-		return c.String(http.StatusInternalServerError, err.Error())
-	}
-	defer f.Close()
-
-	g.Debug("duckdb reads the http batch again, serving it from %s", b.spool.Name())
-	c.Response().Header().Set(echo.HeaderContentType, contentType)
-	http.ServeContent(c.Response(), c.Request(), "", time.Time{}, f)
-	return nil
-}
-
-func (b *httpBatch) remove() {
-	b.spool.Close()
-	os.Remove(b.spool.Name())
+	return n, err
 }
 
 // activityReader resets the stall clock as duckdb consumes the HTTP stream.
@@ -2385,6 +2568,7 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 		contentType = "application/vnd.apache.arrow.stream"
 		format = dbio.FileTypeArrow
 	}
+	spool := duck.httpSpool(format)
 
 	// create http server to serve data
 	importContext := g.NewContext(duck.Context.Ctx)
@@ -2428,10 +2612,7 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 			batch := current
 			batchMu.Unlock()
 
-			if first {
-				return batch.serveFirst(c, contentType, duck)
-			}
-			return batch.serveAgain(importContext.Ctx, c, contentType)
+			return batch.serve(c, contentType, duck, func(err error) { df.Context.CaptureErr(err) })
 		})
 
 		server.Add(http.MethodHead, "/data", func(c echo.Context) error {
@@ -2504,13 +2685,11 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 			defer closeBatchReader(batchR)
 
 			pipeR, pipeW := io.Pipe()
-			batch, err := newHttpBatch(pipeR)
-			if err != nil {
-				df.Context.CaptureErr(err)
-				importContext.Cancel()
-				return false
-			}
-			defer batch.remove()
+			batch := newHttpBatch(pipeR, spool)
+			defer func() {
+				size := batch.replay.remove()
+				g.Debug("duckdb http batch %d: sent %s, replay=%s", partIndex, humanize.IBytes(uint64(size)), spool)
+			}()
 
 			queryDone := make(chan struct{})
 			select {
@@ -2547,15 +2726,17 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 				return false
 			}
 
+			// a query can return before it reads to the end of the batch
 			select {
-			case <-batch.spooled:
+			case <-batch.drained:
+			case <-queryDone:
 			case <-importContext.Ctx.Done():
 				pipeR.CloseWithError(importContext.Ctx.Err())
 				return false
 			}
 
-			// If the spool did not take the full batch, data stays buffered in
-			// the batch pipe, and the writer's next flush blocks on it forever.
+			// If no read took the full batch, data stays buffered in the
+			// batch pipe, and the writer's next flush blocks on it forever.
 			closeBatchReader(batchR)
 
 			select {
@@ -2595,9 +2776,158 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 	return streamPartChn, nil
 }
 
+// DataflowToArrowFiles writes the dataflow to Arrow IPC files in the temp
+// folder, one file for each part of sc (FileMaxRows, FileMaxBytes). Each part
+// gives a read_arrow of its file. Sling writes file N+1 while duckdb loads
+// file N, so at most two files are on disk. Done deletes the file of a part.
+func (duck *DuckDb) DataflowToArrowFiles(df *Dataflow, sc StreamConfig) (partChn chan HttpStreamPart, err error) {
+	partChn = make(chan HttpStreamPart)
+
+	tempFolder := env.GetTempFolder()
+	if err = os.MkdirAll(tempFolder, 0755); err != nil {
+		close(partChn)
+		return partChn, g.Error(err, "could not create temp folder for duckdb arrow import: %s", tempFolder)
+	}
+
+	importContext := g.NewContext(duck.Context.Ctx)
+	go func() {
+		select {
+		case <-df.Context.Ctx.Done():
+			importContext.Cancel()
+		case <-importContext.Ctx.Done():
+		}
+	}()
+
+	df.SetBatchLimit(sc.BatchLimit)
+	ds := MergeDataflow(df)
+
+	// writePart copies one batch into a new temp file
+	writePart := func(batchR *BatchReader) (path string, size int64, err error) {
+		file, err := os.CreateTemp(tempFolder, "duckdb-import-*.arrow")
+		if err != nil {
+			return "", 0, g.Error(err, "could not create temp file for duckdb arrow import")
+		}
+		path = file.Name()
+		size, err = io.Copy(file, &ctxReader{ctx: importContext.Ctx, Reader: batchR.Reader})
+		if cErr := file.Close(); err == nil {
+			err = cErr
+		}
+		if err == nil {
+			// the writer ends the pipe without error on a row error, and a
+			// failed source can end the stream early: load no part of it
+			if err = ds.Err(); err == nil {
+				err = df.Err()
+			}
+		}
+		if err != nil {
+			env.RemoveLocalTempFile(path)
+			return "", 0, g.Error(err, "could not write duckdb arrow import file")
+		}
+		return path, size, nil
+	}
+
+	go func() {
+		defer close(partChn)
+
+		var paths []string // removed at the end, also when the query did not return
+		defer func() {
+			if importContext.Ctx.Err() != nil {
+				ds.Context.Cancel() // stops the arrow writer
+			}
+			for _, path := range paths {
+				env.RemoveLocalTempFile(path)
+			}
+		}()
+
+		var queryDone chan struct{} // of the part that duckdb loads
+		waitQuery := func() bool {
+			if queryDone == nil {
+				return true
+			}
+			select {
+			case <-queryDone:
+				return true
+			case <-importContext.Ctx.Done():
+				return false
+			}
+		}
+
+		arrowSc := sc
+		arrowSc.MaxDecPrecision = env.DdlMaxDecLength // duckdb reads no decimal256
+		readers := ds.NewArrowReaderChnl(arrowSc)
+		defer func() {
+			// on an early exit, the arrow writer must not block on a pipe that
+			// nobody reads
+			go func() {
+				for batchR := range readers {
+					closeBatchReader(batchR)
+				}
+			}()
+		}()
+
+		partIndex := 0
+		for batchR := range readers {
+			path, size, err := writePart(batchR)
+			if err != nil {
+				closeBatchReader(batchR)
+				if importContext.Ctx.Err() == nil && df.Err() == nil {
+					df.Context.CaptureErr(err)
+				}
+				importContext.Cancel()
+				return
+			}
+			if batchR.Counter == 0 {
+				env.RemoveLocalTempFile(path) // a part split at the limit can be empty
+				continue
+			}
+			paths = append(paths, path)
+			g.Debug("duckdb arrow file %d: %s (%d rows, %s)", partIndex, path, batchR.Counter, humanize.IBytes(uint64(size)))
+
+			if !waitQuery() {
+				return
+			}
+
+			done := make(chan struct{})
+			select {
+			case partChn <- HttpStreamPart{
+				Index: partIndex,
+				// a key=value folder in the temp path is not a hive partition
+				FromExpr: g.F(`read_arrow('%s', hive_partitioning=false)`, strings.ReplaceAll(path, "'", "''")),
+				Columns:  batchR.Columns,
+				Cancel:   importContext.Cancel,
+				Done: sync.OnceFunc(func() {
+					close(done)
+					env.RemoveLocalTempFile(path)
+				}),
+			}:
+			case <-importContext.Ctx.Done():
+				return
+			}
+			queryDone = done
+			partIndex++
+		}
+		waitQuery()
+	}()
+
+	return partChn, nil
+}
+
+// ctxReader stops a read when ctx is done.
+type ctxReader struct {
+	io.Reader
+	ctx context.Context
+}
+
+func (r *ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
 // DuckDbArrowImportMaxBytes is the default bound of Arrow bytes for one import
 // INSERT when file_max_bytes is not set. read_arrow over HTTP keeps the whole
-// body in memory, so one INSERT for the whole stream needs memory for all rows.
+// body in memory, and an arrow_file import keeps two parts on disk.
 var DuckDbArrowImportMaxBytes int64 = 128 << 20
 
 func (duck *DuckDb) DefaultCsvConfig() (config StreamConfig) {

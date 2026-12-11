@@ -5242,6 +5242,64 @@ func TestDuckDbConnImportMaxBytes(t *testing.T) {
 	})
 }
 
+// TestDuckDbConnImportMethod loads with each Arrow copy_method, and checks that
+// no temp file stays after a load or a failed INSERT (SLING-778).
+func TestDuckDbConnImportMethod(t *testing.T) {
+	defer func(v int64) { iop.DuckDbArrowImportMaxBytes = v }(iop.DuckDbArrowImportMaxBytes)
+	iop.DuckDbArrowImportMaxBytes = 1 << 20
+
+	const rows = 200000
+	makeDf := func(t *testing.T) *iop.Dataflow {
+		columns := iop.NewColumnsFromFields("id", "name")
+		columns[0].Type = iop.BigIntType
+		columns[1].Type = iop.StringType
+		data := iop.NewDataset(columns)
+		for i := 0; i < rows; i++ {
+			name := any("name-" + cast.ToString(i))
+			if i == rows-1 {
+				name = nil // fails a not null column in the last part
+			}
+			data.Rows = append(data.Rows, []any{int64(i), name})
+		}
+		df, err := iop.MakeDataFlow(data.Stream())
+		require.NoError(t, err)
+		return df
+	}
+
+	for _, method := range []string{"", iop.DuckDbCopyArrowFile, iop.DuckDbCopyArrowHttp} {
+		t.Run("method="+method, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("SLING_TEMP_DIR", tempDir)
+			conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "x.duckdb"), "copy_method="+method)
+			require.NoError(t, err)
+			require.NoError(t, conn.Connect())
+			defer conn.Close()
+			_, err = conn.Exec("create table main.t (id bigint, name varchar); create table main.t_nn (id bigint, name varchar not null)")
+			require.NoError(t, err)
+
+			tempFiles := func() []string {
+				files, err := filepath.Glob(filepath.Join(tempDir, "duckdb-*"))
+				require.NoError(t, err)
+				return files
+			}
+
+			count, err := conn.BulkImportFlow("main.t", makeDf(t))
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, count)
+			res, err := conn.Query("select count(*) as cnt, count(distinct id) as ids from main.t")
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+			assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+			assert.Empty(t, tempFiles(), "after a load")
+
+			_, err = conn.BulkImportFlow("main.t_nn", makeDf(t))
+			require.Error(t, err)
+			assert.Contains(t, strings.ToLower(err.Error()), "not null")
+			assert.Empty(t, tempFiles(), "after a failed insert")
+		})
+	}
+}
+
 func TestSQLServerOrderByOffset(t *testing.T) {
 	cases := []struct {
 		name     string

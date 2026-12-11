@@ -21,5 +21,5 @@ func (conn *DuckDbConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (cou
 	if err != nil {
 		return 0, err
 	}
-	return conn.importViaHTTP(tableFName, df, format)
+	return conn.importViaStream(tableFName, df, format)
 }

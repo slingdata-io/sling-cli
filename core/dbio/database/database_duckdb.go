@@ -486,7 +486,10 @@ func (conn *DuckDbConn) importViaTempCSVs(tableFName string, df *iop.Dataflow) (
 	return df.Count(), nil
 }
 
-func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, format dbio.FileType) (count uint64, err error) {
+// importViaStream loads the dataflow in parts, one INSERT each. An Arrow
+// import reads temp Arrow files (copy_method arrow_file, the default) or a
+// local HTTP server (arrow_http). A csv import reads the HTTP server.
+func (conn *DuckDbConn) importViaStream(tableFName string, df *iop.Dataflow, format dbio.FileType) (count uint64, err error) {
 
 	table, err := ParseTableName(tableFName, conn.GetType())
 	if err != nil {
@@ -494,12 +497,16 @@ func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, forma
 		return
 	}
 
-	// Use the new DataflowToHttpStream function
 	sc := conn.importConfig(format)
 
-	streamPartChn, err := conn.duck.DataflowToHttpStream(df, sc)
+	var streamPartChn chan iop.HttpStreamPart
+	if format == dbio.FileTypeArrow && conn.duck.ArrowCopyMethod() == iop.DuckDbCopyArrowFile {
+		streamPartChn, err = conn.duck.DataflowToArrowFiles(df, sc)
+	} else {
+		streamPartChn, err = conn.duck.DataflowToHttpStream(df, sc)
+	}
 	if err != nil {
-		return 0, g.Error(err, "could not setup http stream")
+		return 0, g.Error(err, "could not setup the import stream")
 	}
 
 	// Unblock the producer if we leave the loop early (insert error). Without
@@ -520,6 +527,7 @@ func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, forma
 
 		selectExpr, err := conn.generateImportSelectExprs(&table, streamPart.Columns)
 		if err != nil {
+			streamPart.Done()
 			return df.Count(), g.Error(err, "could not insert into %s", tableFName)
 		}
 

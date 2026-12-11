@@ -1487,6 +1487,7 @@ func TestDuckDbCopyFormat(t *testing.T) {
 		{props: []string{"duckdb_copy_format=csv"}, format: dbio.FileTypeCsv, explicit: true},
 		{props: []string{"copy_format=parquet"}, err: true},
 		{props: []string{"copy_method=arrow_http"}, format: dbio.FileTypeArrow, explicit: true},
+		{props: []string{"copy_method=arrow_file"}, format: dbio.FileTypeArrow, explicit: true},
 		{props: []string{"copy_method=csv_http"}, format: dbio.FileTypeCsv, explicit: true},
 		{props: []string{"copy_method=named_pipes"}, format: dbio.FileTypeCsv, explicit: true},
 		{props: []string{"duckdb_copy_method=csv_files"}, format: dbio.FileTypeCsv, explicit: true},
@@ -1505,6 +1506,19 @@ func TestDuckDbCopyFormat(t *testing.T) {
 			assert.Equal(t, c.explicit, explicit)
 		})
 	}
+
+	t.Run("arrow copy method", func(t *testing.T) {
+		for props, method := range map[string]string{
+			"":                              DuckDbCopyArrowFile,
+			"copy_method=arrow_file":        DuckDbCopyArrowFile,
+			"copy_method=ARROW_HTTP":        DuckDbCopyArrowHttp,
+			"duckdb_copy_method=arrow_http": DuckDbCopyArrowHttp,
+			"copy_method=csv_http":          DuckDbCopyArrowFile,
+		} {
+			duck := NewDuckDb(context.Background(), strings.Fields(props)...)
+			assert.Equal(t, method, duck.ArrowCopyMethod(), props)
+		}
+	})
 
 	t.Run("invalid format fails stream", func(t *testing.T) {
 		duck := NewDuckDb(context.Background(), "copy_format=parquet")
@@ -1636,16 +1650,230 @@ func TestDuckDbHttpStreamListenerReady(t *testing.T) {
 	assert.Zero(t, failures, "requests failed in %d of %d iterations", failures, iterations)
 }
 
+// httpStreamTest gives one CSV part of an http import with rows rows.
+func httpStreamTest(t *testing.T, rows int, props ...string) (HttpStreamPart, chan HttpStreamPart, *Dataflow, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	columns := NewColumnsFromFields("id", "name")
+	columns[0].Type = IntegerType
+	columns[1].Type = StringType
+	data := NewDataset(columns)
+	for i := 0; i < rows; i++ {
+		data.Rows = append(data.Rows, []any{int64(i), "name-" + cast.ToString(i)})
+	}
+	df, err := MakeDataFlow(data.Stream())
+	require.NoError(t, err)
+
+	duck := NewDuckDb(ctx, props...)
+	parts, err := duck.DataflowToHttpStream(df, StreamConfig{Format: dbio.FileTypeCsv})
+	require.NoError(t, err)
+	return <-parts, parts, df, cancel
+}
+
+var httpURLRe = regexp.MustCompile(`http://[^']+`)
+
+// httpGet reads at most limit bytes of the body.
+func httpGet(t *testing.T, url string, limit int64) (int, string) {
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	require.NoError(t, err)
+	return resp.StatusCode, string(body)
+}
+
+// httpFinish calls Done and checks that the producer ends.
+func httpFinish(t *testing.T, part HttpStreamPart, parts chan HttpStreamPart) {
+	part.Done()
+	select {
+	case _, ok := <-parts:
+		assert.False(t, ok, "expected one part only")
+	case <-time.After(10 * time.Second):
+		t.Fatal("producer did not finish after Done")
+	}
+}
+
 // TestDuckDbHttpStreamReread checks that duckdb can read the source of one
-// query again (MotherDuck does), also after it dropped the first response.
+// query again (MotherDuck does), also after it dropped the first response,
+// with each http_spool.
 func TestDuckDbHttpStreamReread(t *testing.T) {
 	const rows = 50000
-	urlRe := regexp.MustCompile(`http://[^']+`)
 
-	stream := func(t *testing.T) (HttpStreamPart, chan HttpStreamPart, context.CancelFunc) {
-		ctx, cancel := context.WithCancel(context.Background())
+	get := func(t *testing.T, url string, limit int64) string {
+		code, body := httpGet(t, url, limit)
+		require.Equal(t, http.StatusOK, code, body)
+		return body
+	}
+
+	for _, spool := range []HttpSpool{HttpSpoolFile, HttpSpoolMemory} {
+		t.Run(string(spool), func(t *testing.T) {
+			t.Run("read again after a full read", func(t *testing.T) {
+				part, parts, df, cancel := httpStreamTest(t, rows, "http_spool="+string(spool))
+				defer cancel()
+				url := httpURLRe.FindString(part.FromExpr)
+
+				first := get(t, url, math.MaxInt64)
+				assert.Equal(t, rows, strings.Count(first, "\n"))
+
+				resp, err := http.Head(url)
+				require.NoError(t, err)
+				resp.Body.Close()
+				assert.Equal(t, first, get(t, url, math.MaxInt64))
+
+				// a full replay serves a range, as the file spool did
+				req, err := http.NewRequest(http.MethodGet, url, nil)
+				require.NoError(t, err)
+				req.Header.Set("Range", "bytes=10-19")
+				resp, err = http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusPartialContent, resp.StatusCode)
+				assert.Equal(t, first[10:20], string(body))
+
+				httpFinish(t, part, parts)
+				assert.NoError(t, df.Err())
+			})
+
+			t.Run("read again after a dropped response", func(t *testing.T) {
+				part, parts, df, cancel := httpStreamTest(t, rows, "http_spool="+string(spool))
+				defer cancel()
+				url := httpURLRe.FindString(part.FromExpr)
+
+				assert.Len(t, get(t, url, 100), 100)
+				again := get(t, url, math.MaxInt64)
+				assert.Equal(t, rows, strings.Count(again, "\n"))
+				assert.True(t, strings.HasSuffix(again, "name-"+cast.ToString(rows-1)+"\n"), again[len(again)-50:])
+
+				httpFinish(t, part, parts)
+				assert.NoError(t, df.Err())
+			})
+		})
+	}
+}
+
+// A second read that the memory replay cannot serve fails with a clear error.
+func TestDuckDbHttpStreamReplayLost(t *testing.T) {
+	defer func(v int64) { HttpReplayMemMax = v }(HttpReplayMemMax)
+	HttpReplayMemMax = 1024
+
+	part, parts, df, cancel := httpStreamTest(t, 50000, "http_spool=memory")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	code, body := httpGet(t, url, math.MaxInt64)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, 50000, strings.Count(body, "\n"))
+
+	code, body = httpGet(t, url, math.MaxInt64)
+	assert.Equal(t, http.StatusInternalServerError, code)
+	assert.Contains(t, body, "http_spool: file")
+	require.Error(t, df.Err())
+	assert.Contains(t, df.Err().Error(), "http_spool: file")
+	assert.Contains(t, df.Err().Error(), "sling kept only 1014 B (http_spool=memory)")
+
+	httpFinish(t, part, parts)
+}
+
+// A dropped response leaves the rest of the batch in the pipe: no spool file.
+func TestDuckDbHttpStreamDroppedNoDrain(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("SLING_TEMP_DIR", tempDir)
+
+	part, parts, df, cancel := httpStreamTest(t, 50000, "http_spool=memory")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	code, body := httpGet(t, url, 100)
+	require.Equal(t, http.StatusOK, code)
+	assert.Len(t, body, 100)
+
+	code, body = httpGet(t, url, math.MaxInt64)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, 50000, strings.Count(body, "\n"))
+	assert.True(t, strings.HasPrefix(body, "0,name-0\n"), body[:20])
+	assert.True(t, strings.HasSuffix(body, "name-49999\n"), body[len(body)-20:])
+
+	httpFinish(t, part, parts)
+	assert.NoError(t, df.Err())
+
+	files, err := filepath.Glob(filepath.Join(tempDir, "duckdb-http-*"))
+	require.NoError(t, err)
+	assert.Empty(t, files)
+}
+
+// The file spool keeps all bytes past the memory limit, and removes its file.
+func TestDuckDbHttpStreamSpoolFile(t *testing.T) {
+	defer func(v int64) { HttpReplayMemMax = v }(HttpReplayMemMax)
+	HttpReplayMemMax = 1024
+	tempDir := t.TempDir()
+	t.Setenv("SLING_TEMP_DIR", tempDir)
+
+	part, parts, df, cancel := httpStreamTest(t, 50000, "http_spool=file")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	_, first := httpGet(t, url, math.MaxInt64)
+	files, err := filepath.Glob(filepath.Join(tempDir, "duckdb-http-*"))
+	require.NoError(t, err)
+	assert.Len(t, files, 1)
+
+	code, again := httpGet(t, url, math.MaxInt64)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, first, again)
+
+	httpFinish(t, part, parts)
+	assert.NoError(t, df.Err())
+
+	files, err = filepath.Glob(filepath.Join(tempDir, "duckdb-http-*"))
+	require.NoError(t, err)
+	assert.Empty(t, files)
+}
+
+func TestDuckDbHttpSpoolPolicy(t *testing.T) {
+	cases := []struct {
+		props  []string
+		format dbio.FileType
+		spool  HttpSpool
+	}{
+		{format: dbio.FileTypeArrow, spool: HttpSpoolMemory},
+		{format: dbio.FileTypeCsv, spool: HttpSpoolFile},
+		{props: []string{"motherduck_token=x"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"type=motherduck"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"instance=md:my_db"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"http_spool=file"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"http_spool=MEMORY"}, format: dbio.FileTypeCsv, spool: HttpSpoolMemory},
+		{props: []string{"motherduck_token=x", "http_spool=memory"}, format: dbio.FileTypeArrow, spool: HttpSpoolMemory},
+		{props: []string{"http_spool=bad"}, format: dbio.FileTypeArrow, spool: HttpSpoolMemory},
+	}
+	for _, c := range cases {
+		duck := NewDuckDb(context.Background(), c.props...)
+		assert.Equal(t, c.spool, duck.httpSpool(c.format), c.props, c.format)
+	}
+}
+
+// A query that returns before it reads to the end ends the batch, and the
+// writer does not block on the rest.
+func TestDuckDbHttpStreamQueryDoneWithoutEOF(t *testing.T) {
+	part, parts, _, cancel := httpStreamTest(t, 200000, "http_spool=memory")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	code, body := httpGet(t, url, 1<<20)
+	require.Equal(t, http.StatusOK, code)
+	assert.Len(t, body, 1<<20)
+
+	httpFinish(t, part, parts)
+}
+
+// TestDuckDbArrowFiles checks the arrow_file import: each part is one file in
+// the temp folder, and no file stays after a load, a failed INSERT or a cancel.
+func TestDuckDbArrowFiles(t *testing.T) {
+	const rows = 200000
+
+	makeDf := func(t *testing.T) *Dataflow {
 		columns := NewColumnsFromFields("id", "name")
-		columns[0].Type = IntegerType
+		columns[0].Type = BigIntType
 		columns[1].Type = StringType
 		data := NewDataset(columns)
 		for i := 0; i < rows; i++ {
@@ -1653,61 +1881,137 @@ func TestDuckDbHttpStreamReread(t *testing.T) {
 		}
 		df, err := MakeDataFlow(data.Stream())
 		require.NoError(t, err)
-
-		duck := NewDuckDb(ctx)
-		parts, err := duck.DataflowToHttpStream(df, StreamConfig{Format: dbio.FileTypeCsv})
-		require.NoError(t, err)
-		return <-parts, parts, cancel
+		return df
 	}
 
-	get := func(t *testing.T, url string, limit int64) string {
-		resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
+	setup := func(t *testing.T) (*DuckDb, string) {
+		tempDir := filepath.Join(t.TempDir(), "key=value") // not a hive partition
+		t.Setenv("SLING_TEMP_DIR", tempDir)
+		duck := NewDuckDb(context.Background())
+		t.Cleanup(func() { duck.Close() })
+		format, err := duck.SessionFormat()
 		require.NoError(t, err)
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		require.Equal(t, dbio.FileTypeArrow, format)
+		_, err = duck.Exec("create table t (id bigint not null, name varchar)")
 		require.NoError(t, err)
-		return string(body)
+		return duck, tempDir
 	}
 
-	finish := func(t *testing.T, part HttpStreamPart, parts chan HttpStreamPart) {
-		part.Done()
-		select {
-		case _, ok := <-parts:
-			assert.False(t, ok, "expected one part only")
-		case <-time.After(10 * time.Second):
-			t.Fatal("producer did not finish after Done")
+	tempFiles := func(t *testing.T, dir string) []string {
+		files, err := filepath.Glob(filepath.Join(dir, "*"))
+		require.NoError(t, err)
+		return files
+	}
+
+	t.Run("load", func(t *testing.T) {
+		duck, tempDir := setup(t)
+		df := makeDf(t)
+
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: 1 << 20})
+		require.NoError(t, err)
+		parts := 0
+		for part := range partChn {
+			assert.Contains(t, part.FromExpr, "read_arrow('"+tempDir+"/duckdb-import-")
+			// at most the part of this query and the next part are on disk
+			assert.LessOrEqual(t, len(tempFiles(t, tempDir)), 2)
+			_, err := duck.Exec(g.F("insert into t select * from %s", part.FromExpr))
+			part.Done()
+			require.NoError(t, err)
+			parts++
 		}
-	}
+		require.NoError(t, df.Err())
+		assert.Greater(t, parts, 1)
+		assert.Empty(t, tempFiles(t, tempDir))
 
-	t.Run("read again after a full read", func(t *testing.T) {
-		part, parts, cancel := stream(t)
-		defer cancel()
-		url := urlRe.FindString(part.FromExpr)
-
-		first := get(t, url, math.MaxInt64)
-		assert.Equal(t, rows, strings.Count(first, "\n"))
-
-		resp, err := http.Head(url)
+		res, err := duck.Query("select count(*) as cnt, count(distinct id) as ids, max(id) as mx from t")
 		require.NoError(t, err)
-		resp.Body.Close()
-		assert.Equal(t, first, get(t, url, math.MaxInt64))
-
-		finish(t, part, parts)
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+		assert.EqualValues(t, rows-1, cast.ToInt64(res.Rows[0][2]))
 	})
 
-	t.Run("read again after a dropped response", func(t *testing.T) {
-		part, parts, cancel := stream(t)
-		defer cancel()
-		url := urlRe.FindString(part.FromExpr)
+	t.Run("failed insert", func(t *testing.T) {
+		duck, tempDir := setup(t)
+		df := makeDf(t)
 
-		assert.Len(t, get(t, url, 100), 100)
-		again := get(t, url, math.MaxInt64)
-		assert.Equal(t, rows, strings.Count(again, "\n"))
-		assert.True(t, strings.HasSuffix(again, "name-"+cast.ToString(rows-1)+"\n"), again[len(again)-50:])
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: 1 << 20})
+		require.NoError(t, err)
+		part := <-partChn
+		_, err = duck.Exec(g.F("insert into t select null, name from %s", part.FromExpr))
+		part.Done()
+		require.Error(t, err)
+		part.Cancel() // the consumer leaves the loop
 
-		finish(t, part, parts)
+		select {
+		case <-waitClosed(partChn):
+		case <-time.After(10 * time.Second):
+			t.Fatal("producer did not finish after Cancel")
+		}
+		assert.Empty(t, tempFiles(t, tempDir))
 	})
+
+	t.Run("cancel", func(t *testing.T) {
+		duck, tempDir := setup(t)
+		df := makeDf(t)
+
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: 1 << 20})
+		require.NoError(t, err)
+		part := <-partChn
+		// the next part is written while this one is not loaded
+		require.Eventually(t, func() bool { return len(tempFiles(t, tempDir)) == 2 }, 10*time.Second, 10*time.Millisecond)
+		df.Context.Cancel()
+
+		select {
+		case <-waitClosed(partChn):
+		case <-time.After(10 * time.Second):
+			t.Fatal("producer did not finish after the dataflow cancel")
+		}
+		part.Done()
+		assert.Empty(t, tempFiles(t, tempDir))
+	})
+
+	t.Run("source error", func(t *testing.T) {
+		duck, tempDir := setup(t)
+
+		columns := NewColumnsFromFields("id")
+		columns[0].Type = BigIntType
+		i := 0
+		ds := NewDatastreamIt(context.Background(), columns, func(it *Iterator) bool {
+			if i == 50000 {
+				it.Context.CaptureErr(g.Error("boom"))
+				return false
+			}
+			it.Row = []any{int64(i)}
+			i++
+			return true
+		})
+		require.NoError(t, ds.Start())
+		df, err := MakeDataFlow(ds)
+		require.NoError(t, err)
+
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow})
+		require.NoError(t, err)
+		loaded := 0
+		for part := range partChn {
+			loaded++
+			part.Done()
+		}
+		assert.Zero(t, loaded, "no part of a failed stream is loaded")
+		require.Error(t, df.Err())
+		assert.Contains(t, df.Err().Error(), "boom")
+		assert.Empty(t, tempFiles(t, tempDir))
+	})
+}
+
+// waitClosed drains ch and closes the returned channel when ch is closed.
+func waitClosed[T any](ch chan T) chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		for range ch {
+		}
+		close(done)
+	}()
+	return done
 }
 
 // TestDuckDbHttpStreamFileMaxBytes checks that FileMaxBytes splits an Arrow

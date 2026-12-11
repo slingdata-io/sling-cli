@@ -5189,3 +5189,45 @@
     - committed iceberg snapshot
     - iceberg cdc counts
     - execution succeeded
+# DuckDB-family imports use temp Arrow files by default (copy_method arrow_file,
+# SLING-778). arrow_http stays selectable. No temp file stays after a load or
+# after a failed INSERT.
+- id: 1168
+  name: 'DuckDB, DuckLake and MotherDuck imports with arrow_file and arrow_http leave no temp file'
+  group: duckdb
+  run: |
+    set -e
+    tmp="$PWD/temp/duckdb_import_1161/tmp"
+    rm -rf temp/duckdb_import_1161 && mkdir -p "$tmp" temp/duckdb_import_1161/ducklake_data
+    export SLING_TEMP_DIR="$tmp"
+    no_temp_files() { if ls "$tmp" | grep -q '^duckdb-'; then echo "FAIL: temp files left after $1"; exit 1; fi; echo "SUCCESS: no temp file left after $1"; }
+    for m in arrow_file arrow_http; do
+      export DUCK_IMPORT="{type: duckdb, instance: temp/duckdb_import_1161/$m.duckdb, copy_method: $m}"
+      sling run -d -r tests/replications/r.174.duckdb_import_method.yaml
+      no_temp_files "$m load"
+      sling conns exec DUCK_IMPORT "create or replace table main.import_method_fail (id bigint check (id < 500), first_name varchar)"
+      if sling run -d --src-stream file://tests/files/test1.csv --tgt-conn DUCK_IMPORT --tgt-object main.import_method_fail --mode truncate --select id,first_name --tgt-options '{direct_insert: true, file_max_rows: 250}'; then
+        echo "FAIL: the $m insert must fail on the check constraint"; exit 1
+      fi
+      no_temp_files "$m failed insert"
+    done
+    export DUCK_IMPORT='{type: ducklake, catalog_conn_string: "temp/duckdb_import_1161/meta.sqlite", data_path: "temp/duckdb_import_1161/ducklake_data/"}'
+    sling run -d -r tests/replications/r.174.duckdb_import_method.yaml
+    no_temp_files "ducklake load"
+    sling run -d --src-stream file://tests/files/test1.csv --tgt-conn MOTHERDUCK --tgt-object main.import_method_1161 --mode full-refresh --tgt-options '{file_max_rows: 250}'
+    sling conns exec MOTHERDUCK "drop table if exists main.import_method_1161"
+    no_temp_files "motherduck load"
+  output_contains:
+    - 'duckdb arrow file 3:'
+    - 'duckdb http batch 3: sent'
+    - 'replay=memory'
+    - 'CHECK constraint failed'
+    - 'SUCCESS: no temp file left after arrow_file load'
+    - 'SUCCESS: no temp file left after arrow_file failed insert'
+    - 'SUCCESS: no temp file left after arrow_http load'
+    - 'SUCCESS: no temp file left after arrow_http failed insert'
+    - 'SUCCESS: no temp file left after ducklake load'
+    - 'SUCCESS: no temp file left after motherduck load'
+  output_does_not_contain:
+    - 'duckdb reads the http batch again'
+    - 'is deprecated'
