@@ -60,8 +60,10 @@ func (conn *DuckLakeConn) Init() error {
 
 	// Initialize DuckDB instance (inheriting from DuckDbConn)
 	conn.duck = iop.NewDuckDb(conn.Context().Ctx, g.MapToKVArr(conn.properties)...)
-	if conn.duck.GetProp("duckdb_version") == "" && os.Getenv("DUCKDB_VERSION") == "" {
-		conn.duck.SetProp("duckdb_version", iop.DuckDbVersionDuckLake)
+	// a 2.x write upgrades a duckdb catalog file, so a 1.x catalog stays on 1.x.
+	// Other catalog types use the default.
+	if conn.CatalogType == "duckdb" {
+		conn.duck.PinFileVersion(conn.CatalogConnStr)
 	}
 
 	if err := conn.initExtensions(); err != nil {

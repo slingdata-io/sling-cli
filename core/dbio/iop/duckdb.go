@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"fmt"
 	"io"
 	stdnet "net"
@@ -33,17 +34,15 @@ import (
 )
 
 var (
-	DuckDbVersion   = "1.5.5" // pinned until 2.0 is ready
-	DuckDbVersionMD = "1.5.5"
-	// a DuckDB 2.0 write upgrades a DuckLake catalog file, and older clients
-	// cannot open it after that, so DuckLake stays on 1.5.5 by default
-	DuckDbVersionDuckLake = "1.5.5"
-	DuckDbUseTempFile     = false
-	duckDbReadOnlyHint    = "/* -readonly */"
-	duckDbSOFMarker       = "___start_of_duckdb_result___"
-	duckDbEOFMarker       = "___end_of_duckdb_result___"
-	DuckDbURISeparator    = "|-|+|"
-	duckDbProcDiedMsg     = "duckdb process exited before query completed"
+	DuckDbVersion      = "2.0.1"
+	DuckDbVersionV1    = "1.5.5" // for an existing file in the 1.x storage format
+	DuckDbVersionMD    = "1.5.5"
+	DuckDbUseTempFile  = false
+	duckDbReadOnlyHint = "/* -readonly */"
+	duckDbSOFMarker    = "___start_of_duckdb_result___"
+	duckDbEOFMarker    = "___end_of_duckdb_result___"
+	DuckDbURISeparator = "|-|+|"
+	duckDbProcDiedMsg  = "duckdb process exited before query completed"
 )
 
 // IsDuckDbProcDeath reports whether err comes from a duckdb sidecar that died mid-query.
@@ -2130,13 +2129,14 @@ func (duck *DuckDb) Quote(col string) (qName string) {
 }
 
 // ResolveVersion gives the DuckDB version to use: the argument, else
-// DUCKDB_VERSION, else the MotherDuck pin, else DuckDbVersion. The result has
+// DUCKDB_VERSION, else the MotherDuck pin (a token or an "md:" instance), else
+// DuckDbVersion. A caller pins an existing file first (PinFileVersion). The result has
 // no "v" and three parts, as the release tags.
 func (duck *DuckDb) ResolveVersion(version string) string {
 	if version == "" {
 		if val := os.Getenv("DUCKDB_VERSION"); val != "" {
 			version = val
-		} else if duck.GetProp("motherduck_token") != "" {
+		} else if duck.GetProp("motherduck_token") != "" || strings.HasPrefix(duck.GetProp("instance"), "md:") {
 			version = DuckDbVersionMD
 		} else {
 			version = DuckDbVersion
@@ -2148,6 +2148,93 @@ func (duck *DuckDb) ResolveVersion(version string) string {
 		version += ".0"
 	}
 	return version
+}
+
+// DuckDbFileHeader is the storage version of a DuckDB database file.
+type DuckDbFileHeader struct {
+	VersionNumber  uint64 // 64 for DuckDB 1.x files, 999 for 2.x files
+	Serialization  uint64 // serialization_compatibility of the active database header
+	LibraryVersion string // the DuckDB that made the file, for example v1.5.5
+}
+
+// ReadDuckDbFileHeader reads the storage version of a DuckDB database file
+// without opening it.
+func ReadDuckDbFileHeader(path string) (h DuckDbFileHeader, err error) {
+	const headerSize = 4096
+	f, err := os.Open(path)
+	if err != nil {
+		return h, g.Error(err, "could not read duckdb file header")
+	}
+	defer f.Close()
+
+	buf := make([]byte, 3*headerSize)
+	n, err := io.ReadFull(f, buf)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return h, g.Error(err, "could not read duckdb file header")
+	}
+	if n < 12 || string(buf[8:12]) != "DUCK" {
+		return h, g.Error("not a duckdb file (no DUCK magic): %s", path)
+	}
+	if n < len(buf) {
+		return h, g.Error("duckdb file is shorter than its headers: %s", path)
+	}
+
+	h.VersionNumber = binary.LittleEndian.Uint64(buf[12:20])
+	h.LibraryVersion, _, _ = strings.Cut(string(buf[52:84]), "\x00")
+
+	// two database headers; the one with the higher iteration is active
+	var iteration uint64
+	for _, offset := range []int{headerSize, 2 * headerSize} {
+		if it := binary.LittleEndian.Uint64(buf[offset+8 : offset+16]); it >= iteration {
+			iteration = it
+			h.Serialization = binary.LittleEndian.Uint64(buf[offset+56 : offset+64])
+		}
+	}
+	return h, nil
+}
+
+// NeedsV2 is true when DuckDB 1.x cannot open the file. A DuckLake catalog
+// written by 2.x keeps version 68 in the main header, so the serialization
+// counts too.
+func (h DuckDbFileHeader) NeedsV2() bool {
+	return h.VersionNumber > 68 || h.Serialization > 7
+}
+
+// DuckDbVersionForFile gives the DuckDB CLI version for an existing database
+// file: DuckDbVersionV1 for a 1.x file, DuckDbVersion for a 2.x file. It gives
+// "" for a new file, or when the header cannot be read (the default applies).
+func DuckDbVersionForFile(path string) (version string, reason string) {
+	if path == "" || !g.PathExists(path) {
+		return "", ""
+	}
+	h, err := ReadDuckDbFileHeader(path)
+	if err != nil {
+		g.Debug("duckdb: could not detect the storage version, using the default: %s", err.Error())
+		return "", ""
+	}
+	version = lo.Ternary(h.NeedsV2(), DuckDbVersion, DuckDbVersionV1)
+	reason = g.F("duckdb: %s has storage %d/%d (written by %s), using DuckDB %s",
+		path, h.VersionNumber, h.Serialization, h.LibraryVersion, version)
+	return version, reason
+}
+
+// PinFileVersion sets duckdb_version from the storage version of an existing
+// database file, so that the CLI and libduckdb of a run can open it and do not
+// upgrade it. A version that the user sets (duckdb_version, DUCKDB_VERSION,
+// DUCKDB_PATH), storage_version and MotherDuck skip the detection.
+func (duck *DuckDb) PinFileVersion(path string) {
+	if duck.GetProp("duckdb_version") != "" || os.Getenv("DUCKDB_VERSION") != "" ||
+		os.Getenv("DUCKDB_PATH") != "" || duck.GetProp("storage_version") != "" ||
+		duck.GetProp("motherduck_token") != "" {
+		return
+	}
+	if wd := duck.GetProp("working_dir"); wd != "" && path != "" && !filepath.IsAbs(path) {
+		path = filepath.Join(wd, path) // the CLI runs in working_dir
+	}
+	if version, reason := DuckDbVersionForFile(path); version != "" {
+		g.Debug(reason)
+		duck.SetProp("duckdb_version", version)
+	}
 }
 
 // duckDbPlatform gives the platform name of the DuckDB release assets.

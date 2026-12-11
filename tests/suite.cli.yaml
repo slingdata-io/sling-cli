@@ -4162,13 +4162,13 @@
     cp "$HOME/.sling/env.yaml" /tmp/sling_864/home/env.yaml
     sling run --src-conn MOTHERDUCK --src-stream 'select 1 as a' --tgt-object file:///tmp/sling_864/out.csv
     ls /tmp/sling_864/home/bin/duckdb
-    test -d /tmp/sling_864/home/bin/duckdb/2.0.0 && echo 'UNEXPECTED duckdb 2.0.0 download'
+    test -d /tmp/sling_864/home/bin/duckdb/2.0.1 && echo 'UNEXPECTED duckdb 2.0.1 download'
     echo 'done 864'
   output_contains:
     - 'execution succeeded'
     - 'done 864'
   output_does_not_contain:
-    - 'UNEXPECTED duckdb 2.0.0 download'
+    - 'UNEXPECTED duckdb 2.0.1 download'
 
 # SLING-237: a custom table_ddl without a metadata column (_sling_*) fails early with a clear message.
 - id: 865
@@ -5411,3 +5411,112 @@
     - 'lib next to cli'
   output_does_not_contain:
     - 'installing ADBC driver duckdb via dbc'
+
+# SLING-803: DuckDB 2.0.1 is the default. An existing 1.x file stays on DuckDB 1.5.5 (no upgrade).
+- id: 1173
+  name: 'DuckDB file version: a 1.x file stays on DuckDB 1.5.5'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    DUCK_1162: 'duckdb:///tmp/sling_1162/v1.duckdb'
+  run: |
+    /bin/rm -rf /tmp/sling_1162 && mkdir -p /tmp/sling_1162
+    DUCKDB_VERSION=1.5.5 sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1162 --tgt-object main.t
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1162 --tgt-object main.t2
+    sling conns exec DUCK_1162 "select 'ver=' || version() as res"
+    DUCKDB_VERSION=1.5.5 sling conns exec DUCK_1162 "select 'cnt=' || ((select count(*) from main.t) + (select count(*) from main.t2)) as res"
+    /bin/rm -rf /tmp/sling_1162
+  output_contains:
+    - 'has storage 64/1 (written by v1.5.5), using DuckDB 1.5.5'
+    - 'ver=v1.5.5'
+    - 'cnt=2000'
+
+# SLING-803: a new file gets DuckDB 2.0.1. DuckDB 1.5.5 cannot open it, and the hint says why.
+- id: 1174
+  name: 'DuckDB file version: a new file gets DuckDB 2.0.1'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    DUCK_1163: 'duckdb:///tmp/sling_1163/v2.duckdb'
+  run: |
+    /bin/rm -rf /tmp/sling_1163 && mkdir -p /tmp/sling_1163
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1163 --tgt-object main.t
+    sling conns exec DUCK_1163 "select 'ver=' || version() as res"
+    DUCKDB_VERSION=1.5.5 sling run --src-conn DUCK_1163 --src-stream main.t --tgt-object file:///tmp/sling_1163/out.csv || echo 'old read failed 1163'
+    /bin/rm -rf /tmp/sling_1163
+  output_contains:
+    - 'ver=v2.0.1'
+    - 'created with an newer version of DuckDB'
+    - 'Sling picks the DuckDB version from the file'
+    - 'old read failed 1163'
+
+# SLING-803: storage_version v1.5.0 makes a 2.0.1 file that DuckDB 1.5.5 can open.
+- id: 1175
+  name: 'DuckDB file version: storage_version v1.5.0 stays readable by 1.5.5'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    DUCK_1164: 'duckdb:///tmp/sling_1164/sv.duckdb?storage_version=v1.5.0'
+  run: |
+    /bin/rm -rf /tmp/sling_1164 && mkdir -p /tmp/sling_1164
+    sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1164 --tgt-object main.t
+    sling conns exec DUCK_1164 "select 'ver=' || version() as res"
+    DUCKDB_VERSION=1.5.5 sling conns exec DUCK_1164 "select 'cnt=' || count(*) as res from main.t"
+    /bin/rm -rf /tmp/sling_1164
+  output_contains:
+    - 'ver=v2.0.1'
+    - 'cnt=1000'
+
+# SLING-803: a DuckLake duckdb catalog made by 1.5.5 stays on 1.5.5, so a default run does not upgrade it.
+- id: 1176
+  name: 'DuckLake file version: a 1.x duckdb catalog stays readable by 1.5.5'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    LAKE_1165: '{type: ducklake, catalog_conn_string: "/tmp/sling_1165/meta.ducklake", data_path: "/tmp/sling_1165/data/"}'
+  run: |
+    /bin/rm -rf /tmp/sling_1165 && mkdir -p /tmp/sling_1165/data
+    DUCKDB_VERSION=1.5.5 sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1165 --tgt-object main.t
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1165 --tgt-object main.t2
+    DUCKDB_VERSION=1.5.5 sling conns exec LAKE_1165 "select 'cnt=' || ((select count(*) from main.t) + (select count(*) from main.t2)) as res"
+    /bin/rm -rf /tmp/sling_1165
+  output_contains:
+    - 'meta.ducklake has storage 68/7 (written by v1.5.5), using DuckDB 1.5.5'
+    - 'cnt=2000'
+
+# SLING-803: a DuckLake sqlite catalog made by 1.5.5 gets the default (2.0.1). The 2.0.1 write does not migrate the catalog, so DuckDB 1.5.5 still reads it.
+- id: 1177
+  name: 'DuckLake file version: a 1.x sqlite catalog stays readable by 1.5.5 after a 2.0.1 write'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    LAKE_1166: '{type: ducklake, catalog_type: sqlite, catalog_conn_string: "/tmp/sling_1166/meta.sqlite", data_path: "/tmp/sling_1166/data/"}'
+  run: |
+    /bin/rm -rf /tmp/sling_1166 && mkdir -p /tmp/sling_1166/data
+    DUCKDB_VERSION=1.5.5 sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1166 --tgt-object main.t
+    sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1166 --tgt-object main.t2
+    sling conns exec LAKE_1166 "select 'ver=' || version() || ' catalog=' || value as res from __ducklake_metadata_ducklake.ducklake_metadata where key = 'version'"
+    DUCKDB_VERSION=1.5.5 sling conns exec LAKE_1166 "select 'cnt=' || ((select count(*) from main.t) + (select count(*) from main.t2)) as res"
+    /bin/rm -rf /tmp/sling_1166
+  output_contains:
+    - 'ver=v2.0.1 catalog=1.0'
+    - 'cnt=2000'
+
+# SLING-803: a new DuckLake catalog made by the default (2.0.1) is version 1.1. DuckDB 1.5.5 cannot read it, and the hint says why.
+- id: 1167
+  name: 'DuckLake file version: a new sqlite catalog is DuckLake 1.1'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    LAKE_1167: '{type: ducklake, catalog_type: sqlite, catalog_conn_string: "/tmp/sling_1167/meta.sqlite", data_path: "/tmp/sling_1167/data/"}'
+  run: |
+    /bin/rm -rf /tmp/sling_1167 && mkdir -p /tmp/sling_1167/data
+    sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1167 --tgt-object main.t
+    sling conns exec LAKE_1167 "select 'ver=' || version() || ' catalog=' || value as res from __ducklake_metadata_ducklake.ducklake_metadata where key = 'version'"
+    DUCKDB_VERSION=1.5.5 sling run --src-conn LAKE_1167 --src-stream main.t --tgt-object file:///tmp/sling_1167/out.csv || echo 'old read failed 1167'
+    /bin/rm -rf /tmp/sling_1167
+  output_contains:
+    - 'ver=v2.0.1 catalog=1.1'
+    - 'catalog version is 1.1, but the extension requires version 1.0'
+    - 'A DuckDB 2.x made or migrated this DuckLake catalog'
+    - 'old read failed 1167'

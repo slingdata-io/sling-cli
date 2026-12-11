@@ -139,15 +139,18 @@ func TestErrorHelper(t *testing.T) {
 
 	t.Run("duckdb 2.0 hints", func(t *testing.T) {
 		cases := map[string]string{
-			"IO Error: Trying to read a database file with version number 999, but we can only read versions between 64 and 68.\nThe database file was created with an newer version of DuckDB.": "storage_version",
-			"Binder Error: Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax":                                                                                    "lambda x: x + 1",
-			"Invalid Input Error: MERGE INTO command cannot affect the same target row more than once.":                                                                                          "duplicate primary key",
-			"Not implemented Error: Only DuckLake versions 0.1 to 1.0 are supported":                                                                                                             "migrate the DuckLake catalog",
-			`Error opening "c.ducklake": file was written with a storage version greater than the latest version supported by this DuckDB instance.`:                                             "writes to a catalog that is a DuckDB file",
+			"IO Error: Trying to read a database file with version number 999, but we can only read versions between 64 and 68.\nThe database file was created with an newer version of DuckDB.":                "Sling picks the DuckDB version from the file",
+			"Binder Error: Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax":                                                                                                   "lambda x: x + 1",
+			"Invalid Input Error: MERGE INTO command cannot affect the same target row more than once.":                                                                                                         "duplicate primary key",
+			"Not implemented Error: Only DuckLake versions 0.1 to 1.0 are supported":                                                                                                                            "migrate the DuckLake catalog",
+			`Error opening "c.ducklake": file was written with a storage version greater than the latest version supported by this DuckDB instance.`:                                                            "DuckDB 1.x cannot open a DuckLake catalog that is a DuckDB file",
+			"Invalid Input Error: DuckLake catalog version mismatch: catalog version is 1.1, but the extension requires version 1.0. To automatically migrate, set AUTOMATIC_MIGRATION to TRUE when attaching.": "made or migrated this DuckLake catalog",
+			"cannot initialize database with storage version 7 - which is lower than what the database itself uses (69)":                                                                                        "Remove `storage_version`",
 		}
 		for msg, want := range cases {
 			assert.Contains(t, ErrorHelper(g.Error(msg), dbio.TypeDbDuckDb), want, msg)
 		}
+		assert.Contains(t, ErrorHelper(g.Error("IO Error: Trying to read a database file with version number 999, but we can only read versions between 64 and 68.\nThe database file was created with an newer version of DuckDB."), dbio.TypeDbDuckDb), "storage_version: v1.5.0")
 	})
 }
 

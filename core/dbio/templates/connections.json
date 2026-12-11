@@ -218,8 +218,8 @@
         },
         "duckdb_version": {
           "type": "string",
-          "description": "DuckDB CLI version to use",
-          "examples": ["2.0.0", "1.5.5"]
+          "description": "DuckDB CLI version. Default: from an existing file (1.5.5 for a 1.x file, 2.0.1 for a 2.x file), else 2.0.1. MotherDuck default: 1.5.5.",
+          "examples": ["2.0.1", "1.5.5"]
         },
         "extensions": {
           "type": "array",
@@ -1730,7 +1730,8 @@
         },
         "duckdb_version": {
           "type": "string",
-          "description": "DuckDB CLI version to use"
+          "description": "DuckDB CLI version. Default: from an existing duckdb catalog file (1.5.5 for a 1.x file, 2.0.1 for a 2.x file), else 2.0.1.",
+          "examples": ["2.0.1", "1.5.5"]
         },
         "extensions": {
           "type": "array",

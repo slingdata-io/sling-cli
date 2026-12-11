@@ -23,6 +23,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/flarco/g"
 	"github.com/flarco/g/process"
+	"github.com/samber/lo"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/spf13/cast"
@@ -2145,7 +2146,7 @@ func TestDuckDbLogWarnings(t *testing.T) {
 func TestDuckDbStorageVersion(t *testing.T) {
 	makeFile := func(props ...string) string {
 		dbPath := filepath.Join(t.TempDir(), "s.duckdb")
-		duck := NewDuckDb(context.Background(), append(props, "instance="+dbPath, "duckdb_version=2.0.0")...)
+		duck := NewDuckDb(context.Background(), append(props, "instance="+dbPath, "duckdb_version="+DuckDbVersion)...)
 		_, err := duck.Exec("create table t as select 1 as a")
 		require.NoError(t, err)
 		require.NoError(t, duck.Close())
@@ -2153,18 +2154,119 @@ func TestDuckDbStorageVersion(t *testing.T) {
 	}
 
 	readOld := func(dbPath string) error {
-		duck := NewDuckDb(context.Background(), "instance="+dbPath, "duckdb_version=1.5.5")
+		duck := NewDuckDb(context.Background(), "instance="+dbPath, "duckdb_version="+DuckDbVersionV1)
 		defer duck.Close()
 		_, err := duck.Query("select * from t")
 		return err
 	}
 
-	assert.NoError(t, readOld(makeFile("storage_version=v1.5.6")))
+	v15File := makeFile("storage_version=v1.5.0")
+	h, err := ReadDuckDbFileHeader(v15File)
+	require.NoError(t, err)
+	assert.EqualValues(t, 68, h.VersionNumber)
+	assert.EqualValues(t, 7, h.Serialization)
+	assert.NoError(t, readOld(v15File))
 
-	err := readOld(makeFile())
+	err = readOld(makeFile())
 	if assert.Error(t, err) {
 		assert.Contains(t, err.Error(), "created with an newer version of DuckDB")
 	}
+}
+
+// The storage version of a file picks the DuckDB CLI: 1.x files stay on
+// DuckDbVersionV1, 2.x files use DuckDbVersion.
+func TestDuckDbFileHeader(t *testing.T) {
+	dir := t.TempDir()
+	write := func(dbPath, version string, sql string, props ...string) {
+		duck := NewDuckDb(context.Background(), append(props, "instance="+dbPath, "duckdb_version="+version)...)
+		_, err := duck.Exec(sql)
+		require.NoError(t, err, "%s on %s", version, dbPath)
+		require.NoError(t, duck.Close())
+	}
+	check := func(dbPath string, version, serialization uint64, needsV2 bool) {
+		h, err := ReadDuckDbFileHeader(dbPath)
+		require.NoError(t, err)
+		assert.Equal(t, version, h.VersionNumber, dbPath)
+		assert.Equal(t, serialization, h.Serialization, dbPath)
+		assert.Equal(t, needsV2, h.NeedsV2(), dbPath)
+		assert.True(t, strings.HasPrefix(h.LibraryVersion, "v"), h.LibraryVersion)
+		want, reason := DuckDbVersionForFile(dbPath)
+		assert.Equal(t, lo.Ternary(needsV2, DuckDbVersion, DuckDbVersionV1), want, dbPath)
+		assert.Contains(t, reason, g.F("has storage %d/%d", version, serialization))
+	}
+
+	v1 := filepath.Join(dir, "v1.duckdb")
+	write(v1, DuckDbVersionV1, "create table t as select 1 as a")
+	check(v1, 64, 1, false)
+	h, _ := ReadDuckDbFileHeader(v1)
+	assert.Equal(t, "v"+DuckDbVersionV1, h.LibraryVersion)
+
+	// a 2.x write keeps the 1.x format of the file
+	write(v1, DuckDbVersion, "insert into t values (2)")
+	check(v1, 64, 1, false)
+
+	v2 := filepath.Join(dir, "v2.duckdb")
+	write(v2, DuckDbVersion, "create table t as select 1 as a")
+	check(v2, 999, 69, true)
+
+	v2sv := filepath.Join(dir, "v2sv.duckdb")
+	write(v2sv, DuckDbVersion, "create table t as select 1 as a", "storage_version=v1.5.0")
+	check(v2sv, 68, 7, false)
+
+	// a 2.x write upgrades a DuckLake catalog file, but keeps 68 in the main header
+	catalog := filepath.Join(dir, "lake.ducklake")
+	lakeSQL := g.F("install ducklake; load ducklake; attach 'ducklake:%s' as lake (DATA_PATH '%s'); ", catalog, filepath.Join(dir, "lake_data"))
+	duck := NewDuckDb(context.Background(), "duckdb_version="+DuckDbVersionV1)
+	_, err := duck.Exec(lakeSQL + "create table lake.t as select 1 as a")
+	duck.Close()
+	if err != nil && strings.Contains(err.Error(), "extension") {
+		t.Logf("skip the DuckLake legs, the ducklake extension did not load: %s", err)
+	} else {
+		require.NoError(t, err)
+		check(catalog, 68, 7, false)
+		duck = NewDuckDb(context.Background(), "duckdb_version="+DuckDbVersion)
+		_, err = duck.Exec(lakeSQL + "insert into lake.t values (2)")
+		duck.Close()
+		require.NoError(t, err)
+		check(catalog, 68, 69, true)
+	}
+
+	text := filepath.Join(dir, "text.duckdb")
+	require.NoError(t, os.WriteFile(text, bytes.Repeat([]byte("not a duckdb file\n"), 1000), 0644))
+	_, err = ReadDuckDbFileHeader(text)
+	assert.ErrorContains(t, err, "not a duckdb file (no DUCK magic)")
+	version, _ := DuckDbVersionForFile(text)
+	assert.Equal(t, "", version, "an unreadable header gives the default")
+
+	short := filepath.Join(dir, "short.duckdb")
+	require.NoError(t, os.WriteFile(short, append(make([]byte, 8), append([]byte("DUCK"), make([]byte, 88)...)...), 0644))
+	_, err = ReadDuckDbFileHeader(short)
+	assert.ErrorContains(t, err, "duckdb file is shorter than its headers")
+
+	version, reason := DuckDbVersionForFile(filepath.Join(dir, "missing.duckdb"))
+	assert.Equal(t, "", version)
+	assert.Equal(t, "", reason)
+
+	// PinFileVersion: a version that the user sets wins
+	t.Setenv("DUCKDB_VERSION", "")
+	t.Setenv("DUCKDB_PATH", "")
+	pinned := func(path string, props ...string) string {
+		duck := NewDuckDb(context.Background(), props...)
+		duck.PinFileVersion(path)
+		return duck.GetProp("duckdb_version")
+	}
+	assert.Equal(t, DuckDbVersionV1, pinned(v1))
+	assert.Equal(t, DuckDbVersion, pinned(v2))
+	assert.Equal(t, "", pinned(filepath.Join(dir, "missing.duckdb")))
+	assert.Equal(t, DuckDbVersionV1, pinned("v1.duckdb", "working_dir="+dir), "relative to working_dir")
+	assert.Equal(t, "2.0.0", pinned(v1, "duckdb_version=2.0.0"))
+	assert.Equal(t, "", pinned(v2sv, "storage_version=v1.5.0"))
+	assert.Equal(t, "", pinned(v1, "motherduck_token=x"))
+	t.Setenv("DUCKDB_PATH", "/some/duckdb")
+	assert.Equal(t, "", pinned(v1))
+	t.Setenv("DUCKDB_PATH", "")
+	t.Setenv("DUCKDB_VERSION", DuckDbVersion)
+	assert.Equal(t, "", pinned(v1))
 }
 
 func TestEnsureBinDuckDBPathVersion(t *testing.T) {
@@ -2216,6 +2318,7 @@ func TestDuckDbLibAsset(t *testing.T) {
 	assert.Equal(t, "1.5.5", duck.ResolveVersion("1.5.5"))
 	t.Setenv("DUCKDB_VERSION", "")
 	assert.Equal(t, DuckDbVersionMD, NewDuckDb(context.Background(), "motherduck_token=x").ResolveVersion(""))
+	assert.Equal(t, DuckDbVersionMD, NewDuckDb(context.Background(), "instance=md:my_db").ResolveVersion(""), "token from the env")
 
 	// DUCKDB_LIB_PATH sets the file
 	libFile := filepath.Join(t.TempDir(), "libduckdb.dylib")

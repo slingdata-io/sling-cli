@@ -56,6 +56,11 @@ func (conn *DuckDbConn) Init() error {
 	// init duckdb instance
 	conn.duck = iop.NewDuckDb(conn.Context().Ctx, g.MapToKVArr(conn.properties)...)
 
+	// before BaseConn.Init, so that the ADBC libduckdb gets the same version
+	if file := conn.GetProp("instance"); conn.BaseConn.Type == dbio.TypeDbDuckDb && file != ":memory:" && !strings.HasPrefix(file, "quack:") {
+		conn.duck.PinFileVersion(file)
+	}
+
 	if err := conn.initExtensions(); err != nil {
 		return err
 	}

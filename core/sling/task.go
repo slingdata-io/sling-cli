@@ -736,9 +736,13 @@ func ErrorHelper(err error, connTypes ...dbio.Type) (helpString string) {
 
 		switch {
 		case contains("trying to read a database file with version number") && contains("created with an newer version of duckdb"):
-			helpString = "A newer DuckDB (2.0 or later) made this database file. Set `duckdb_version` (or the DUCKDB_VERSION env var) to 2.0 or later. To make files that older DuckDB versions can open, set the `storage_version` property (for example `v1.5.6`). See https://docs.slingdata.io/connections/database-connections/duckdb"
+			helpString = "A DuckDB 2.x made this database file, and this run used DuckDB 1.x. Sling picks the DuckDB version from the file when `duckdb_version` and DUCKDB_VERSION are not set. Remove the pin, or set it to 2.0.1. To make files that DuckDB 1.x can open, set `storage_version: v1.5.0`. See https://docs.slingdata.io/connections/database-connections/duckdb"
 		case contains("written with a storage version greater than the latest version supported"):
-			helpString = "A newer DuckDB (2.0 or later) wrote this file. For DuckLake, this happens when DuckDB 2.0 writes to a catalog that is a DuckDB file. Set `duckdb_version` (or the DUCKDB_VERSION env var) to 2.0 or later."
+			helpString = "A newer DuckDB (2.0 or later) wrote this file. For DuckLake, this happens when DuckDB 2.0 writes to a catalog that is a DuckDB file. Set `duckdb_version` (or the DUCKDB_VERSION env var) to 2.0 or later. After a DuckDB 2.x write, DuckDB 1.x cannot open a DuckLake catalog that is a DuckDB file."
+		case contains("cannot initialize database with storage version") && contains("lower than what the database itself uses"):
+			helpString = "A DuckDB 2.x upgraded this database file (for example a DuckLake catalog that is a DuckDB file). The storage version of an existing file cannot go down. Remove `storage_version` (or the STORAGE_VERSION option of the ATTACH). DuckDB 1.x cannot open the file after a DuckDB 2.x upgrade."
+		case contains("ducklake catalog version mismatch") && contains("catalog version is 1.1"):
+			helpString = "A DuckDB 2.x made or migrated this DuckLake catalog (version 1.1), and DuckDB 1.x cannot read it. Remove the `duckdb_version` (or DUCKDB_VERSION) pin, or set it to 2.0.1."
 		case contains("deprecated lambda arrow"):
 			helpString = "DuckDB 2.0 disabled the single-arrow lambda syntax (`x -> x + 1`). Use `lambda x: x + 1` in your SQL."
 		case contains("merge into command cannot affect the same target row more than once"):

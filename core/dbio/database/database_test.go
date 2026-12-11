@@ -4985,19 +4985,80 @@ func TestQuackLiveReconnect(t *testing.T) {
 }
 
 // DuckLake stays on DuckDB 1.5.5 by default, so a write does not upgrade a shared catalog file.
+// The DuckDB CLI version of a DuckLake connection follows its duckdb catalog
+// file: a 1.x catalog stays on 1.x, so a run does not upgrade it.
 func TestDuckLakeConnDefaultVersion(t *testing.T) {
+	dir := t.TempDir()
+	catalog := filepath.Join(dir, "c.ducklake")
 	version := func(props ...string) string {
-		conn, err := NewConn("ducklake://", append([]string{"catalog_conn_string=/tmp/c.ducklake", "data_path=/tmp/lake"}, props...)...)
+		conn, err := NewConn("ducklake://", append([]string{"catalog_conn_string=" + catalog, "data_path=" + filepath.Join(dir, "lake")}, props...)...)
 		require.NoError(t, err)
 		return conn.(*DuckLakeConn).duck.GetProp("duckdb_version")
 	}
 
 	t.Setenv("DUCKDB_VERSION", "")
-	assert.Equal(t, iop.DuckDbVersionDuckLake, version())
+	t.Setenv("DUCKDB_PATH", "")
+	assert.Equal(t, "", version(), "no catalog file: the default (%s)", iop.DuckDbVersion)
+
+	duck := iop.NewDuckDb(context.Background(), "duckdb_version="+iop.DuckDbVersionV1)
+	_, err := duck.Exec(g.F("install ducklake; load ducklake; attach 'ducklake:%s' as lake (DATA_PATH '%s'); create table lake.t as select 1 as a", catalog, filepath.Join(dir, "lake")))
+	duck.Close()
+	if err != nil && strings.Contains(err.Error(), "extension") {
+		t.Skipf("the ducklake extension did not load: %s", err)
+	}
+	require.NoError(t, err)
+
+	assert.Equal(t, iop.DuckDbVersionV1, version(), "a 1.x catalog file stays on 1.x")
+	assert.Equal(t, "", version("catalog_type=sqlite", "catalog_conn_string="+filepath.Join(dir, "c.sqlite")), "sqlite catalog: the default")
 	assert.Equal(t, "2.0.0", version("duckdb_version=2.0.0"))
 
 	t.Setenv("DUCKDB_VERSION", "2.0.0")
-	assert.Equal(t, "", version(), "the env var wins over the DuckLake default")
+	assert.Equal(t, "", version(), "the env var wins over the file")
+}
+
+// The DuckDB CLI version of a DuckDB connection follows its file.
+func TestDuckDbConnVersionFromFile(t *testing.T) {
+	t.Setenv("DUCKDB_VERSION", "")
+	t.Setenv("DUCKDB_PATH", "")
+	dir := t.TempDir()
+	makeFile := func(name, version string) string {
+		path := filepath.Join(dir, name)
+		duck := iop.NewDuckDb(context.Background(), "instance="+path, "duckdb_version="+version)
+		_, err := duck.Exec("create table t as select 1 as a")
+		require.NoError(t, err)
+		require.NoError(t, duck.Close())
+		return path
+	}
+	version := func(path string, props ...string) string {
+		conn, err := NewConn("duckdb://"+path, append(props, "instance="+path)...)
+		require.NoError(t, err)
+		return conn.(*DuckDbConn).duck.GetProp("duckdb_version")
+	}
+
+	v1 := makeFile("v1.duckdb", iop.DuckDbVersionV1)
+	v2 := makeFile("v2.duckdb", iop.DuckDbVersion)
+	assert.Equal(t, iop.DuckDbVersionV1, version(v1))
+	assert.Equal(t, iop.DuckDbVersion, version(v2))
+	assert.Equal(t, "", version(filepath.Join(dir, "new.duckdb")), "a new file gets the default")
+	assert.Equal(t, "", version(":memory:"))
+	assert.Equal(t, iop.DuckDbVersion, version(v1, "duckdb_version="+iop.DuckDbVersion), "the prop wins")
+
+	// the run opens a 1.x file with the 1.x CLI and keeps it readable by 1.x
+	conn, err := NewConn("duckdb://"+v1, "instance="+v1)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	data, err := conn.Query("select version() as v")
+	require.NoError(t, err)
+	assert.Equal(t, "v"+iop.DuckDbVersionV1, cast.ToString(data.Rows[0][0]))
+	_, err = conn.Exec("insert into t values (2)")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	h, err := iop.ReadDuckDbFileHeader(v1)
+	require.NoError(t, err)
+	assert.False(t, h.NeedsV2())
+
+	t.Setenv("DUCKDB_VERSION", iop.DuckDbVersion)
+	assert.Equal(t, "", version(v1), "the env var wins")
 }
 
 type fakeResult struct{ rows int64 }
