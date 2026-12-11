@@ -2588,6 +2588,26 @@ func TestIcebergMergeEngineFromProp(t *testing.T) {
 	assert.Contains(t, err.Error(), "unknown merge_engine")
 }
 
+func TestIcebergFormatVersion(t *testing.T) {
+	conn := icebergConnFor(dbio.IcebergCatalogTypeREST, icebergStorageS3)
+
+	got, err := conn.formatVersion()
+	require.NoError(t, err)
+	assert.Equal(t, 2, got)
+
+	conn.SetProp("format_version", "3")
+	got, err = conn.formatVersion()
+	require.NoError(t, err)
+	assert.Equal(t, 3, got)
+
+	for _, bad := range []string{"1", "4", "x"} {
+		conn.SetProp("format_version", bad)
+		_, err = conn.formatVersion()
+		require.Error(t, err, bad)
+		assert.Contains(t, err.Error(), "format_version must be 2 or 3")
+	}
+}
+
 func TestIcebergStorageKind(t *testing.T) {
 	assert.Equal(t, icebergStorageS3, icebergConnFor("", icebergStorageS3).icebergStorageKind())
 	assert.Equal(t, icebergStorageGCS, icebergConnFor("", icebergStorageGCS).icebergStorageKind())

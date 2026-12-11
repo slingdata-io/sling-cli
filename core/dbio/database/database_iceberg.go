@@ -1170,12 +1170,16 @@ func (conn *IcebergConn) CreateTable(tableName string, cols iop.Columns, tableDD
 		return g.Error(err, "Failed to create Iceberg schema")
 	}
 
+	formatVersion, err := conn.formatVersion()
+	if err != nil {
+		return err
+	}
+
 	// Create table options
 	createOpts := []catalog.CreateTableOpt{}
 
-	// Add table properties including format-version: 2
 	props := iceberg.Properties{
-		"format-version":               "2",
+		"format-version":               strconv.Itoa(formatVersion),
 		"write.format.default":         "parquet",
 		"write.delete.mode":            "merge-on-read",
 		"write.delete.isolation-level": "snapshot",
@@ -1190,7 +1194,7 @@ func (conn *IcebergConn) CreateTable(tableName string, cols iop.Columns, tableDD
 	createOpts = append(createOpts, catalog.WithProperties(props))
 
 	// Create the table
-	conn.LogSQL(g.F("create table %s (%s)", tableName, g.Marshal(icebergSchema)))
+	conn.LogSQL(g.F("create table %s (%s) format_version=%d", tableName, g.Marshal(icebergSchema), formatVersion))
 
 	if conn.restTransport != nil {
 		conn.restTransport.takeFailure()
@@ -1202,8 +1206,26 @@ func (conn *IcebergConn) CreateTable(tableName string, cols iop.Columns, tableDD
 	if table == nil {
 		return g.Error("CreateTable returned nil table for %s", tableName)
 	}
+	if v := table.Metadata().Version(); v != formatVersion {
+		g.Warn("catalog created %s with Iceberg format version %d, not %d", tableName, v, formatVersion)
+	}
 
 	return nil
+}
+
+// formatVersion is the Iceberg format version of new tables. v1 cannot hold
+// the delete files of a merge.
+func (conn *IcebergConn) formatVersion() (int, error) {
+	value := strings.TrimSpace(conn.GetProp("format_version"))
+	switch value {
+	case "":
+		return 2, nil
+	case "2":
+		return 2, nil
+	case "3":
+		return 3, nil
+	}
+	return 0, g.Error("format_version must be 2 or 3, got %q", value)
 }
 
 // GetCount returns -1 to skip validation

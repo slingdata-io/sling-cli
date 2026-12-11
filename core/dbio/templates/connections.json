@@ -1848,6 +1848,15 @@
           "description": "Default schema",
           "default": "main"
         },
+        "format_version": {
+          "type": "integer",
+          "description": "Iceberg table format version for tables that sling creates. Athena engine v3 cannot read v3 tables.",
+          "default": 2,
+          "enum": [
+            2,
+            3
+          ]
+        },
         "merge_engine": {
           "type": "string",
           "description": "Engine for incremental and CDC merges. duckdb: REST and S3 Tables only; writes positional deletes through the DuckDB iceberg extension",

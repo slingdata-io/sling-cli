@@ -5533,6 +5533,7 @@
     TARGET: iceberg_r2
   after: [604]
   output_contains:
+    - format_version=2
     - iceberg identifier fields not set
     - iceberg merge engine=go
     - committed iceberg snapshot
