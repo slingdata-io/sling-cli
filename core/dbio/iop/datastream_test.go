@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,99 +21,149 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/flarco/g"
-	"github.com/flarco/g/csv"
 	"github.com/samber/lo"
+	"github.com/shopspring/decimal"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestBW(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    []string
-		expected int64
-	}{
-		{
-			name:     "ASCII only",
-			input:    []string{"hello", "world", "123"},
-			expected: 16, // "hello,world,123\n" = 5+1+5+1+3+1 = 13
-		},
-		{
-			name:     "With Unicode",
-			input:    []string{"hello", "世界", "123"},
-			expected: 17, // "hello,世界,123\n" = 5+1+4+1+3+1 = 14
-		},
-		{
-			name:     "Empty strings",
-			input:    []string{"", "", ""},
-			expected: 3, // ",,\n" = 1+1+1 = 3
-		},
-		{
-			name:     "Mixed content",
-			input:    []string{"ABC", "世界", "123"},
-			expected: 15, // "ABC,世界,123\n" = 3+1+4+1+3+1 = 12
-		},
+// refCastToStringSafeMask is the old bytes counter: the string mask of a value.
+func refCastToStringSafeMask(sp *StreamProcessor, val any, valType ...ColumnType) string {
+	typ := ColumnType("")
+	if _, ok := val.(time.Time); ok {
+		typ = DatetimeType
+	}
+	if len(valType) > 0 {
+		typ = valType[0]
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Test original writeBwCsv
-			ds1 := NewDatastream(nil)
-			ds1.bwCsv = csv.NewWriter(io.Discard)
-			ds1.writeBwCsv(tt.input)
-			originalBytes := ds1.Bytes.Load()
-
-			// Test new writeBwCsvSafe
-			ds2 := NewDatastream(nil)
-			ds2.writeBwCsvSafe(tt.input)
-			safeBytes := ds2.Bytes.Load()
-
-			// Compare results
-			if originalBytes != safeBytes {
-				t.Errorf("Byte count mismatch for %s: original=%d, safe=%d",
-					tt.name, originalBytes, safeBytes)
-			}
-
-			// Verify against expected
-			if safeBytes != cast.ToUint64(tt.expected) {
-				t.Errorf("Expected %d bytes for %s, got %d",
-					tt.expected, tt.name, safeBytes)
-			}
-		})
-	}
-}
-
-// The stream changes a column type while the bytes-written processor reads
-// rows. The processor must read only its copy of the types (run with -race).
-func TestBWColumnTypeChange(t *testing.T) {
-	ds := NewDatastream(NewColumns(Column{Name: "v", Type: BigIntType}))
-	ds.StartBwProcessor()
-
-	sent := make(chan struct{})
-	go func() {
-		defer close(sent)
-		for i := 0; i < 500; i++ {
-			ds.sendBwRows([][]any{{int64(i)}})
+	switch {
+	case val == nil:
+		return ""
+	case sp.Config.BoolAsInt && typ.IsBool():
+		return "0"
+	case typ.IsBool():
+		return cast.ToString(val)
+	case typ.IsDecimal() || typ.IsFloat():
+		if _, ok := val.(decimal.Decimal); ok {
+			return "000.0000"
 		}
-	}()
-	types := []ColumnType{StringType, BigIntType}
-	for i := 0; i < 500; i++ {
-		ds.ChangeColumn(0, types[i%2])
+		return cast.ToString(val)
+	case typ.IsDate():
+		return "2006-01-02"
+	case typ.IsDatetime():
+		return "2006-01-02 15:04:05.999999 +00"
+	default:
+		return cast.ToString(val)
 	}
-	<-sent
-	ds.Close()
-
-	assert.Equal(t, []ColumnType{ds.Columns[0].Type}, *ds.bwTypes.Load())
 }
 
-// The consumer changes the values of each row in place. The byte count must
-// come from the values that the producer pushed (SLING-128).
-func TestBWConsumerChangesRows(t *testing.T) {
+func refRowBytes(sp *StreamProcessor, row []any, cols Columns) (total uint64) {
+	for i, val := range row {
+		var s string
+		if i < len(cols) {
+			s = refCastToStringSafeMask(sp, val, cols[i].Type)
+		} else {
+			s = refCastToStringSafeMask(sp, val)
+		}
+		total += uint64(len(s)) + 1
+	}
+	return total
+}
+
+type testStringer struct{}
+
+func (testStringer) String() string { return "stringer" }
+
+func TestDatastreamRowBytesParity(t *testing.T) {
+	now := time.Date(2024, 5, 6, 7, 8, 9, 123456789, time.UTC)
+	dec := decimal.RequireFromString("12345.678900")
+	bigDec := decimal.RequireFromString("-123456789012345678901234567890.123456789")
+
+	types := []ColumnType{
+		StringType, TextType, BoolType, SmallIntType, IntegerType, BigIntType,
+		DecimalType, FloatType, DateType, DatetimeType, TimestampType,
+		TimestampzType, JsonType, BinaryType, "",
+	}
+	values := []any{
+		nil, true, false, "", "abc", "1", "true", "世界", []byte("bytes"), []byte{},
+		int(0), int(-7), int8(-128), int16(300), int32(-70000), int64(math.MinInt64), int64(math.MaxInt64),
+		uint(5), uint8(255), uint16(65535), uint32(4294967295), uint64(math.MaxUint64),
+		float32(0.1), float32(-3.5e10), float32(1e-7), float64(0.1), float64(-1234.5678), float64(1e21), math.Inf(1),
+		dec, bigDec, decimal.Zero,
+		now, time.Time{},
+		map[string]any{"a": 1}, []any{1, "b"}, testStringer{}, json.Number("12.50"),
+	}
+
+	for _, boolAsInt := range []bool{false, true} {
+		for _, typ := range types {
+			t.Run(fmt.Sprintf("boolAsInt=%v/%s", boolAsInt, typ), func(t *testing.T) {
+				ds := NewDatastream(Columns{{Name: "c", Type: typ}})
+				ds.Sp.Config.BoolAsInt = boolAsInt
+				for _, val := range values {
+					row := []any{val}
+					assert.Equal(t, refRowBytes(ds.Sp, row, ds.Columns), ds.rowBytes(row), "value %#v", val)
+				}
+			})
+		}
+	}
+
+	t.Run("mixed row", func(t *testing.T) {
+		cols := Columns{
+			{Name: "id", Type: BigIntType}, {Name: "dec", Type: DecimalType}, {Name: "str", Type: StringType},
+			{Name: "flag", Type: BoolType}, {Name: "ts", Type: TimestampType}, {Name: "d", Type: DateType},
+			{Name: "f", Type: FloatType}, {Name: "n", Type: IntegerType},
+		}
+		ds := NewDatastream(cols)
+		rows := [][]any{
+			{int64(-42), dec, "x", "1", now, now, float32(0.1), int64(-9)},
+			{int64(7), int64(12), "yy", true, now, "2024-01-01", float64(2.5), nil},
+			{int64(7), 1.5, nil, false, nil, nil, dec, int8(-1)},
+			{int64(1), dec, "z", true, now, now, 0.5, 1, now, "extra", 3}, // more values than columns
+		}
+		for _, row := range rows {
+			assert.Equal(t, refRowBytes(ds.Sp, row, cols), ds.rowBytes(row), "row %#v", row)
+		}
+	})
+
+	t.Run("decimal in non-decimal column is a string length", func(t *testing.T) {
+		ds := NewDatastream(Columns{{Name: "s", Type: StringType}})
+		assert.EqualValues(t, len(dec.String())+1, ds.rowBytes([]any{dec}))
+		ds = NewDatastream(Columns{{Name: "d", Type: DecimalType}})
+		assert.EqualValues(t, 9, ds.rowBytes([]any{dec}))
+	})
+
+	t.Run("time without a column type is a datetime", func(t *testing.T) {
+		ds := NewDatastream(nil)
+		assert.EqualValues(t, 31, ds.rowBytes([]any{now}))
+	})
+
+	t.Run("bool column with a string", func(t *testing.T) {
+		ds := NewDatastream(Columns{{Name: "b", Type: BoolType}})
+		assert.EqualValues(t, 2, ds.rowBytes([]any{"1"}))
+		assert.EqualValues(t, 5, ds.rowBytes([]any{true}))
+	})
+}
+
+// No allocation for the common types.
+func TestDatastreamRowBytesNoAlloc(t *testing.T) {
+	ds := NewDatastream(Columns{
+		{Name: "i", Type: BigIntType}, {Name: "s", Type: StringType}, {Name: "f", Type: FloatType},
+		{Name: "b", Type: BoolType}, {Name: "d", Type: DateType}, {Name: "t", Type: DatetimeType},
+	})
+	row := []any{int64(-123456), "abc", float64(1234.5678), true, time.Now(), time.Now()}
+	allocs := testing.AllocsPerRun(100, func() { ds.rowBytes(row) })
+	assert.Zero(t, allocs)
+}
+
+// The consumer changes the values of each row in place, and the stream
+// changes a column type while rows are pushed. The byte count must come from
+// the values that the producer pushed (SLING-128). Run with -race.
+func TestDatastreamBytesInline(t *testing.T) {
 	columns := NewColumnsFromFields("a", "b")
 	ds := NewDatastream(columns)
-	ds.StartBwProcessor()
 
 	long := strings.Repeat("x", 10000)
 	consumed := make(chan int)
@@ -127,18 +178,80 @@ func TestBWConsumerChangesRows(t *testing.T) {
 		consumed <- n
 	}()
 
+	// another goroutine changes a column type, like the dataflow does
+	changed := make(chan struct{})
+	go func() {
+		defer close(changed)
+		for i := range 200 {
+			ds.ChangeColumn(1, []ColumnType{StringType, BigIntType}[i%2])
+		}
+	}()
+
 	const rows = 5000
 	for i := range rows {
 		ds.Push([]any{"abc", cast.ToString(i % 10)})
 	}
+	<-changed
 	ds.SetReady()
 	ds.Close()
 	require.Equal(t, rows, <-consumed)
 
-	want := uint64(rows * 6) // "abc,9\n"
-	require.Eventually(t, func() bool { return ds.Bytes.Load() >= want }, 5*time.Second, 10*time.Millisecond)
-	time.Sleep(100 * time.Millisecond)
-	assert.Equal(t, want, ds.Bytes.Load())
+	assert.Equal(t, uint64(rows*6), ds.Bytes.Load()) // "abc,9\n"
+}
+
+func TestDatastreamBytesDisabled(t *testing.T) {
+	t.Setenv("SLING_PROCESS_BW", "false")
+	ds := NewDatastream(NewColumnsFromFields("a"))
+	go func() {
+		for batch := range ds.BatchChan {
+			for range batch.Rows() {
+			}
+		}
+	}()
+	for range 1000 {
+		ds.Push([]any{"abc"})
+	}
+	ds.SetReady()
+	ds.Close()
+	assert.Zero(t, ds.Bytes.Load())
+}
+
+// The relay stream of MergeDataflow does not count bytes. Two sources race on
+// the column merge of the dataflow (not related to the count), so use one.
+func TestDatastreamMergeDataflowNoRelayBytes(t *testing.T) {
+	var sources []*Datastream
+	for range 1 {
+		i := 0
+		ds := NewDatastreamIt(context.Background(), NewColumns(Column{Name: "id", Type: BigIntType}, Column{Name: "name", Type: StringType}), func(it *Iterator) bool {
+			if i >= 3000 {
+				return false
+			}
+			i++
+			it.Row = []any{int64(i), "abc"}
+			return true
+		})
+		require.NoError(t, ds.Start())
+		sources = append(sources, ds)
+	}
+
+	df, err := MakeDataFlow(sources...)
+	require.NoError(t, err)
+	dsN := MergeDataflow(df)
+	n := 0
+	for range dsN.Rows() {
+		n++
+	}
+	require.NoError(t, df.Err())
+	require.Equal(t, 3000, n)
+
+	var want uint64
+	for i := 1; i <= 3000; i++ {
+		want += uint64(len(cast.ToString(i)) + 1 + len("abc") + 1)
+	}
+	assert.Equal(t, want, sources[0].Bytes.Load())
+	assert.Zero(t, dsN.Bytes.Load())
+	inBytes, _ := df.Bytes()
+	assert.Equal(t, want, inBytes)
 }
 
 // TestDataflowBufferAfterClose checks that a small stream which closes before

@@ -136,11 +136,9 @@ func (b *Batch) Close() {
 	if b.flushTimer != nil {
 		b.flushTimer.Stop()
 	}
-	bwTail := b.ds.copyBwRows(b.tail)
 	close(b.chunks)
 	b.flushMu.Unlock()
 
-	b.ds.sendBwRows(bwTail)
 	if !b.ds.NoDebug {
 		g.Trace("closed %s", b.ID())
 	}
@@ -284,6 +282,9 @@ func (b *Batch) Push(row []any) {
 	}
 	b.pending = append(b.pending, row)
 	b.Count++
+	if b.ds.bwOn {
+		b.ds.Bytes.Add(b.ds.rowBytes(row)) // before the consumer can change the row
+	}
 	full := len(b.pending) >= RowChunkSize
 	b.mu.Unlock()
 
@@ -326,14 +327,12 @@ func (b *Batch) flush() {
 			return
 		}
 
-		bwChunk := b.ds.copyBwRows(chunk)
 		select {
 		case b.chunks <- chunk:
 			b.mu.Lock()
 			b.pending = make([][]any, 0, RowChunkSize)
 			b.mu.Unlock()
 			b.flushMu.Unlock()
-			b.ds.sendBwRows(bwChunk)
 			return
 		case <-b.closing: // Close gives the pending rows as the tail
 			b.flushMu.Unlock()
@@ -365,10 +364,8 @@ func (b *Batch) flushIdle() {
 		return
 	}
 
-	bwChunk := b.ds.copyBwRows(b.pending)
 	select {
 	case b.chunks <- b.pending:
-		go b.ds.sendBwRows(bwChunk)
 		b.pending = make([][]any, 0, RowChunkSize)
 	default:
 		b.flushTimer.Reset(RowChunkWait) // the consumer is busy

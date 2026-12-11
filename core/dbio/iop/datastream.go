@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +34,7 @@ import (
 	"golang.org/x/text/transform"
 
 	"github.com/samber/lo"
+	"github.com/shopspring/decimal"
 	"github.com/spf13/cast"
 	"github.com/twpayne/go-geom/encoding/ewkb"
 	"github.com/twpayne/go-geom/encoding/geojson"
@@ -66,15 +68,11 @@ type Datastream struct {
 	it            *Iterator
 	config        StreamConfig
 	df            atomic.Pointer[Dataflow]
-	bwRows        chan [][]any // for correct byte written
-	bwMu          sync.Mutex
-	bwClosed      bool
 	bwOn          bool                         // SLING_PROCESS_BW
-	bwTypes       atomic.Pointer[[]ColumnType] // copy of the column types for the bytes-written processor
+	bwTypes       atomic.Pointer[[]ColumnType] // copy of the column types for rowBytes
 	readyChn      chan struct{}
 	readyBuffer   [][]any // the Buffer at SetReady: Close can clear Buffer before the dataflow reads it
 	schemaChgChan chan schemaChg
-	bwCsv         *csv.Writer // for correct byte written
 	ID            string
 	Metadata      Metadata // map of column name to metadata type
 	paused        bool
@@ -243,8 +241,6 @@ func NewDatastreamContext(ctx context.Context, columns Columns) (ds *Datastream)
 		Sp:            NewStreamProcessor(),
 		config:        StreamConfig{EmptyAsNull: true, Header: true},
 		deferFuncs:    []func(){},
-		bwCsv:         csv.NewWriter(io.Discard),
-		bwRows:        make(chan [][]any, 100),
 		bwOn:          bwEnabled(),
 		readyChn:      make(chan struct{}, 1),
 		schemaChgChan: make(chan schemaChg, 1000),
@@ -253,6 +249,7 @@ func NewDatastreamContext(ctx context.Context, columns Columns) (ds *Datastream)
 	}
 	ds.Sp.ds = ds
 	ds.it = ds.NewIterator(columns, func(it *Iterator) bool { return false })
+	ds.publishBwTypes()
 
 	return
 }
@@ -267,7 +264,7 @@ func (ds *Datastream) setDf(df *Dataflow) {
 
 // NewDatastreamArrow returns a datastream that carries arrow records instead
 // of rows. The sink pulls the records from the RecordStream; the row
-// machinery (Batch, bwRows, the iterator loop) never starts.
+// machinery (Batch, the iterator loop) never starts.
 //
 // The caller must set ds.Columns to the Sling columns derived from rs.Schema
 // before Start, or pass them here.
@@ -386,43 +383,6 @@ func (ds *Datastream) Limited(limit ...int) bool {
 	return count >= df.Limit
 }
 
-func (ds *Datastream) processBwRows() {
-	processBw := bwEnabled()
-
-	done := false
-	process := func() {
-		// recover from panic
-		defer func() {
-			if r := recover(); r != nil {
-				g.Error("panic occurred! %s\n%s", r, string(debug.Stack()))
-				g.Debug("soft-panic occurred: %s", r)
-			}
-		}()
-
-		for rows := range ds.bwRows {
-			if processBw {
-				var types []ColumnType
-				if p := ds.bwTypes.Load(); p != nil {
-					types = *p
-				}
-				for _, row := range rows {
-					ds.writeBwCsvSafe(ds.CastToStringSafeMask(row, types))
-				}
-				ds.bwCsv.Flush()
-			}
-		}
-		done = true
-	}
-
-	for {
-		// loop so that if panic occurs, it continues
-		process()
-		if done {
-			break
-		}
-	}
-}
-
 func bwEnabled() bool {
 	if val := os.Getenv("SLING_PROCESS_BW"); val != "" {
 		return cast.ToBool(val)
@@ -430,43 +390,9 @@ func bwEnabled() bool {
 	return true
 }
 
-// copyBwRows copies the rows for the bytes-written processor. The consumer
-// changes the values of a row in place, so the processor must not read the
-// rows that the consumer gets. Call it before the consumer can get the rows.
-func (ds *Datastream) copyBwRows(rows [][]any) [][]any {
-	if len(rows) == 0 || !ds.bwOn {
-		return nil
-	}
-	copied := make([][]any, len(rows))
-	for i, row := range rows {
-		copied[i] = slices.Clone(row)
-	}
-	return copied
-}
-
-// sendBwRows gives rows to the bytes-written processor
-func (ds *Datastream) sendBwRows(rows [][]any) {
-	if len(rows) == 0 {
-		return
-	}
-	ds.bwMu.Lock()
-	defer ds.bwMu.Unlock()
-	if !ds.bwClosed {
-		ds.bwRows <- rows
-	}
-}
-
-// StartBwProcessor starts the bytes-written processor goroutine.
-// This should be called when creating a datastream that pushes rows
-// directly without calling Start() (e.g., chunked streaming).
-func (ds *Datastream) StartBwProcessor() {
-	ds.publishBwTypes()
-	go ds.processBwRows()
-}
-
-// publishBwTypes stores a copy of the column types for the bytes-written
-// processor, which runs in a different goroutine. Call it on the goroutine
-// that changes ds.Columns, after each change.
+// publishBwTypes stores a copy of the column types for rowBytes. The dataflow
+// changes ds.Columns from another goroutine than the producer, so rowBytes
+// reads only this copy. Call it after each change of ds.Columns.
 func (ds *Datastream) publishBwTypes() {
 	if !ds.bwOn {
 		return
@@ -476,6 +402,98 @@ func (ds *Datastream) publishBwTypes() {
 		types[i] = col.Type
 	}
 	ds.bwTypes.Store(&types)
+}
+
+// rowBytes returns the CSV-text size of a row. It follows the masks of the
+// old bytes counter (column type first, then the value). Call it before the
+// consumer can change the row.
+func (ds *Datastream) rowBytes(row []any) uint64 {
+	var buf [64]byte
+	var total uint64
+	boolAsInt := ds.Sp.Config.BoolAsInt
+	var types []ColumnType
+	if p := ds.bwTypes.Load(); p != nil {
+		types = *p
+	}
+
+	for i, val := range row {
+		total++ // delimiter
+		if val == nil {
+			continue
+		}
+
+		var typ ColumnType
+		if i < len(types) {
+			typ = types[i]
+		} else if _, ok := val.(time.Time); ok {
+			typ = DatetimeType
+		}
+
+		switch {
+		case boolAsInt && typ.IsBool():
+			total++
+		case typ.IsDecimal() || typ.IsFloat():
+			if _, ok := val.(decimal.Decimal); ok {
+				total += 8
+			} else {
+				total += uint64(valueLen(val, buf[:0]))
+			}
+		case typ.IsDate():
+			total += 10
+		case typ.IsDatetime():
+			total += 30
+		default:
+			total += uint64(valueLen(val, buf[:0]))
+		}
+	}
+
+	// a value that points to a wrong address gives a huge length. > 8 GB is suspicious
+	if total >= 8000000000 {
+		return 0
+	}
+	return total
+}
+
+// valueLen returns len(cast.ToString(val)) without an allocation for the
+// common types. buf is scratch space.
+func valueLen(val any, buf []byte) int {
+	switch v := val.(type) {
+	case string:
+		return len(v)
+	case []byte:
+		return len(v)
+	case bool:
+		if v {
+			return 4
+		}
+		return 5
+	case int:
+		return len(strconv.AppendInt(buf, int64(v), 10))
+	case int8:
+		return len(strconv.AppendInt(buf, int64(v), 10))
+	case int16:
+		return len(strconv.AppendInt(buf, int64(v), 10))
+	case int32:
+		return len(strconv.AppendInt(buf, int64(v), 10))
+	case int64:
+		return len(strconv.AppendInt(buf, v, 10))
+	case uint:
+		return len(strconv.AppendUint(buf, uint64(v), 10))
+	case uint8:
+		return len(strconv.AppendUint(buf, uint64(v), 10))
+	case uint16:
+		return len(strconv.AppendUint(buf, uint64(v), 10))
+	case uint32:
+		return len(strconv.AppendUint(buf, uint64(v), 10))
+	case uint64:
+		return len(strconv.AppendUint(buf, v, 10))
+	case float64:
+		return len(strconv.AppendFloat(buf, v, 'f', -1, 64))
+	case float32:
+		return len(strconv.AppendFloat(buf, float64(v), 'f', -1, 32))
+	default:
+		return len(cast.ToString(val))
+	}
 }
 
 // DrainReprocess returns any row that was sent to the Reprocess channel
@@ -585,41 +603,6 @@ func (ds *Datastream) CastRowToString(row []any) []string {
 	return rowStr
 }
 
-// CastToStringSafeMask returns the row as string mask casted ( evensafer).
-// types are the column types. A value without a type is cast by its value.
-func (ds *Datastream) CastToStringSafeMask(row []any, types []ColumnType) []string {
-	rowStr := make([]string, len(row))
-	for i, val := range row {
-		if i < len(types) {
-			rowStr[i] = ds.Sp.CastToStringSafeMask(i, val, types[i])
-		} else {
-			rowStr[i] = ds.Sp.CastToStringSafeMask(i, val)
-		}
-	}
-	return rowStr
-}
-
-// writeBwCsv writes to the nullCsv
-func (ds *Datastream) writeBwCsv(row []string) {
-	bw, _ := ds.bwCsv.Write(row)
-	ds.AddBytes(int64(bw))
-}
-
-func (ds *Datastream) writeBwCsvSafe(row []string) {
-	var totalBytes int64
-
-	for _, val := range row {
-		totalBytes += int64(len(val)) // Calculate the byte length of the string
-		totalBytes++                  // Add 1 for delimiter/separator
-	}
-
-	// detect if a pointer-like value is being added (high byte 0xC0 on Linux x86_64)
-	// > 8 GB is suspicious, only add if below
-	if totalBytes < 8000000000 {
-		ds.AddBytes(totalBytes)
-	}
-}
-
 // Push return the fields of the Data
 func (ds *Datastream) Push(row []any) {
 	batch := ds.LatestBatch()
@@ -675,11 +658,6 @@ func (ds *Datastream) Close() {
 		if batch := ds.LatestBatch(); batch != nil {
 			batch.Close()
 		}
-
-		ds.bwMu.Lock()
-		ds.bwClosed = true
-		close(ds.bwRows)
-		ds.bwMu.Unlock()
 
 	loop:
 		for {
@@ -1252,7 +1230,6 @@ skipBuffer:
 	}
 
 	ds.publishBwTypes()
-	go ds.processBwRows()
 
 	if !ds.NoDebug && ds.Metadata.StreamURL.Value != nil {
 		g.Trace("%s.StreamURL => %s", ds.ID, ds.Metadata.StreamURL.Value)

@@ -926,6 +926,7 @@ func MergeDataflow(df *Dataflow) (dsN *Datastream) {
 	dsN = NewDatastreamIt(df.Context.Ctx, df.Columns, nextFunc)
 	dsN.it.IsCasted = true
 	dsN.Inferred = true
+	dsN.bwOn = false // nobody reads the relay count
 
 	// set the config before dsN starts. The source streams already applied the
 	// transforms, and transforms2 holds source state, so dsN must not run them.
