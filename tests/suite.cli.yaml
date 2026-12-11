@@ -1988,18 +1988,21 @@
   run: 'sling run -d -p tests/pipelines/cdc/p.32.cdc_merge_snowflake.yaml'
   output_contains:
     - 'CDC merge_cdc Snowflake test PASSED'
+    - 'CDC change_capture_soft Snowflake test PASSED'
 
 - id: 203
   name: CDC merge_cdc strategy - BigQuery target
   run: 'sling run -d -p tests/pipelines/cdc/p.33.cdc_merge_bigquery.yaml'
   output_contains:
     - 'CDC merge_cdc BigQuery test PASSED'
+    - 'CDC change_capture_soft BigQuery test PASSED'
 
 - id: 204
   name: CDC merge_cdc strategy - SQL Server target
   run: 'sling run -d -p tests/pipelines/cdc/p.34.cdc_merge_sqlserver.yaml'
   output_contains:
     - 'CDC merge_cdc SQL Server test PASSED'
+    - 'CDC change_capture_soft SQL Server test PASSED'
 
 - id: 205
   name: CDC merge_cdc strategy - SQLite target
@@ -2007,6 +2010,7 @@
   run: 'sling run -d -p tests/pipelines/cdc/p.39.cdc_merge_sqlite.yaml'
   output_contains:
     - 'CDC merge_cdc SQLite test PASSED'
+    - 'CDC change_capture_soft SQLite test PASSED'
 
 - id: 206
   name: CDC merge_cdc strategy - Postgres target
@@ -2045,6 +2049,7 @@
     TARGET: clickhouse
   output_contains:
     - 'CDC merge_cdc ClickHouse test PASSED'
+    - 'CDC change_capture_soft ClickHouse test PASSED'
 
 - id: 939
   name: CDC merge_cdc strategy - ClickHouse target (25.x)
@@ -2053,6 +2058,7 @@
     TARGET: clickhouse_top
   output_contains:
     - 'CDC merge_cdc ClickHouse test PASSED'
+    - 'CDC change_capture_soft ClickHouse test PASSED'
 
 # A parent whose sling binary is gone cannot start its children. The error shows
 # with the stream name, and the run fails (exec on staging: streams stuck in created).
@@ -5121,3 +5127,65 @@
     - 'Sling cannot load them into postgres'
     - 'column "d": 2 values'
     - 'nullif(value, "infinity", "-infinity")'
+# A key with U then D in one batch must not come back (hard) or lose its D mark (soft).
+- id: 1161
+  name: 'CDC change_capture - DuckDB target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: duckdb
+    SCHEMA: main
+  group: duckdb
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (duckdb)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (duckdb)'
+
+- id: 1162
+  name: 'CDC change_capture - DuckLake local target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: ducklake
+    SCHEMA: main
+  group: duckdb
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (ducklake)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (ducklake)'
+
+- id: 1163
+  name: 'CDC change_capture - DuckLake R2 target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: ducklake_r2
+    SCHEMA: main
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (ducklake_r2)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (ducklake_r2)'
+
+- id: 1164
+  name: 'CDC change_capture - MotherDuck target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: motherduck
+    SCHEMA: main
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (motherduck)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (motherduck)'
+
+- id: 1165
+  name: CDC merge_cdc strategy - Databricks target
+  run: 'sling run -d -p tests/pipelines/cdc/p.37.cdc_merge_databricks.yaml'
+  output_contains:
+    - 'CDC merge_cdc Databricks test PASSED'
+    - 'CDC change_capture_soft Databricks test PASSED'
+
+- id: 1166
+  name: Run sling iceberg_s3 synthetic CDC merge (update then delete)
+  run: |
+    sling run -d -r tests/replications/r.127.iceberg_cdc.yaml
+  env:
+    TARGET: iceberg_s3
+  after: [605]
+  output_contains:
+    - iceberg merge engine=go
+    - committed iceberg snapshot
+    - iceberg cdc counts
+    - execution succeeded

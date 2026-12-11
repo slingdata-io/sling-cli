@@ -170,10 +170,9 @@ core:
     with cdc_latest as (
       select *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
       from {src_table}
-      where _sling_synced_op != 'D'
     )
     , src_table as (
-      select {src_fields} from cdc_latest where _rn = 1
+      select {src_fields} from cdc_latest where _rn = 1 and _sling_synced_op != 'D'
     )
     , updates as (
       update {tgt_table} tgt
@@ -187,7 +186,6 @@ core:
     with cdc_latest as (
       select *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
       from {src_table}
-      where _sling_synced_op != 'D'
     )
     , cdc_deleted as (
       select {pk_fields} from (
@@ -196,7 +194,7 @@ core:
       ) t where _rn = 1 AND _sling_synced_op = 'D'
     )
     , src_table as (
-      select {src_fields} from cdc_latest where _rn = 1
+      select {src_fields} from cdc_latest where _rn = 1 and _sling_synced_op != 'D'
     )
     insert into {tgt_table}
     ({insert_fields})

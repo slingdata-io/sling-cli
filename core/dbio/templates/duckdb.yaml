@@ -102,9 +102,8 @@ core:
       SELECT 1 FROM (
         SELECT *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
         FROM {src_table}
-        WHERE _sling_synced_op != 'D'
       ) src
-      WHERE src._rn = 1
+      WHERE src._rn = 1 AND src._sling_synced_op != 'D'
       AND {src_tgt_pk_equal}
     );
     INSERT INTO {tgt_table} ({insert_fields})

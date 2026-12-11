@@ -87,7 +87,7 @@ core:
     ON {src_tgt_pk_equal}
     WHEN MATCHED AND src._sling_synced_op = 'D' THEN DELETE
     WHEN MATCHED THEN UPDATE SET {set_fields}
-    WHEN NOT MATCHED THEN INSERT ({insert_fields}) VALUES ({src_insert_fields})
+    WHEN NOT MATCHED AND src._sling_synced_op != 'D' THEN INSERT ({insert_fields}) VALUES ({src_insert_fields})
 
   merge_change_capture_soft: |
     MERGE INTO {tgt_table} AS tgt

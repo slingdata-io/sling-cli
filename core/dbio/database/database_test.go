@@ -2269,6 +2269,19 @@ func TestIcebergDedupSoftDelete(t *testing.T) {
 	assert.Equal(t, "D", split.Upserts[0][2])
 }
 
+func TestIcebergDedupSoftUThenD(t *testing.T) {
+	st := MergeStrategyChangeCaptureSoft
+	rows := [][]any{
+		{1, "a", "U", int64(1)},
+		{1, "a", "D", int64(2)},
+	}
+	split, err := newTestIcebergConn(t).dedupMergeRows(icebergCdcCols(), rows, []string{"id"}, &st)
+	require.NoError(t, err)
+	require.Len(t, split.Upserts, 1)
+	require.Len(t, split.Deletes, 1)
+	assert.Equal(t, "D", split.Upserts[0][2])
+}
+
 func TestIcebergDedupIncrementalAllPKsInBothSets(t *testing.T) {
 	cols := iop.NewColumnsFromFields("id", "val")
 	rows := [][]any{
@@ -4962,6 +4975,210 @@ func TestDuckDbConnExecMultiStopsAtFirstError(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, data.Rows, 1)
 	assert.Equal(t, int64(0), cast.ToInt64(data.Rows[0][0]))
+}
+
+// The merge templates must rank all events of a key first and filter the last
+// one. A filter before the rank lets an older U win over a later D.
+var (
+	cdcPreFilterRe = regexp.MustCompile(`\{src_table\}( src)? where _sling_synced_op != 'd'`)
+	cdcLatestDRe   = regexp.MustCompile(`_rn = 1 and (\w+\.)?_sling_synced_op = 'd'`)
+	cdcGuardRe     = regexp.MustCompile(`not in \(|not exists`)
+)
+
+func TestChangeCaptureTemplatesRankBeforeFilter(t *testing.T) {
+	normalize := func(sql string) string {
+		sql = strings.NewReplacer(`"`, "", "`", "").Replace(strings.ToLower(sql))
+		return strings.Join(strings.Fields(sql), " ")
+	}
+
+	checked := 0
+	for _, entry := range dbio.AllType {
+		template, err := entry.Value.Template()
+		if err != nil {
+			continue
+		}
+		for _, key := range []string{"merge_change_capture", "merge_change_capture_soft"} {
+			tmpl := template.Core[key]
+			if tmpl == "" {
+				continue
+			}
+			checked++
+			t.Run(string(entry.Value)+"/"+key, func(t *testing.T) {
+				latestDDeleted := false
+				for _, stmt := range strings.Split(tmpl, ";") {
+					s := normalize(stmt)
+					if s == "" {
+						continue
+					}
+
+					// a pre-filtered source is valid only if the keys with a last D are excluded,
+					// or if the statement cannot insert and those keys were deleted before
+					if cdcPreFilterRe.MatchString(s) {
+						guarded := cdcLatestDRe.MatchString(s) && cdcGuardRe.MatchString(s)
+						cannotInsert := !strings.Contains(s, "insert") && !strings.Contains(s, "merge")
+						assert.True(t, guarded || (latestDDeleted && cannotInsert), "pre-filtered source drops the last D event of a key: %s", s)
+					}
+
+					// the soft-mark update must only mark keys whose last event is D
+					if strings.HasPrefix(s, "update") && strings.Contains(s, "_sling_synced_op = 'd'") && strings.Contains(s, "{src_table}") {
+						assert.True(t, cdcLatestDRe.MatchString(s), "soft-mark update does not filter on the last D event: %s", s)
+					}
+
+					if strings.HasPrefix(s, "delete") && cdcLatestDRe.MatchString(s) {
+						latestDDeleted = true
+					}
+				}
+			})
+		}
+	}
+	require.Greater(t, checked, 10)
+}
+
+const cdcFixtureEvents = `(1,'Alice U1','U',1),(2,'Bob','D',2),(4,'Dave','I',3),(1,'Alice Final','U',4),
+(3,'Charlie U','U',5),(3,'Charlie U','D',6),(5,'Eve','I',7),(5,'Eve Updated','U',8),
+(6,'Frank','I',9),(6,'Frank','D',10)`
+
+// cdcFixtureSetup seeds tgt with ids 1-3 and src with the CDC events.
+func cdcFixtureSetup(schema string) []string {
+	return []string{
+		g.F("drop table if exists %s.tgt", schema),
+		g.F("drop table if exists %s.src", schema),
+		g.F("create table %s.tgt (id int, val varchar, _sling_synced_at timestamp, _sling_synced_op varchar, _sling_cdc_seq bigint)", schema),
+		g.F("insert into %s.tgt values (1,'Alice',null,'I',0),(2,'Bob',null,'I',0),(3,'Charlie',null,'I',0)", schema),
+		g.F("create table %s.src (id int, val varchar, _sling_synced_op varchar, _sling_cdc_seq bigint)", schema),
+		g.F("insert into %s.src values %s", schema, cdcFixtureEvents),
+	}
+}
+
+// assertCDCFixtureState checks tgt after the events: ids 1, 4, 5 live; with
+// soft deletes ids 2 and 3 stay as D rows; id 6 never shows up.
+func assertCDCFixtureState(t *testing.T, conn Connection, tgt string, soft bool) {
+	t.Helper()
+	data, err := conn.Query(g.F("select id, val, _sling_synced_op from %s order by id", tgt))
+	require.NoError(t, err)
+
+	type row struct{ val, op string }
+	got := map[int]row{}
+	for _, r := range data.Rows {
+		got[cast.ToInt(r[0])] = row{cast.ToString(r[1]), cast.ToString(r[2])}
+	}
+
+	expected := map[int]row{
+		1: {"Alice Final", "U"},
+		4: {"Dave", "I"},
+		5: {"Eve Updated", "U"},
+	}
+	if soft {
+		expected[2] = row{"Bob", "D"}
+		expected[3] = row{"Charlie", "D"}
+	}
+	assert.Equal(t, expected, got)
+	assert.Len(t, data.Rows, len(expected), "no duplicate rows")
+}
+
+// runCDCMergeSQL renders the merge SQL with tmpl (the connection template when empty) and runs it.
+func runCDCMergeSQL(t *testing.T, conn Connection, tmpl string, strategy MergeStrategy) {
+	t.Helper()
+	mc, err := conn.GenerateMergeConfigWithStrategy("main.src", "main.tgt", []string{"id"}, &strategy)
+	require.NoError(t, err)
+	if tmpl == "" {
+		tmpl = mc.Template
+	}
+	sql := g.R(tmpl,
+		"src_table", "main.src",
+		"tgt_table", "main.tgt",
+		"src_tgt_pk_equal", mc.Map["src_tgt_pk_equal"],
+		"pk_fields", mc.Map["pk_fields"],
+		"set_fields", mc.Map["set_fields"],
+		"insert_fields", mc.Map["insert_fields"],
+		"src_insert_fields", mc.Map["src_insert_fields"],
+		"src_fields", mc.Map["src_fields"],
+	)
+	_, err = conn.ExecMulti(sql)
+	require.NoError(t, err)
+}
+
+func TestDuckDbConnChangeCaptureUpdateThenDelete(t *testing.T) {
+	conn, err := NewConn("duckdb://" + filepath.Join(t.TempDir(), "x.duckdb"))
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	baseTemplate, err := dbio.TypeDbMotherDuck.Template() // no override: base.yaml
+	require.NoError(t, err)
+
+	templates := map[string]string{"duckdb": ""}
+	for _, key := range []string{"merge_change_capture", "merge_change_capture_soft"} {
+		require.NotEmpty(t, baseTemplate.Core[key])
+	}
+
+	for name, soft := range map[string]bool{"hard": false, "soft": true} {
+		strategy := MergeStrategyChangeCapture
+		key := "merge_change_capture"
+		if soft {
+			strategy = MergeStrategyChangeCaptureSoft
+			key = "merge_change_capture_soft"
+		}
+		templates = map[string]string{"duckdb": "", "base": baseTemplate.Core[key]}
+		for tmplName, tmpl := range templates {
+			t.Run(tmplName+"/"+name, func(t *testing.T) {
+				for _, sql := range cdcFixtureSetup("main") {
+					_, err := conn.Exec(sql)
+					require.NoError(t, err)
+				}
+				runCDCMergeSQL(t, conn, tmpl, strategy)
+				assertCDCFixtureState(t, conn, "main.tgt", soft)
+			})
+		}
+	}
+}
+
+func TestDuckLakeConnChangeCaptureUpdateThenDelete(t *testing.T) {
+	tmp := t.TempDir()
+	conn, err := NewConn("ducklake://", "catalog_conn_string="+filepath.Join(tmp, "meta.ducklake"), "data_path="+filepath.Join(tmp, "data")+"/")
+	require.NoError(t, err)
+	if err = conn.Connect(); err != nil {
+		t.Skipf("ducklake not available: %v", err)
+	}
+	defer conn.Close()
+
+	for name, strategy := range map[string]MergeStrategy{"hard": MergeStrategyChangeCapture, "soft": MergeStrategyChangeCaptureSoft} {
+		t.Run(name, func(t *testing.T) {
+			for _, sql := range cdcFixtureSetup("main") {
+				_, err := conn.Exec(sql)
+				require.NoError(t, err)
+			}
+			_, err := conn.MergeWithStrategy("main.src", "main.tgt", []string{"id"}, &strategy)
+			require.NoError(t, err)
+			assertCDCFixtureState(t, conn, "main.tgt", strategy == MergeStrategyChangeCaptureSoft)
+		})
+	}
+}
+
+// The DuckDB merge engine of Iceberg is not routed today. Run the rendered SQL on plain tables.
+func TestIcebergDuckMergeSQLUpdateThenDelete(t *testing.T) {
+	conn, err := NewConn("duckdb://" + filepath.Join(t.TempDir(), "x.duckdb"))
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	for name, strategy := range map[string]MergeStrategy{"hard": MergeStrategyChangeCapture, "soft": MergeStrategyChangeCaptureSoft} {
+		t.Run(name, func(t *testing.T) {
+			for _, sql := range cdcFixtureSetup("main") {
+				_, err := conn.Exec(sql)
+				require.NoError(t, err)
+			}
+			cols := iop.NewColumnsFromFields("id", "val", "_sling_synced_op", "_sling_cdc_seq")
+			sqls, err := newTestIcebergConn(t).duckMergeSQL("main.tgt", "main.src", cols, []string{"id"}, strategy)
+			require.NoError(t, err)
+			for _, sql := range sqls {
+				_, err = conn.Exec(sql)
+				require.NoError(t, err, sql)
+			}
+			// the iceberg templates delete and re-insert the rows: the soft D row keeps the old values
+			assertCDCFixtureState(t, conn, "main.tgt", strategy == MergeStrategyChangeCaptureSoft)
+		})
+	}
 }
 
 func TestSQLServerOrderByOffset(t *testing.T) {

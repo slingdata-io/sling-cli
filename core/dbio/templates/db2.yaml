@@ -67,8 +67,7 @@ core:
       SELECT * FROM (
         SELECT src.*, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
         FROM {src_table} src
-        WHERE _sling_synced_op != 'D'
-      ) sub WHERE _rn = 1
+      ) sub WHERE _rn = 1 AND _sling_synced_op != 'D'
     ) src
     ON ({src_tgt_pk_equal})
     WHEN MATCHED THEN UPDATE SET {set_fields}
@@ -90,8 +89,7 @@ core:
       SELECT * FROM (
         SELECT src.*, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
         FROM {src_table} src
-        WHERE _sling_synced_op != 'D'
-      ) sub WHERE _rn = 1
+      ) sub WHERE _rn = 1 AND _sling_synced_op != 'D'
     ) src
     ON ({src_tgt_pk_equal})
     WHEN MATCHED THEN UPDATE SET {set_fields}

@@ -41,6 +41,12 @@ steps:
             UNION ALL SELECT 2, 'Bob', 200, 'D', 2, CURRENT_TIMESTAMP
             UNION ALL SELECT 4, 'Diana', 400, 'I', 3, CURRENT_TIMESTAMP
             UNION ALL SELECT 1, 'Alice Final', 175, 'U', 4, CURRENT_TIMESTAMP
+            UNION ALL SELECT 3, 'Charlie Updated', 350, 'U', 5, CURRENT_TIMESTAMP
+            UNION ALL SELECT 3, 'Charlie Updated', 350, 'D', 6, CURRENT_TIMESTAMP
+            UNION ALL SELECT 5, 'Eve', 500, 'I', 7, CURRENT_TIMESTAMP
+            UNION ALL SELECT 5, 'Eve Updated', 550, 'U', 8, CURRENT_TIMESTAMP
+            UNION ALL SELECT 6, 'Frank', 600, 'I', 9, CURRENT_TIMESTAMP
+            UNION ALL SELECT 6, 'Frank', 600, 'D', 10, CURRENT_TIMESTAMP
           object: public.cdc_merge_test
           target_options:
             merge_strategy: change_capture
@@ -48,15 +54,15 @@ steps:
   # Verify results
   - type: query
     connection: '{env.TARGET}'
-    query: SELECT count(*) as cnt FROM public.cdc_merge_test
+    query: SELECT count(*) as cnt, count(DISTINCT id) as ids FROM public.cdc_merge_test
     into: row_count
 
   - type: log
-    message: "CDC merge row count: {store.row_count[0].cnt}"
+    message: "CDC merge row count: {store.row_count[0].cnt}, distinct ids: {store.row_count[0].ids}"
 
   - type: check
-    check: int_parse(store.row_count[0].cnt) == 3
-    message: "Expected 3 rows (1 updated, 1 deleted, 1 inserted, 1 unchanged), got {store.row_count[0].cnt}"
+    check: int_parse(store.row_count[0].cnt) == 3 && int_parse(store.row_count[0].ids) == 3
+    message: "Expected 3 rows with distinct ids (1, 4, 5), got {store.row_count[0].cnt} rows and {store.row_count[0].ids} ids"
 
   # Verify id=1 was updated to final value (Alice Final, 175)
   - type: query
@@ -85,15 +91,15 @@ steps:
     check: int_parse(store.row_2[0].cnt) == 0
     message: "id=2 should be deleted, but found {store.row_2[0].cnt} rows"
 
-  # Verify id=3 is unchanged
+  # Verify id=3 was deleted (update then delete in one batch)
   - type: query
     connection: '{env.TARGET}'
-    query: SELECT name, amount FROM public.cdc_merge_test WHERE id = 3
+    query: SELECT count(*) as cnt FROM public.cdc_merge_test WHERE id = 3
     into: row_3
 
   - type: check
-    check: store.row_3[0].name == "Charlie"
-    message: "id=3 should be unchanged with name='Charlie', got '{store.row_3[0].name}'"
+    check: int_parse(store.row_3[0].cnt) == 0
+    message: "id=3 should be deleted (update then delete in one batch), but found {store.row_3[0].cnt} rows"
 
   # Verify id=4 was inserted
   - type: query
@@ -104,6 +110,25 @@ steps:
   - type: check
     check: store.row_4[0].name == "Diana"
     message: "id=4 should be inserted with name='Diana', got '{store.row_4[0].name}'"
+
+  # Verify id=5 has the last update, and id=6 (insert then delete, never in target) is absent
+  - type: query
+    connection: '{env.TARGET}'
+    query: SELECT name FROM public.cdc_merge_test WHERE id = 5
+    into: row_5
+
+  - type: check
+    check: store.row_5[0].name == "Eve Updated"
+    message: "id=5 should have name='Eve Updated', got '{store.row_5[0].name}'"
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: SELECT count(*) as cnt FROM public.cdc_merge_test WHERE id = 6
+    into: row_6
+
+  - type: check
+    check: int_parse(store.row_6[0].cnt) == 0
+    message: "id=6 should not exist (insert then delete in one batch), but found {store.row_6[0].cnt} rows"
 
   - type: log
     message: "CDC merge_cdc PostgreSQL test PASSED"
@@ -131,7 +156,8 @@ steps:
       );
       INSERT INTO public.cdc_soft_test (id, name, amount) VALUES
         (1, 'Alice', 100),
-        (2, 'Bob', 200);
+        (2, 'Bob', 200),
+        (3, 'Charlie', 300);
 
   - replication:
       source: postgres
@@ -146,6 +172,8 @@ steps:
           sql: |
             SELECT 1 as id, 'Alice Updated' as name, 150 as amount, 'U' as _sling_synced_op, 1::bigint as _sling_cdc_seq, CURRENT_TIMESTAMP as _sling_synced_at
             UNION ALL SELECT 2, 'Bob', 200, 'D', 2, CURRENT_TIMESTAMP
+            UNION ALL SELECT 3, 'Charlie Updated', 350, 'U', 3, CURRENT_TIMESTAMP
+            UNION ALL SELECT 3, 'Charlie Updated', 350, 'D', 4, CURRENT_TIMESTAMP
           object: public.cdc_soft_test
           target_options:
             merge_strategy: change_capture_soft
@@ -169,6 +197,16 @@ steps:
   - type: check
     check: store.soft_1[0].name == "Alice Updated"
     message: "id=1 should be updated to 'Alice Updated', got '{store.soft_1[0].name}'"
+
+  # id=3 was updated then deleted in one batch: the row must stay with its old values, marked 'D'
+  - type: query
+    connection: '{env.TARGET}'
+    query: SELECT name, _sling_synced_op as op FROM public.cdc_soft_test WHERE id = 3
+    into: soft_3
+
+  - type: check
+    check: length(store.soft_3) == 1 && store.soft_3[0].op == "D" && store.soft_3[0].name == "Charlie"
+    message: "id=3 should be soft-deleted and keep name='Charlie' (update then delete in one batch), got {store.soft_3}"
 
   - type: log
     message: "CDC change_capture_soft PostgreSQL test PASSED"
