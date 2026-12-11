@@ -5657,3 +5657,18 @@
   output_contains:
     - 'Athena Iceberg DDL test PASSED'
     - 'execution succeeded'
+# target_options.maintenance on DuckLake: compaction, snapshot expiry and file cleanup
+# after change-capture cycles keep the rows and cut the files.
+- id: 1198
+  name: 'ducklake target maintenance compacts files and keeps rows'
+  run: |
+    rm -rf temp/ducklake_maint
+    mkdir -p temp/ducklake_maint
+    LAKE_MAINT='{type: ducklake, catalog_conn_string: "temp/ducklake_maint/meta.sqlite", data_path: "temp/ducklake_maint/data/"}' sling run -d -p tests/pipelines/p.138.ducklake_maintenance.yaml
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: main.lake_maint compacted'
+    - 'SUCCESS: ducklake maintenance kept rows and cut files'
+  output_does_not_contain:
+    - 'lake maintenance of'

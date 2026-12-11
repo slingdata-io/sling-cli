@@ -7285,3 +7285,91 @@ func TestODBCSQLServerTemplateOrderByOffset(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, tpl.Variable["skip_order_by_offset"])
 }
+
+func TestLakeMaintenanceValidate(t *testing.T) {
+	var nilOpts *LakeMaintenance
+	assert.NoError(t, nilOpts.Validate())
+	assert.False(t, nilOpts.Enabled())
+
+	assert.ErrorContains(t, (&LakeMaintenance{MinFiles: g.Ptr(0)}).Validate(), "min_files must be >= 1")
+	assert.ErrorContains(t, (&LakeMaintenance{ExpireSnapshots: g.Ptr("7x")}).Validate(), "could not parse expire_snapshots")
+	assert.ErrorContains(t, (&LakeMaintenance{ExpireSnapshots: g.Ptr("0s")}).Validate(), "expire_snapshots must be > 0")
+	assert.ErrorContains(t, (&LakeMaintenance{CleanupFiles: g.Ptr("1x")}).Validate(), "could not parse cleanup_files")
+	assert.NoError(t, (&LakeMaintenance{CleanupFiles: g.Ptr("0s")}).Validate())
+
+	assert.False(t, (&LakeMaintenance{Compact: g.Ptr(false)}).Enabled())
+	assert.True(t, (&LakeMaintenance{Compact: g.Ptr(true)}).Enabled())
+	assert.True(t, (&LakeMaintenance{CleanupFiles: g.Ptr("0s")}).Enabled())
+	assert.Equal(t, LakeMaintenanceMinFilesDefault, nilOpts.MinFilesOrDefault())
+	assert.Equal(t, 4, (&LakeMaintenance{MinFiles: g.Ptr(4)}).MinFilesOrDefault())
+}
+
+func TestLakeMaintenanceDurations(t *testing.T) {
+	m := &LakeMaintenance{ExpireSnapshots: g.Ptr("7d"), CleanupFiles: g.Ptr("0s")}
+	d, ok, err := m.ExpireAfter()
+	assert.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, 168*time.Hour, d)
+
+	d, ok, err = m.CleanupAfter()
+	assert.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, time.Duration(0), d)
+
+	for in, want := range map[string]time.Duration{"36h": 36 * time.Hour, "90m": 90 * time.Minute, "2w": 336 * time.Hour} {
+		d, ok, err = (&LakeMaintenance{ExpireSnapshots: g.Ptr(in)}).ExpireAfter()
+		assert.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, want, d, in)
+	}
+
+	_, ok, err = (&LakeMaintenance{}).ExpireAfter()
+	assert.NoError(t, err)
+	assert.False(t, ok)
+}
+
+func TestDuckLakeConnMaintenanceSQL(t *testing.T) {
+	conn := &DuckLakeConn{}
+	conn.Database = "ducklake"
+	table := Table{Schema: "main", Name: "orders"}
+
+	names := func(opts LakeMaintenance) (names []string, sqls []string) {
+		steps, err := conn.maintenanceSQL(table, opts)
+		require.NoError(t, err)
+		for _, step := range steps {
+			names = append(names, step.Name)
+			sqls = append(sqls, step.SQL)
+		}
+		return
+	}
+
+	compact := LakeMaintenance{Compact: g.Ptr(true)}
+	got, sqls := names(compact)
+	assert.Equal(t, []string{"flush_inlined_data", "rewrite_data_files", "merge_adjacent_files"}, got)
+	assert.Contains(t, sqls[1], "delete_threshold => 0.0")
+
+	all := LakeMaintenance{Compact: g.Ptr(true), ExpireSnapshots: g.Ptr("7d"), CleanupFiles: g.Ptr("1h")}
+	got, sqls = names(all)
+	assert.Equal(t, []string{"flush_inlined_data", "rewrite_data_files", "merge_adjacent_files", "expire_snapshots", "cleanup_old_files"}, got)
+	assert.Contains(t, sqls[3], "to_seconds(604800)")
+	assert.Contains(t, sqls[4], "to_seconds(3600)")
+
+	all.CleanupFiles = g.Ptr("0s")
+	_, sqls = names(all)
+	assert.Contains(t, sqls[4], "cleanup_all => true")
+
+	for _, sql := range sqls {
+		assert.True(t, strings.HasPrefix(sql, "select * from ducklake_"), sql)
+		assert.Contains(t, sql, "'ducklake'")
+		assert.NotContains(t, sql, "{")
+	}
+	assert.Contains(t, sqls[0], "schema_name => 'main'")
+	assert.Contains(t, sqls[1], "schema => 'main'")
+
+	// expire and cleanup only: no compaction steps
+	got, _ = names(LakeMaintenance{ExpireSnapshots: g.Ptr("1d")})
+	assert.Equal(t, []string{"expire_snapshots"}, got)
+
+	count := conn.lakeSQL("lake_file_count", table, 0)
+	assert.Contains(t, count, "ducklake_list_files('ducklake', 'orders', schema => 'main')")
+}

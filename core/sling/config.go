@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -461,6 +462,8 @@ func (cfg *Config) ClearTableForChunkLoadWithRange() (err error) {
 	return
 }
 
+var lakeMaintenanceWarnOnce sync.Once
+
 func (cfg *Config) DetermineType() (Type JobType, err error) {
 
 	srcFileProvided := cfg.sourceIsFile()
@@ -485,6 +488,21 @@ func (cfg *Config) DetermineType() (Type JobType, err error) {
 	if !validMode {
 		err = g.Error("must specify valid mode: full-refresh, incremental, backfill, snapshot, truncate, definition-only, or change-capture")
 		return
+	}
+
+	if cfg.Target.Options != nil {
+		maintenance := cfg.Target.Options.Maintenance
+		if err = maintenance.Validate(); err != nil {
+			err = g.Error(err, "invalid target option 'maintenance'")
+			return
+		}
+
+		if tgtType := cfg.TgtConn.Info().Type; maintenance.Enabled() && !g.In(tgtType, dbio.TypeDbDuckLake, dbio.TypeDbIceberg) {
+			// a continuous run makes a new task each cycle: warn one time
+			lakeMaintenanceWarnOnce.Do(func() {
+				g.Warn("target option 'maintenance' has no effect on %s", tgtType)
+			})
+		}
 	}
 
 	switch cfg.Mode {
@@ -2096,6 +2114,9 @@ type TargetOptions struct {
 	PostSQL        *string                  `json:"post_sql,omitempty" yaml:"post_sql,omitempty"`
 	IsolationLevel *database.IsolationLevel `json:"isolation_level,omitempty" yaml:"isolation_level,omitempty"`
 	MergeStrategy  *database.MergeStrategy  `json:"merge_strategy,omitempty" yaml:"merge_strategy,omitempty"`
+
+	// Maintenance compacts and expires lake targets (DuckLake, Iceberg) after a write
+	Maintenance *database.LakeMaintenance `json:"maintenance,omitempty" yaml:"maintenance,omitempty"`
 }
 
 // CDCOptions are options for change data capture mode
@@ -2593,6 +2614,9 @@ func (o *TargetOptions) SetDefaults(targetOptions TargetOptions) {
 	}
 	if o.MergeStrategy == nil {
 		o.MergeStrategy = targetOptions.MergeStrategy
+	}
+	if o.Maintenance == nil {
+		o.Maintenance = targetOptions.Maintenance
 	}
 	if o.TableTmp == "" {
 		o.TableTmp = targetOptions.TableTmp

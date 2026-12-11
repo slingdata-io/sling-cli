@@ -57,6 +57,8 @@ type TaskExecution struct {
 	cleanedUp      bool
 	cdcTruncate    bool // WriteToDb empties the target table first
 	keepTgtOpen    bool // the cleanup drops the temp table but keeps the target connection open
+
+	skipLakeMaintenance bool // set while writing the non-last chunks of an initial snapshot
 }
 
 // ExecutionStatus is an execution status object

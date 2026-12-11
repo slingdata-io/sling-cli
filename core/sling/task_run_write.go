@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -222,12 +223,91 @@ func checkRowLevelDML(cfg *Config, df *iop.Dataflow, tgtConn database.Connection
 	return checker.CheckRowLevelDML(df.Context.Ctx, table, operation)
 }
 
+// lakeMaintainer is implemented by lake targets that can compact and expire a table
+type lakeMaintainer interface {
+	MaintainLake(ctx context.Context, table database.Table, opts database.LakeMaintenance) (database.LakeMaintenanceResult, error)
+}
+
+// lakeFileCounter is implemented by lake targets that can count the files of a table
+type lakeFileCounter interface {
+	LakeFileCount(table database.Table) (int, error)
+}
+
+// lakeHintedTables holds the tables that already got the maintenance hint
+var lakeHintedTables sync.Map
+
+// maintainLake runs the opt-in maintenance of the target table. It never fails the stream.
+func (t *TaskExecution) maintainLake(cfg *Config, tgtConn database.Connection) {
+	if cfg.Target.Options == nil || t.Context.Ctx.Err() != nil {
+		return
+	}
+
+	maintainer, ok := tgtConn.Self().(lakeMaintainer)
+	if !ok {
+		return
+	}
+
+	table, err := database.ParseTableName(cfg.Target.Object, tgtConn.GetType())
+	if err != nil {
+		g.Warn("lake maintenance of %s failed: %s", cfg.Target.Object, err)
+		return
+	}
+
+	opts := cfg.Target.Options.Maintenance
+	if !opts.Enabled() {
+		t.hintLakeMaintenance(tgtConn, table)
+		return
+	}
+
+	name := table.Schema + "." + table.Name
+	res, err := maintainer.MaintainLake(t.Context.Ctx, table, *opts)
+	switch {
+	case err != nil:
+		g.Warn("lake maintenance of %s failed: %s", name, err)
+	case res.Skipped != "":
+		g.Debug("lake maintenance: %s skipped (%s)", name, res.Skipped)
+	default:
+		lo.Ternary(IsContinuousRunMode(), g.Debug, g.Info)("lake maintenance: %s %s", name, res)
+	}
+}
+
+// hintLakeMaintenance logs one hint per table when it has many files and maintenance is off
+func (t *TaskExecution) hintLakeMaintenance(tgtConn database.Connection, table database.Table) {
+	counter, ok := tgtConn.Self().(lakeFileCounter)
+	if !ok {
+		return
+	}
+
+	key := tgtConn.GetType().String() + ":" + table.FullName()
+	if _, hinted := lakeHintedTables.Load(key); hinted {
+		return
+	}
+
+	count, err := counter.LakeFileCount(table)
+	if err != nil {
+		g.Debug("could not count files of %s: %s", table.FullName(), err)
+		return
+	}
+
+	if count > database.LakeMaintenanceHintFiles {
+		lakeHintedTables.Store(key, true)
+		g.Info("table %s has %d files. Set target option 'maintenance' to compact it and expire old snapshots.", table.FullName(), count)
+	}
+}
+
 // WriteToDb writes to a target DB
 // create temp table
 // load into temp table
 // insert / incremental / replace into target table
 func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn database.Connection) (cnt uint64, err error) {
 	defer t.PBar.Finish()
+
+	// runs after the final commit of every write path
+	defer func() {
+		if err == nil && cnt > 0 && !t.skipLakeMaintenance {
+			t.maintainLake(cfg, tgtConn)
+		}
+	}()
 
 	// Detect empty columns
 	if len(df.Columns) == 0 {

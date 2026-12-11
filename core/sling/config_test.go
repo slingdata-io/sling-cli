@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -364,6 +365,96 @@ func TestCheckIncrementalFileUpdateKey(t *testing.T) {
 	assert.ErrorContains(t, newTask("id").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
 	assert.ErrorContains(t, newTask("name").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
 	assert.ErrorContains(t, newTask("missing").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
+}
+
+func TestLakeMaintenanceOption(t *testing.T) {
+	replication, err := UnmarshalReplication(`
+source: pg
+target: lake
+defaults:
+  mode: full-refresh
+  target_options:
+    maintenance: {compact: true, min_files: 8}
+streams:
+  public.a:
+  public.b:
+    target_options:
+      maintenance: {expire_snapshots: 7d}
+`)
+	assert.NoError(t, err)
+
+	defaults := replication.Defaults.TargetOptions.Maintenance
+	assert.True(t, *defaults.Compact)
+	assert.Equal(t, 8, *defaults.MinFiles)
+
+	a := g.Ptr(g.PtrVal(replication.Streams["public.a"]))
+	SetStreamDefaults("public.a", a, replication)
+	assert.Equal(t, defaults, a.TargetOptions.Maintenance)
+
+	b := g.Ptr(g.PtrVal(replication.Streams["public.b"]))
+	SetStreamDefaults("public.b", b, replication)
+	assert.Equal(t, "7d", *b.TargetOptions.Maintenance.ExpireSnapshots)
+	assert.Nil(t, b.TargetOptions.Maintenance.Compact)
+
+	newCfg := func(opts *TargetOptions) *Config {
+		cfg := &Config{Mode: FullRefreshMode}
+		cfg.TgtConn = connection.Connection{Type: dbio.TypeDbDuckLake}
+		cfg.SrcConn = connection.Connection{Type: dbio.TypeDbPostgres}
+		cfg.Target = Target{Object: "main.t", Options: opts}
+		return cfg
+	}
+
+	_, err = newCfg(&TargetOptions{Maintenance: &database.LakeMaintenance{MinFiles: g.Ptr(0)}}).DetermineType()
+	assert.ErrorContains(t, err, "min_files must be >= 1")
+
+	_, err = newCfg(&TargetOptions{Maintenance: &database.LakeMaintenance{Compact: g.Ptr(true)}}).DetermineType()
+	assert.NoError(t, err)
+	_, err = newCfg(nil).DetermineType()
+	assert.NoError(t, err)
+}
+
+type fakeLakeConn struct {
+	database.Connection
+	calls int
+}
+
+func (c *fakeLakeConn) Self() database.Connection { return c }
+func (c *fakeLakeConn) GetType() dbio.Type        { return dbio.TypeDbDuckLake }
+func (c *fakeLakeConn) MaintainLake(ctx context.Context, table database.Table, opts database.LakeMaintenance) (database.LakeMaintenanceResult, error) {
+	c.calls++
+	return database.LakeMaintenanceResult{Skipped: "test"}, nil
+}
+
+type fakePlainConn struct{ database.Connection }
+
+func (c *fakePlainConn) Self() database.Connection { return c }
+func (c *fakePlainConn) GetType() dbio.Type        { return dbio.TypeDbDuckDb }
+
+func TestLakeMaintainerSkips(t *testing.T) {
+	newTask := func(opts *TargetOptions) *TaskExecution {
+		cfg := &Config{Target: Target{Object: "main.t", Options: opts}}
+		return &TaskExecution{Config: cfg, Context: g.NewContext(context.Background())}
+	}
+	on := &TargetOptions{Maintenance: &database.LakeMaintenance{Compact: g.Ptr(true)}}
+
+	conn := &fakeLakeConn{}
+	task := newTask(on)
+	task.maintainLake(task.Config, conn)
+	assert.Equal(t, 1, conn.calls, "enabled option calls the maintainer")
+
+	conn = &fakeLakeConn{}
+	task = newTask(&TargetOptions{})
+	task.maintainLake(task.Config, conn)
+	assert.Equal(t, 0, conn.calls, "no option, no call")
+
+	conn = &fakeLakeConn{}
+	task = newTask(on)
+	task.Context.Cancel()
+	task.maintainLake(task.Config, conn)
+	assert.Equal(t, 0, conn.calls, "cancelled context, no call")
+
+	task = newTask(on)
+	assert.NotPanics(t, func() { task.maintainLake(task.Config, &fakePlainConn{}) }, "connection without the interface")
 }
 
 // TestDuckDirectLoad checks when a DuckDB-family stream loads into the final
