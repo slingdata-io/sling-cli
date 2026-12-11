@@ -215,7 +215,14 @@ func (conn *AthenaConn) ensureQuotes(sql string) string {
 		return sql
 	}
 
-	if (strings.Contains(trimmedSQL, "select") && strings.Contains(trimmedSQL, "from")) ||
+	// DML statements take double quotes. Use the first keyword so that DDL
+	// with a column like `deleted_from` keeps its backticks.
+	firstKeyword := strings.TrimSpace(trimmedSQL)
+	if i := strings.IndexAny(firstKeyword, " \t\r\n("); i >= 0 {
+		firstKeyword = firstKeyword[:i]
+	}
+	if g.In(firstKeyword, "delete", "merge", "insert") ||
+		(strings.Contains(trimmedSQL, "select") && strings.Contains(trimmedSQL, "from")) ||
 		// (strings.Contains(trimmedSQL, "drop") && strings.Contains(trimmedSQL, "table")) ||
 		(strings.Contains(trimmedSQL, "drop") && strings.Contains(trimmedSQL, "view")) ||
 		// (strings.Contains(trimmedSQL, "alter") && strings.Contains(trimmedSQL, "table")) ||
@@ -484,7 +491,7 @@ func (conn *AthenaConn) StreamRowsContext(ctx context.Context, sql string, optio
 		var moreRows = true
 
 		// first row is the column name, not sure why
-		if rows := queryResults.ResultSet.Rows; len(rows) > 0 && len(rows[0].Data) > 0 && g.PtrVal(rows[0].Data[0].VarCharValue) == fetchedColumns[0].Name {
+		if rows := queryResults.ResultSet.Rows; len(rows) > 0 && len(rows[0].Data) > 0 && len(fetchedColumns) > 0 && g.PtrVal(rows[0].Data[0].VarCharValue) == fetchedColumns[0].Name {
 			queryResults.ResultSet.Rows = queryResults.ResultSet.Rows[1:]
 		}
 
@@ -843,8 +850,8 @@ func (conn *AthenaConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 }
 
 // GenerateMergeSQL generates the merge SQL using the database default strategy.
-// Standard Athena tables only support insert strategy (no DELETE/UPDATE/MERGE support).
-// Use Iceberg tables (TypeDbIceberg) for full merge support including delete_insert.
+// Sling creates Iceberg tables on Athena, and MERGE, DELETE and UPDATE need Iceberg.
+// Hive tables accept only insert.
 func (conn *AthenaConn) GenerateMergeSQL(srcTable string, tgtTable string, pkFields []string) (sql string, err error) {
 	return conn.BaseConn.GenerateMergeSQL(srcTable, tgtTable, pkFields)
 }
@@ -937,7 +944,7 @@ func (conn *AthenaConn) CastColumnForSelect(srcCol iop.Column, tgtCol iop.Column
 	case srcCol.IsString() && tgtCol.IsDate():
 		selectStr = g.F("date(%s)", qName)
 	case srcCol.IsString() && (tgtCol.IsDatetime()):
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case srcCol.IsString() && tgtCol.IsBool():
 		selectStr = g.F("cast(%s as boolean)", qName)
 	case srcCol.IsNumber() && tgtCol.IsString():
@@ -945,11 +952,11 @@ func (conn *AthenaConn) CastColumnForSelect(srcCol iop.Column, tgtCol iop.Column
 	case (srcCol.IsDate() || srcCol.IsDatetime()) && tgtCol.IsString():
 		selectStr = g.F("cast(%s as varchar)", qName)
 	case srcCol.IsDatetime() && tgtCol.IsDatetime():
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case srcCol.IsDatetime() && tgtCol.IsDatetime():
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case srcCol.IsDate() && (tgtCol.IsDatetime()):
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case (srcCol.IsDatetime()) && tgtCol.IsDate():
 		selectStr = g.F("date(%s)", qName)
 	default:

@@ -1715,6 +1715,99 @@ func TestSoftMergeGuardIsNullSafe(t *testing.T) {
 	}
 }
 
+func TestAthenaMergeTemplates(t *testing.T) {
+	tmpl, err := dbio.TypeDbAthena.Template()
+	assert.NoError(t, err)
+	assert.Equal(t, "update_insert", tmpl.Variable["default_merge_strategy"])
+
+	vars := map[string]string{
+		"src_table":                "sling_test.src_tmp",
+		"tgt_table":                "sling_test.tgt",
+		"src_tgt_pk_equal":         `src."id" = tgt."id"`,
+		"pk_fields":                `"id"`,
+		"src_pk_fields":            `"id"`,
+		"set_fields":               `"name" = src."name"`,
+		"set_fields_casted":        `"name" = src."name"`,
+		"insert_fields":            `"id", "name"`,
+		"src_insert_fields":        `src."id", src."name"`,
+		"src_insert_fields_casted": `src."id", src."name"`,
+		"src_fields":               `"id", "name"`,
+	}
+
+	render := func(strategy string) []string {
+		sql := tmpl.Core["merge_"+strategy]
+		if !assert.NotEmpty(t, sql, strategy) {
+			return nil
+		}
+		args := []string{}
+		for k, v := range vars {
+			args = append(args, k, v)
+		}
+		sql = g.R(sql, args...)
+		assert.NotContains(t, sql, "{", strategy)
+
+		stmts := []string{}
+		for _, stmt := range strings.Split(sql, ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" {
+				continue
+			}
+			up := strings.ToUpper(stmt)
+			assert.True(t, strings.HasPrefix(up, "MERGE INTO") || strings.HasPrefix(up, "INSERT INTO"),
+				"%s: unexpected statement: %s", strategy, stmt)
+			assert.NotRegexp(t, `(?i)^(DELETE FROM|UPDATE)\s+\S+\s+\w+`, stmt, strategy)
+			stmts = append(stmts, stmt)
+		}
+		return stmts
+	}
+
+	for _, strategy := range []string{"update", "update_insert", "delete_insert", "change_capture", "change_capture_soft"} {
+		stmts := render(strategy)
+		if strategy == "delete_insert" {
+			assert.Len(t, stmts, 2, strategy)
+		} else {
+			assert.Len(t, stmts, 1, strategy)
+		}
+	}
+
+	cc := strings.Join(render("change_capture"), "\n")
+	assert.Contains(t, cc, "ROW_NUMBER()")
+	assert.NotContains(t, cc, "WHERE _sling_synced_op != 'D'")
+	assert.Contains(t, cc, "WHEN MATCHED AND src._sling_synced_op = 'D' THEN DELETE")
+	assert.Contains(t, cc, "WHEN NOT MATCHED AND src._sling_synced_op != 'D'")
+
+	soft := strings.Join(render("change_capture_soft"), "\n")
+	assert.Contains(t, soft, "THEN UPDATE SET _sling_synced_at")
+	assert.NotContains(t, soft, "THEN DELETE")
+}
+
+func TestAthenaEnsureQuotes(t *testing.T) {
+	conn := &AthenaConn{}
+	cases := []struct{ name, in, out string }{
+		{"delete", "delete from `s`.`t` where `id` = 1", `delete from "s"."t" where "id" = 1`},
+		{"merge", "merge into `s`.`t` tgt using (select 1 as `id`) src on (src.`id` = tgt.`id`) when matched then delete", `merge into "s"."t" tgt using (select 1 as "id") src on (src."id" = tgt."id") when matched then delete`},
+		{"merge after comment", "-- c\nMERGE INTO `s`.`t` tgt USING x", "-- c\nMERGE INTO \"s\".\"t\" tgt USING x"},
+		{"insert", "insert into `s`.`t` (`id`) values (1)", `insert into "s"."t" ("id") values (1)`},
+		{"select (stream path)", "select `id` from `s`.`t`", `select "id" from "s"."t"`},
+		{"ddl column deleted_from", "create table `s`.`t` (`deleted_from` string)", "create table `s`.`t` (`deleted_from` string)"},
+		{"drop table", "drop table if exists `s`.`t` purge", "drop table if exists `s`.`t` purge"},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.out, conn.ensureQuotes(c.in), c.name)
+	}
+}
+
+// Athena has no timestamp() function: timestamps cast through CAST.
+func TestAthenaCastTimestamp(t *testing.T) {
+	conn := &AthenaConn{}
+	src := iop.Column{Name: "ts", Type: iop.TimestampzType, DbType: "timestamp"}
+	tgt := iop.Column{Name: "ts", Type: iop.TimestampType, DbType: "timestamp(6)"}
+	conn.BaseConn.Type = dbio.TypeDbAthena
+	inst := Connection(conn)
+	conn.BaseConn.instance = &inst
+	assert.Equal(t, "cast(ts as timestamp(6))", conn.CastColumnForSelect(src, tgt))
+}
+
 // ClickHouse 21.x rejects an IN whose two sides have different integer widths
 // ("Types of column 1 in section IN don't match: Int32 on the left, Int64 on
 // the right"). The merge templates must select the source PK through a cast to

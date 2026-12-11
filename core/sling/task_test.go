@@ -340,10 +340,18 @@ func TestCDCTruncateSQL(t *testing.T) {
 	})
 
 	t.Run("unsupported_targets_have_no_template", func(t *testing.T) {
-		for _, ty := range []dbio.Type{dbio.TypeDbProton, dbio.TypeDbAthena} {
+		for _, ty := range []dbio.Type{dbio.TypeDbProton} {
 			assert.Empty(t, tmplOf(ty, "core.cdc_truncate"), ty)
 			assert.Empty(t, tmplOf(ty, "core.cdc_truncate_soft"), ty)
 		}
+	})
+
+	t.Run("athena_deletes_with_dml", func(t *testing.T) {
+		assert.Equal(t, "delete from s.t", g.R(tmplOf(dbio.TypeDbAthena, "core.cdc_truncate"), "table", "s.t"))
+		soft := g.R(tmplOf(dbio.TypeDbAthena, "core.cdc_truncate_soft"), "table", "s.t")
+		assert.True(t, strings.HasPrefix(soft, "update s.t set "))
+		assert.Contains(t, soft, "cast(current_timestamp as timestamp(6))")
+		assert.NotContains(t, soft, "{")
 	})
 
 	t.Run("sqlite_empties_the_table", func(t *testing.T) {

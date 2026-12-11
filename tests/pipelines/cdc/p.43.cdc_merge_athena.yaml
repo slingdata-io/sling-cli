@@ -1,0 +1,96 @@
+# CDC merge Template Test: Athena (Iceberg) target
+# Tests: change_capture and change_capture_soft with the events of a micro-batch:
+# update then delete, insert then delete of a new key, and two updates of one key.
+
+env:
+  TARGET: ATHENA
+
+steps:
+  # drop first: a failed run skips the cleanup at the end
+  - connection: '{env.TARGET}'
+    query: |
+      DROP TABLE IF EXISTS sling_test.t6_cdc purge;
+      DROP TABLE IF EXISTS sling_test.t6_cdc_soft purge;
+
+  # base tables: ids 1-3
+  - replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: full-refresh
+      streams:
+        t6_cdc_base:
+          sql: |
+            select 1::bigint as id, 'one'::text as name, 'I'::text as _sling_synced_op, timestamp '2026-01-01 00:00:00' as _sling_synced_at
+            union all select 2, 'two', 'I', timestamp '2026-01-01 00:00:00'
+            union all select 3, 'three', 'I', timestamp '2026-01-01 00:00:00'
+          object: sling_test.t6_cdc
+        t6_cdc_soft_base:
+          sql: |
+            select 1::bigint as id, 'one'::text as name, 'I'::text as _sling_synced_op, timestamp '2026-01-01 00:00:00' as _sling_synced_at
+            union all select 2, 'two', 'I', timestamp '2026-01-01 00:00:00'
+            union all select 3, 'three', 'I', timestamp '2026-01-01 00:00:00'
+          object: sling_test.t6_cdc_soft
+
+  # events: id1 U, id2 U then D, id4 I, id5 I then D, id1 U again
+  - replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: incremental
+        primary_key: id
+      streams:
+        t6_cdc_events:
+          sql: &events |
+            select 1::bigint as id, 'one-u1'::text as name, 'U'::text as _sling_synced_op, 1::bigint as _sling_cdc_seq, current_timestamp as _sling_synced_at
+            union all select 2, 'two-u', 'U', 2, current_timestamp
+            union all select 2, 'two-u', 'D', 3, current_timestamp
+            union all select 4, 'four', 'I', 4, current_timestamp
+            union all select 5, 'five', 'I', 5, current_timestamp
+            union all select 5, 'five', 'D', 6, current_timestamp
+            union all select 1, 'one-u2', 'U', 7, current_timestamp
+          object: sling_test.t6_cdc
+          target_options:
+            merge_strategy: change_capture
+        t6_cdc_soft_events:
+          sql: *events
+          object: sling_test.t6_cdc_soft
+          target_options:
+            merge_strategy: change_capture_soft
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      select count(*) as cnt,
+        max(case when id = 1 then name end) as name1,
+        count(case when id = 2 then 1 end) as id2,
+        count(case when id = 5 then 1 end) as id5
+      from sling_test.t6_cdc
+    into: hard
+
+  - type: check
+    check: int_parse(store.hard[0].cnt) == 3 && store.hard[0].name1 == "one-u2" && int_parse(store.hard[0].id2) == 0 && int_parse(store.hard[0].id5) == 0
+    failure_message: 'change_capture returned {store.hard}'
+
+  - type: query
+    connection: '{env.TARGET}'
+    query: |
+      select count(*) as cnt,
+        max(case when id = 1 then name end) as name1,
+        max(case when id = 2 then _sling_synced_op end) as op2,
+        count(case when id = 5 then 1 end) as id5
+      from sling_test.t6_cdc_soft
+    into: soft
+
+  - type: check
+    check: int_parse(store.soft[0].cnt) == 4 && store.soft[0].name1 == "one-u2" && store.soft[0].op2 == "D" && int_parse(store.soft[0].id5) == 0
+    failure_message: 'change_capture_soft returned {store.soft}'
+
+  - type: log
+    message: "CDC merge_cdc Athena test PASSED"
+
+  # clean up
+  - connection: '{env.TARGET}'
+    query: |
+      DROP TABLE IF EXISTS sling_test.t6_cdc purge;
+      DROP TABLE IF EXISTS sling_test.t6_cdc_soft purge;

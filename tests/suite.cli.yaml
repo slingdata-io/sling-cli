@@ -5590,3 +5590,23 @@
     - iceberg merge engine=duckdb
     - iceberg typed merge OK
     - execution succeeded
+# Athena Iceberg merge strategies (update_insert, delete_insert, update) and truncate mode.
+- id: 1192
+  name: 'Athena Iceberg upsert: merge strategies and truncate mode'
+  run: 'sling run -d -p tests/pipelines/p.138.athena_iceberg_upsert.yaml'
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'Athena Iceberg upsert test PASSED'
+    - 'execution succeeded'
+
+# Athena CDC change_capture and change_capture_soft (one MERGE, rank-first form).
+- id: 1193
+  name: 'CDC merge_cdc strategy - Athena target'
+  run: 'sling run -d -p tests/pipelines/cdc/p.43.cdc_merge_athena.yaml'
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'CDC merge_cdc Athena test PASSED'
