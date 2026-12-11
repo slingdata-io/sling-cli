@@ -57,7 +57,7 @@ type laneReader struct {
 	check LaneSchemaCheck
 
 	// the source columns are the DESCRIBE of the query (DuckDB sidecar), so
-	// their json and uuid types hold for a utf8 field that has no label
+	// their json, uuid and geometry types hold for a utf8 field that has no label
 	describedTypes bool
 }
 
@@ -2987,6 +2987,8 @@ func (r *adbcLaneRead) keepDescribedTypes(srcCols iop.Columns) {
 			r.columns[i].Type, r.columns[i].DbType = iop.JsonType, "JSON"
 		case iop.UUIDType:
 			r.columns[i].Type, r.columns[i].DbType = iop.UUIDType, "UUID"
+		case iop.GeometryType:
+			r.columns[i].Type, r.columns[i].DbType = iop.GeometryType, "GEOMETRY"
 		}
 	}
 }

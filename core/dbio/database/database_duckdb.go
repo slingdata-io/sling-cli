@@ -509,7 +509,17 @@ func (conn *DuckDbConn) laneExportStream(table Table) (ds *iop.Datastream, err e
 	schema, cols, err := conn.duck.ArrowSchemaContext(ctx, sql)
 	if err != nil {
 		return nil, err
-	} else if _, ok, _ := conn.laneRead.accept(schema, cols); !ok {
+	}
+
+	// a geometry column is read as hex WKB, which DESCRIBE gives as VARCHAR
+	tableCols := table.Columns.FieldMap(true)
+	for i, col := range cols {
+		if j, ok := tableCols[strings.ToLower(col.Name)]; ok && table.Columns[j].Type.IsGeometry() {
+			cols[i].Type = iop.GeometryType
+		}
+	}
+
+	if _, ok, _ := conn.laneRead.accept(schema, cols); !ok {
 		return nil, ErrArrowLaneDeclined
 	}
 

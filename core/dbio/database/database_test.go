@@ -4847,6 +4847,28 @@ func TestDuckDbConnArrowLaneRead(t *testing.T) {
 	// custom SQL, with no catalog columns
 	checkDuckLaneRead(t, conn, Table{SQL: "select * from main.t1 where c_id < 500", Dialect: dbio.TypeDbDuckDb}, 500)
 
+	// the task reads a geometry column as hex WKB (GeometryWKBFields). The
+	// column reaches the check with its type, so the check declines.
+	_, err = conn.Exec("create table main.t_geom as select 1::bigint as id, 'POINT(1 2)'::geometry as geom")
+	require.NoError(t, err)
+	geomTable := Table{SQL: `select "id", hex(st_aswkb("geom")) as "geom" from main.t_geom`, Dialect: dbio.TypeDbDuckDb, Columns: iop.Columns{
+		{Name: "id", Type: iop.BigIntType}, {Name: "geom", Type: iop.GeometryType},
+	}}
+	var geomType iop.ColumnType
+	conn.SetProp("arrow_lane", "candidate")
+	conn.SetArrowLane(fakeArrowLane{}, func(src *arrow.Schema, cols iop.Columns) (bool, string, int) {
+		geomType = cols.GetColumn("geom").Type
+		return false, "geometry", -1
+	})
+	ds, err := conn.BulkExportStream(geomTable)
+	require.NoError(t, err)
+	assert.Equal(t, iop.GeometryType, geomType)
+	assert.Nil(t, ds.RecordStream())
+	data, err := ds.Collect(0)
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, 1)
+	conn.SetArrowLane(nil, nil)
+
 	csvConn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "csv.duckdb"), "copy_format=csv")
 	require.NoError(t, err)
 	defer csvConn.Close()
