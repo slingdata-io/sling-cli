@@ -2506,6 +2506,147 @@ func TestDuckDbCliArgsQuack(t *testing.T) {
 	assert.NotContains(t, args, "quack:h")
 }
 
+// TestDuckDbArrowsSchema is the type matrix of the arrow lane read of the
+// sidecar (FORMAT ARROWS), for both major DuckDB versions.
+func TestDuckDbArrowsSchema(t *testing.T) {
+	type typeCase struct {
+		name, ddl, value string
+		arrowType        string // arrow.DataType String()
+		valueStr         string // the value of row 1, as ValueStr gives it
+	}
+	cases := []typeCase{
+		{"c_bool", "BOOLEAN", "true", "bool", "true"},
+		{"c_smallint", "SMALLINT", "-32768", "int16", "-32768"},
+		{"c_int", "INTEGER", "-2147483648", "int32", "-2147483648"},
+		{"c_bigint", "BIGINT", "-9223372036854775808", "int64", "-9223372036854775808"},
+		{"c_hugeint", "HUGEINT", "170141183460469231731687303715884105727", "decimal(38, 0)", "170141183460469231731687303715884105727"},
+		{"c_ubigint", "UBIGINT", "18446744073709551615", "decimal(20, 0)", "18446744073709551615"},
+		{"c_float", "FLOAT", "1.5", "float32", "1.5"},
+		{"c_double", "DOUBLE", "-2.25", "float64", "-2.25"},
+		{"c_dec18_4", "DECIMAL(18,4)", "-12345678901234.5678", "decimal(18, 4)", "-12345678901234.5678"},
+		{"c_dec38_2", "DECIMAL(38,2)", "123456789012345678901234567890123456.78", "decimal(38, 2)", "123456789012345678901234567890123456.78"},
+		{"c_varchar", "VARCHAR", "'héllo 🚀'", "utf8", "héllo 🚀"},
+		{"c_json", "JSON", `'{"a": [1, 2]}'`, "utf8", `{"a": [1, 2]}`},
+		{"c_uuid", "UUID", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "utf8", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"},
+		{"c_blob", "BLOB", `'\xAA\xBB'::blob`, "binary", "qrs="},
+		{"c_date", "DATE", "'1969-07-20'", "date32", "1969-07-20"},
+		{"c_ts", "TIMESTAMP", "'2026-09-25 10:11:12.123456'", "timestamp[us]", "2026-09-25T10:11:12.123456Z"},
+		{"c_tstz", "TIMESTAMPTZ", "'2026-09-25 10:11:12.5+02:00'", "timestamp[us, tz=UTC]", "2026-09-25T08:11:12.5Z"},
+		{"c_time", "TIME", "'23:59:59.123456'", "time64[us]", "23:59:59.123456"},
+		{"c_interval", "INTERVAL", "interval '1 month 2 days 03:04:05'", "utf8", "1 month 2 days 03:04:05"},
+		{"c_enum", "ENUM('a','b')", "'b'", "utf8", "b"},
+		{"c_list", "INTEGER[]", "[1, 2, 3]", "list<l: int32, nullable>", "[1,2,3]"}, // no cast for a list (duckArrowCast)
+		{"c_null", "", "NULL", "utf8", "(null)"},                                    // INTEGER (int32) in a 1.x table
+	}
+
+	cols, vals := []string{}, []string{}
+	for _, c := range cases {
+		if c.ddl == "" {
+			vals = append(vals, c.value+" AS "+c.name) // a bare NULL column
+			continue
+		}
+		cols = append(cols, c.name+" "+c.ddl)
+		vals = append(vals, g.F("(%s)::%s AS %s", c.value, c.ddl, c.name))
+	}
+
+	for _, version := range []string{DuckDbVersion, DuckDbVersionV1} {
+		t.Run(version, func(t *testing.T) {
+			duck := NewDuckDb(context.Background(), "duckdb_version="+version)
+			defer duck.Close()
+			if _, err := duck.EnsureBinDuckDB(version); err != nil {
+				t.Skipf("could not get duckdb %s: %s", version, err)
+			}
+
+			_, err := duck.Exec(g.F("create table t as select %s from range(3)", strings.Join(vals, ", ")))
+			require.NoError(t, err)
+
+			reader, columns, err := duck.QueryArrowContext(context.Background(), "select * from t")
+			require.NoError(t, err)
+			require.Len(t, columns, len(cases))
+
+			schema := reader.Schema()
+			require.Equal(t, len(cases), schema.NumFields(), schema.String())
+			for i, c := range cases {
+				if c.name == "c_null" && version == DuckDbVersionV1 {
+					c.arrowType = "int32"
+				}
+				assert.Equal(t, c.name, schema.Field(i).Name)
+				assert.Equal(t, c.arrowType, schema.Field(i).Type.String(), c.name)
+			}
+			assert.Equal(t, JsonType, columns.GetColumn("c_json").Type)
+
+			rows := int64(0)
+			for reader.Next() {
+				rec := reader.RecordBatch()
+				if rows == 0 {
+					for i, c := range cases {
+						val := rec.Column(i).ValueStr(0)
+						if arr, ok := rec.Column(i).(*array.Decimal128); ok {
+							val = arr.Value(0).ToString(arr.DataType().(*arrow.Decimal128Type).Scale)
+						}
+						assert.Equal(t, c.valueStr, val, c.name)
+					}
+				}
+				rows += rec.NumRows()
+			}
+			require.NoError(t, reader.Err())
+			assert.EqualValues(t, 3, rows)
+			reader.Release()
+			reader.Release() // a second release is a no-op
+
+			// the schema of a run with no rows is the same
+			schema0, _, err := duck.ArrowSchemaContext(context.Background(), "select * from t")
+			require.NoError(t, err)
+			assert.True(t, schema.Equal(schema0), schema0.String())
+
+			// a release before the end stops the query, and the session works
+			duckWithin(t, 60*time.Second, func() {
+				reader, _, err := duck.QueryArrowContext(context.Background(), "select i, i::varchar as s from range(5000000) t(i)")
+				require.NoError(t, err)
+				require.True(t, reader.Next())
+				assert.False(t, duck.Context.Mux.TryLock(), "the session lock is held until Release")
+				reader.Release()
+
+				data, err := duck.Query("select 1 as n")
+				if assert.NoError(t, err) && assert.Len(t, data.Rows, 1) {
+					assert.EqualValues(t, 1, data.Rows[0][0])
+				}
+			})
+
+			// a cancel stops the read with an error, and the session works
+			duckWithin(t, 60*time.Second, func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				reader, _, err := duck.QueryArrowContext(ctx, "select i from range(50000000) t(i)")
+				require.NoError(t, err)
+				rows := int64(0)
+				for reader.Next() {
+					if rows == 0 {
+						cancel()
+					}
+					rows += reader.RecordBatch().NumRows()
+				}
+				assert.Less(t, rows, int64(50000000))
+				assert.Error(t, reader.Err())
+				reader.Release()
+
+				data, err := duck.Query("select 2 as n")
+				if assert.NoError(t, err) && assert.Len(t, data.Rows, 1) {
+					assert.EqualValues(t, 2, data.Rows[0][0])
+				}
+			})
+
+			// csv sessions cannot write arrow
+			duckCsv := NewDuckDb(context.Background(), "duckdb_version="+version, "copy_format=csv")
+			defer duckCsv.Close()
+			_, _, err = duckCsv.QueryArrowContext(context.Background(), "select 1 as a")
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "cannot write arrow")
+			}
+		})
+	}
+}
+
 // duckArrowCacheFile writes rows with every column type the arrow lane carries
 // and nulls, as the CDC cache writer does (file format, zstd, 10000-row
 // batches), and returns the expected aggregates by SQL expression.

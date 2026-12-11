@@ -22,6 +22,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/dustin/go-humanize"
 	"github.com/flarco/g"
 	"github.com/flarco/g/net"
@@ -1535,12 +1538,8 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 	// (e.g. missing table, bad syntax). Fail fast rather than emit empty
 	// results — see race where SubmitSQL sometimes returns nil error and
 	// the caller would think the query succeeded with 0 rows.
-	if describeErr != nil {
-		sqlStripped, _ := StripSQLComments(sql)
-		sqlLower := strings.TrimSpace(strings.ToLower(sqlStripped))
-		if strings.HasPrefix(sqlLower, "select") || strings.HasPrefix(sqlLower, "with") {
-			return nil, g.Error(describeErr, "could not describe query")
-		}
+	if describeErr != nil && duckIsSelect(sql) {
+		return nil, g.Error(describeErr, "could not describe query")
 	}
 
 	// add any specified transforms
@@ -1555,9 +1554,7 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 
 	// A SELECT goes through COPY into the output of the session, as arrow or
 	// csv. Other statements (describe, pragma) print csv to stdout.
-	sqlStripped, _ := StripSQLComments(sql)
-	sqlLower := strings.TrimSpace(strings.ToLower(sqlStripped))
-	isSelectQuery := strings.HasPrefix(sqlLower, "select") || strings.HasPrefix(sqlLower, "with")
+	isSelectQuery := duckIsSelect(sql)
 
 	useArrow := false
 	if isSelectQuery {
@@ -1578,52 +1575,13 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 		}
 	}
 
-	// one query at a time on the session
-	duck.Context.Lock()
-
 	ds = NewDatastreamContext(queryCtx.Ctx, columns)
-	dq := duck.newQuery(queryCtx.Ctx, sql)
 
-	var out *duckOutput
-	if isSelectQuery {
-		if out, err = newDuckOutput(); err != nil {
-			dq.finish()
-			duck.Context.Unlock()
-			return nil, err
-		}
-		if useArrow {
-			// The parallel COPY of the arrow extension crashes the sidecar or
-			// garbles the stream. DuckDB picks it for a query with no order
-			// (distinct, join, window), even with preserve_insertion_order.
-			statement = duckCopySQL(statement, out.path, "FORMAT ARROWS, PRESERVE_ORDER true")
-		} else {
-			statement = duckCopySQL(statement, out.path, `FORMAT CSV, HEADER, NULLSTR '\N\'`)
-		}
-	}
-
-	err = duck.SubmitSQL(statement, false)
+	q, err := duck.startQuery(queryCtx.Ctx, sql, statement, isSelectQuery, useArrow)
 	if err != nil {
-		dq.finish()
-		duck.Context.Unlock()
-		out.Close()
-		return nil, g.Error(err, "Failed to submit SQL")
+		return nil, err
 	}
-
-	reader := io.Reader(dq.reader)
-	if out != nil {
-		// the end marker or the error closes the stdout pipe
-		reader, err = out.open(func() { io.Copy(io.Discard, dq.reader) })
-		if qErr := dq.getErr(); qErr != nil {
-			err = qErr // the cause of a missing output file
-		}
-		if err != nil {
-			dq.finish()
-			duck.Context.Unlock()
-			out.Close()
-			return nil, g.Error(err, "could not read duckdb output")
-		}
-		reader = &duckOutputReader{Reader: reader, dq: dq, arrow: useArrow}
-	}
+	reader := q.reader
 
 	if cds, ok := opts["datastream"]; ok {
 		// if provided, use it
@@ -1639,30 +1597,7 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 		ds.SetConfig(map[string]string{"delimiter": ",", "header": "true", "null_if": `\N\`})
 	}
 
-	ds.Defer(func() {
-		if out != nil && !dq.isDone() {
-			// the arrow reader stops at the end-of-stream marker, before the
-			// query ends
-			drained := make(chan struct{})
-			go func() {
-				io.Copy(io.Discard, reader)
-				close(drained)
-			}()
-			select {
-			case <-drained:
-			case <-time.After(2 * time.Second):
-			}
-		}
-		if !dq.isDone() {
-			// the consumer stopped before the end; the process would block on
-			// output that nobody reads
-			duck.abortQuery(dq, g.Error("duckdb query closed before its end"))
-		}
-		dq.finish()
-		duck.Context.Mux.TryLock()
-		duck.Context.Unlock() // release lock
-		out.Close()
-	})
+	ds.Defer(q.end)
 
 	if useArrow {
 		err = ds.ConsumeArrowReaderStream(reader)
@@ -1670,7 +1605,7 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 		err = ds.ConsumeCsvReader(reader)
 	}
 	if err != nil {
-		if qErr := dq.getErr(); qErr != nil {
+		if qErr := q.dq.getErr(); qErr != nil {
 			err = g.Error(qErr, err.Error())
 		}
 		// cancel, so that WaitReady does not block when the stream never got ready
@@ -1686,7 +1621,7 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 		ds.Metadata.StreamURL.Key = "" // so it is not added again
 	}
 
-	if err := dq.getErr(); err != nil {
+	if err := q.dq.getErr(); err != nil {
 		return ds, err
 	} else if describeErr != nil {
 		// should never occur, since if Describe fails, SubmitSQL should fail
@@ -1695,6 +1630,228 @@ func (duck *DuckDb) StreamContext(ctx context.Context, sql string, options ...ma
 	}
 
 	return
+}
+
+// duckIsSelect reports whether sql is a SELECT or WITH query, which the
+// session writes with COPY.
+func duckIsSelect(sql string) bool {
+	sqlStripped, _ := StripSQLComments(sql)
+	sqlLower := strings.TrimSpace(strings.ToLower(sqlStripped))
+	return strings.HasPrefix(sqlLower, "select") || strings.HasPrefix(sqlLower, "with")
+}
+
+// duckSessionQuery is a query that holds the session lock until end.
+type duckSessionQuery struct {
+	duck   *DuckDb
+	dq     *duckDbQuery
+	out    *duckOutput
+	reader io.Reader // the output of the query
+	once   sync.Once
+}
+
+// startQuery takes the session lock and submits statement. A select writes
+// its result with COPY into the output of the session, as arrow or csv. The
+// caller must call end when the query returns no error.
+func (duck *DuckDb) startQuery(ctx context.Context, sql, statement string, isSelect, useArrow bool) (q *duckSessionQuery, err error) {
+	// one query at a time on the session
+	duck.Context.Lock()
+
+	q = &duckSessionQuery{duck: duck, dq: duck.newQuery(ctx, sql)}
+	fail := func() {
+		q.dq.finish()
+		duck.Context.Unlock()
+		q.out.Close()
+	}
+
+	if isSelect {
+		if q.out, err = newDuckOutput(); err != nil {
+			fail()
+			return nil, err
+		}
+		if useArrow {
+			// The parallel COPY of the arrow extension crashes the sidecar or
+			// garbles the stream. DuckDB picks it for a query with no order
+			// (distinct, join, window), even with preserve_insertion_order.
+			statement = duckCopySQL(statement, q.out.path, "FORMAT ARROWS, PRESERVE_ORDER true")
+		} else {
+			statement = duckCopySQL(statement, q.out.path, `FORMAT CSV, HEADER, NULLSTR '\N\'`)
+		}
+	}
+
+	if err = duck.SubmitSQL(statement, false); err != nil {
+		fail()
+		return nil, g.Error(err, "Failed to submit SQL")
+	}
+
+	q.reader = q.dq.reader
+	if q.out != nil {
+		// the end marker or the error closes the stdout pipe
+		reader, err := q.out.open(func() { io.Copy(io.Discard, q.dq.reader) })
+		if qErr := q.dq.getErr(); qErr != nil {
+			err = qErr // the cause of a missing output file
+		}
+		if err != nil {
+			fail()
+			return nil, g.Error(err, "could not read duckdb output")
+		}
+		q.reader = &duckOutputReader{Reader: reader, dq: q.dq, arrow: useArrow}
+	}
+
+	return q, nil
+}
+
+// end stops the query when it did not end, and unlocks the session. It is
+// safe to call more than once.
+func (q *duckSessionQuery) end() {
+	q.once.Do(func() {
+		if q.out != nil && !q.dq.isDone() {
+			// the arrow reader stops at the end-of-stream marker, before the
+			// query ends
+			drained := make(chan struct{})
+			go func() {
+				io.Copy(io.Discard, q.reader)
+				close(drained)
+			}()
+			select {
+			case <-drained:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if !q.dq.isDone() {
+			// the consumer stopped before the end; the process would block on
+			// output that nobody reads
+			q.duck.abortQuery(q.dq, g.Error("duckdb query closed before its end"))
+		}
+		q.dq.finish()
+		q.duck.Context.Mux.TryLock()
+		q.duck.Context.Unlock() // release lock
+		q.out.Close()
+	})
+}
+
+// QueryArrowContext runs a select and gives its result as Arrow records, with
+// no Go rows. columns are the described columns, with the names of the row
+// read. The session stays locked until Release. A Release before the end
+// stops the query, and kills the process when the query does not end within
+// 2 seconds (as an early close of StreamContext does).
+func (duck *DuckDb) QueryArrowContext(ctx context.Context, sql string) (reader array.RecordReader, columns Columns, err error) {
+	return duck.queryArrow(ctx, sql, false)
+}
+
+// ArrowSchemaContext gives the schema and the columns of QueryArrowContext
+// from a run of sql that returns no rows. A caller checks the schema here,
+// before the query runs: a kill loses a :memory: database and the temp
+// tables of the session.
+func (duck *DuckDb) ArrowSchemaContext(ctx context.Context, sql string) (schema *arrow.Schema, columns Columns, err error) {
+	reader, columns, err := duck.queryArrow(ctx, sql, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer reader.Release()
+
+	for reader.Next() {
+	}
+	if err = reader.Err(); err != nil {
+		return nil, nil, g.Error(err, "could not read duckdb output")
+	}
+	return reader.Schema(), columns, nil
+}
+
+func (duck *DuckDb) queryArrow(ctx context.Context, sql string, noRows bool) (reader array.RecordReader, columns Columns, err error) {
+	if !cast.ToBool(duck.GetProp("connected")) {
+		if err = duck.Open(); err != nil {
+			return nil, nil, g.Error(err, "Could not open DuckDB connection")
+		}
+	}
+
+	if !duckIsSelect(sql) {
+		return nil, nil, g.Error("duckdb can give arrow records only for a select query")
+	}
+
+	columns, err = duck.Describe(sql)
+	if err != nil {
+		return nil, nil, g.Error(err, "could not describe query")
+	}
+
+	format, err := duck.SessionFormat()
+	if err != nil {
+		return nil, nil, err
+	} else if format != dbio.FileTypeArrow {
+		return nil, nil, g.Error("duckdb session cannot write arrow (copy_format is csv or the arrow extension did not load)")
+	}
+
+	// the names that the row read gives
+	names := CleanHeaderRow(columns.Names())
+	statement := duckArrowSQL(sql, columns, names)
+	for i := range columns {
+		columns[i].Name = names[i]
+	}
+	if noRows {
+		// after duckArrowSQL, so that the names do not change
+		statement = g.F("SELECT * FROM (\n%s\n) LIMIT 0", strings.TrimRight(strings.TrimSpace(statement), ";"))
+	}
+
+	q, err := duck.startQuery(ctx, sql, statement, true, true)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	out := q.reader.(*duckOutputReader)
+	ipcReader, err := ipc.NewReader(out)
+	if err != nil {
+		err = out.Cause(err)
+		q.end()
+		return nil, nil, g.Error(err, "could not read duckdb output")
+	}
+
+	return &duckArrowReader{Reader: ipcReader, ctx: ctx, q: q, out: out}, columns, nil
+}
+
+// duckArrowReader reads the arrow output of a query. Release ends the query
+// and unlocks the session, once. Retain is not counted.
+type duckArrowReader struct {
+	*ipc.Reader
+	ctx  context.Context
+	q    *duckSessionQuery
+	out  *duckOutputReader
+	done bool  // Next gave false
+	err  error // the cause of the end
+	once sync.Once
+}
+
+func (r *duckArrowReader) Retain() {}
+
+func (r *duckArrowReader) Next() bool {
+	if r.done {
+		return false
+	}
+	if err := r.ctx.Err(); err != nil {
+		r.done = true
+		r.err = g.Error(err, "duckdb query context cancelled")
+		return false
+	}
+	if r.Reader.Next() {
+		return true
+	}
+	r.done = true
+	r.err = r.out.Cause(r.Reader.Err())
+	return false
+}
+
+// Err gives the query error, or an error when the stream stopped before its
+// end-of-stream marker.
+func (r *duckArrowReader) Err() error {
+	if !r.done {
+		return r.Reader.Err()
+	}
+	return r.err
+}
+
+func (r *duckArrowReader) Release() {
+	r.once.Do(func() {
+		r.Reader.Release()
+		r.q.end()
+	})
 }
 
 // duckOutput is the file that a COPY of the session writes to. The platform

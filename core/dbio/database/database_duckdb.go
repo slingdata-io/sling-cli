@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"os/exec"
 	"path"
@@ -32,6 +33,9 @@ type DuckDbConn struct {
 	// the session statements that ran on the ADBC connection (0 = none)
 	adbcSessionGen uint64
 	adbcSessionMu  sync.Mutex
+
+	// arrow lane read of the CLI sidecar, set by the gate (ADBC has its own)
+	laneRead laneReader
 
 	isInteractive bool
 
@@ -441,6 +445,88 @@ func (conn *DuckDbConn) StreamRowsContext(ctx context.Context, sql string, optio
 		return conn.adbc.StreamRowsContext(ctx, sql, options...)
 	}
 	return conn.duck.StreamContext(ctx, sql, options...)
+}
+
+// SetArrowLane sets the arrow lane engine. With ADBC, the ADBC handle reads
+// the records. Otherwise the CLI sidecar does. A nil lane clears it.
+func (conn *DuckDbConn) SetArrowLane(lane iop.ArrowLane, check LaneSchemaCheck) {
+	if conn.useADBC() {
+		conn.BaseConn.SetArrowLane(lane, check)
+		return
+	}
+	conn.laneRead = laneReader{lane: lane, check: check, describedTypes: true}
+}
+
+// HasArrowLane reports whether the connection carries an arrow lane engine.
+func (conn *DuckDbConn) HasArrowLane() bool {
+	if conn.useADBC() {
+		return conn.BaseConn.HasArrowLane()
+	}
+	return conn.laneRead.lane != nil
+}
+
+// ArrowRecordReadReason is "" when the CLI sidecar can give the arrow lane
+// its records. Otherwise it tells why not.
+func (conn *DuckDbConn) ArrowRecordReadReason() string {
+	if !g.In(conn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck) {
+		return g.F("type %s", conn.GetType())
+	} else if conn.useADBC() {
+		return "use_adbc is on" // the ADBC handle reads the records
+	}
+	if format, err := conn.duck.SessionFormat(); err != nil {
+		return g.F("the duckdb session moves data as csv (%s)", err.Error())
+	} else if format != dbio.FileTypeArrow {
+		return "the duckdb session moves data as csv"
+	}
+	return ""
+}
+
+// BulkExportStream reads a table or a query. When the gate marked the
+// connection as an arrow lane candidate, the CLI sidecar gives Arrow records
+// and no row is built. A stage 2 decline reads the rows.
+func (conn *DuckDbConn) BulkExportStream(table Table) (ds *iop.Datastream, err error) {
+	if conn.useADBC() {
+		// the lane read of BaseConn goes straight to the ADBC handle
+		if err = conn.applyADBCSession(conn.Context().Ctx); err != nil {
+			return nil, err
+		}
+	} else if conn.laneRead.lane != nil && conn.GetProp("arrow_lane") == "candidate" {
+		ds, err = conn.laneExportStream(table)
+		if !errors.Is(err, ErrArrowLaneDeclined) {
+			return ds, err
+		}
+	}
+	return conn.BaseConn.BulkExportStream(table)
+}
+
+// laneExportStream is the lane read of the CLI sidecar. Stage 2 runs on the
+// schema of a run with no rows first: a decline after the query starts would
+// stop it, and a stop can kill the sidecar.
+func (conn *DuckDbConn) laneExportStream(table Table) (ds *iop.Datastream, err error) {
+	sql := table.Select()
+	ctx := conn.Context().Ctx
+
+	schema, cols, err := conn.duck.ArrowSchemaContext(ctx, sql)
+	if err != nil {
+		return nil, err
+	} else if _, ok, _ := conn.laneRead.accept(schema, cols); !ok {
+		return nil, ErrArrowLaneDeclined
+	}
+
+	queryContext := g.NewContext(ctx)
+	reader, cols, err := conn.duck.QueryArrowContext(queryContext.Ctx, sql)
+	if err != nil {
+		queryContext.Cancel()
+		return nil, err
+	}
+
+	// the stream releases the reader, which ends the query
+	ds, err = conn.laneRead.stream(queryContext, conn.Self(), sql, reader, cols, func() {})
+	if errors.Is(err, ErrArrowLaneDeclined) {
+		reader.Release()
+		queryContext.Cancel()
+	}
+	return ds, err
 }
 
 // InsertBatchStream inserts a stream into a table in batch

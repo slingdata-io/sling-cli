@@ -594,10 +594,10 @@ func (conn *BaseConn) SetArrowLane(lane iop.ArrowLane, check LaneSchemaCheck) {
 // HasArrowLane reports whether the connection carries an arrow lane engine.
 func (conn *BaseConn) HasArrowLane() bool {
 	if adbcConn, ok := conn.Self().(*ArrowDBConn); ok {
-		return adbcConn.lane != nil
+		return adbcConn.laneRead.lane != nil
 	}
 	if adbcConn, ok := conn.adbc.(*ArrowDBConn); ok {
-		return adbcConn.lane != nil
+		return adbcConn.laneRead.lane != nil
 	}
 	return false
 }

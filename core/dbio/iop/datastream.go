@@ -348,6 +348,35 @@ func (ds *Datastream) refreshArrowTypes() {
 	}
 }
 
+// setArrowMetaColumns makes the record stream append the metadata columns to
+// every record, so the sample, the DDL and the type map see them, as they do
+// on the row path. It runs once, before the transforms.
+func (ds *Datastream) setArrowMetaColumns() error {
+	if len(ds.rs.root().metaCols) > 0 {
+		return nil // metaColumnValues renames a key that is taken
+	}
+	if metaCols := ds.metaColumnValues(); len(metaCols) > 0 {
+		if err := ds.rs.SetMetaColumns(metaCols); err != nil {
+			return err
+		}
+		ds.Columns = ds.rs.Columns
+	}
+	return nil
+}
+
+// SetArrowTransform sets the source transforms on the record stream of an
+// Arrow datastream, after its metadata columns, so a stage can address them.
+// Call it before Start.
+func (ds *Datastream) SetArrowTransform(stages []map[string]string) error {
+	if ds.rs == nil {
+		return g.Error("arrow lane: datastream has no record stream")
+	}
+	if err := ds.setArrowMetaColumns(); err != nil {
+		return err
+	}
+	return ds.rs.SetTransform(stages, ds.Sp)
+}
+
 // startArrow readies an Arrow datastream: it applies the column casing, takes
 // the sample rows from the first record, and sets the stream ready. There is
 // no goroutine; the sink pulls from ds.rs.
@@ -366,13 +395,8 @@ func (ds *Datastream) startArrow() (err error) {
 		return g.Error("arrow lane: datastream has no record stream")
 	}
 
-	// The metadata columns are appended by the stream to every record, so the
-	// sample, the DDL and the type map see them, as they do on the row path.
-	if metaCols := ds.metaColumnValues(); len(metaCols) > 0 {
-		if err := ds.rs.SetMetaColumns(metaCols); err != nil {
-			return err
-		}
-		ds.Columns = ds.rs.Columns
+	if err = ds.setArrowMetaColumns(); err != nil {
+		return err
 	}
 
 	// Apply the column spec and casing to the Sling columns. The sink's

@@ -4760,6 +4760,117 @@ func TestDuckDbConnADBCVersion(t *testing.T) {
 	}
 }
 
+// duckLaneSeedSQL is a select of the seed types, n rows, with nulls.
+func duckLaneSeedSQL(n int) string {
+	return g.F(`select i::bigint as c_id, (i %% 2 = 0) as c_bool, (i * 1.25)::decimal(18,4) as c_dec,
+		timestamp '2026-01-01 00:00:00' + to_seconds(i) as c_ts,
+		timestamptz '2026-01-01 00:00:00+00' + to_seconds(i) as c_tstz,
+		time '01:02:03' as c_time, ('{"k": ' || i || '}')::json as c_json,
+		'\xAA'::blob as c_bin, case when i %% 10 = 0 then null else 'v' || i end as c_str
+		from range(%d) t(i)`, n)
+}
+
+// checkDuckLaneRead reads table on the arrow lane of the CLI sidecar: an
+// accepting check gives records, a declining check gives rows.
+func checkDuckLaneRead(t *testing.T, conn Connection, table Table, rows int) {
+	accept := func(ok bool) (LaneSchemaCheck, *int) {
+		calls := 0
+		return func(src *arrow.Schema, cols iop.Columns) (bool, string, int) {
+			calls++
+			if !ok {
+				return false, "declined by the test", -1
+			}
+			return true, "", -1
+		}, &calls
+	}
+
+	duckConn := conn.(interface{ DuckDb() *iop.DuckDb })
+	conn.SetProp("arrow_lane", "candidate")
+
+	// records
+	check, calls := accept(true)
+	conn.SetArrowLane(fakeArrowLane{}, check)
+	require.True(t, conn.HasArrowLane())
+	ds, err := conn.BulkExportStream(table)
+	require.NoError(t, err)
+	require.NotNil(t, ds.RecordStream(), "expected an arrow-only datastream")
+	assert.Equal(t, 2, *calls) // the run with no rows, then the query
+	assert.Equal(t, iop.JsonType, ds.Columns.GetColumn("c_json").Type)
+	count := int64(0)
+	for {
+		rec, ok := ds.RecordStream().Next()
+		if !ok {
+			break
+		}
+		count += rec.NumRows()
+		rec.Release()
+	}
+	require.NoError(t, ds.RecordStream().Err())
+	assert.EqualValues(t, rows, count)
+
+	// a decline before the query reads the rows, and leaves the session free
+	check, calls = accept(false)
+	conn.SetArrowLane(fakeArrowLane{}, check)
+	ds, err = conn.BulkExportStream(table)
+	require.NoError(t, err)
+	assert.Nil(t, ds.RecordStream())
+	assert.Equal(t, 1, *calls)
+	data, err := ds.Collect(0)
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, rows)
+
+	data, err = duckConn.DuckDb().Query("select 1 as n")
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, 1)
+
+	conn.SetArrowLane(nil, nil)
+	assert.False(t, conn.HasArrowLane())
+}
+
+// The CLI sidecar gives the arrow lane its records (FORMAT ARROWS), with no
+// Go rows.
+func TestDuckDbConnArrowLaneRead(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "lane.duckdb")
+	conn, err := NewConn("duckdb://" + dbPath)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	_, err = conn.Exec("create table main.t1 as " + duckLaneSeedSQL(20000))
+	require.NoError(t, err)
+
+	duck := conn.(*DuckDbConn)
+	assert.Equal(t, "", duck.ArrowRecordReadReason())
+
+	checkDuckLaneRead(t, conn, Table{Schema: "main", Name: "t1", Dialect: dbio.TypeDbDuckDb}, 20000)
+
+	// custom SQL, with no catalog columns
+	checkDuckLaneRead(t, conn, Table{SQL: "select * from main.t1 where c_id < 500", Dialect: dbio.TypeDbDuckDb}, 500)
+
+	csvConn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "csv.duckdb"), "copy_format=csv")
+	require.NoError(t, err)
+	defer csvConn.Close()
+	assert.Contains(t, csvConn.(*DuckDbConn).ArrowRecordReadReason(), "moves data as csv")
+}
+
+// DuckLake reads on the arrow lane through the CLI sidecar too.
+func TestDuckLakeConnArrowLaneRead(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "catalog.ducklake"),
+		"data_path="+filepath.Join(dir, "data"),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	_, err = conn.Exec("create table main.t1 as " + duckLaneSeedSQL(5000))
+	require.NoError(t, err)
+
+	assert.Equal(t, "", conn.(*DuckLakeConn).ArrowRecordReadReason())
+	checkDuckLaneRead(t, conn, Table{Schema: "main", Name: "t1", Dialect: dbio.TypeDbDuckLake}, 5000)
+}
+
 // DuckLake on use_adbc: the ADBC handle is in memory and attaches the catalog
 // with the session SQL. No sidecar opens the catalog file.
 func TestDuckLakeConnADBC(t *testing.T) {

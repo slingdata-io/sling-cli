@@ -47,8 +47,18 @@ type ArrowDBConn struct {
 
 	// arrow lane: set by the eligibility gate before the read. A nil lane
 	// means the row path.
-	lane      iop.ArrowLane
-	laneCheck LaneSchemaCheck
+	laneRead laneReader
+}
+
+// laneReader is the lane's read of an Arrow record reader: the ADBC driver's,
+// a native one, or the DuckDB sidecar's.
+type laneReader struct {
+	lane  iop.ArrowLane
+	check LaneSchemaCheck
+
+	// the source columns are the DESCRIBE of the query (DuckDB sidecar), so
+	// their json and uuid types hold for a utf8 field that has no label
+	describedTypes bool
 }
 
 // LaneSchemaCheck is stage 2 of the arrow lane gate. The sling package builds
@@ -60,8 +70,7 @@ type LaneSchemaCheck func(src *arrow.Schema, cols iop.Columns) (ok bool, reason 
 // SetArrowLane sets the arrow lane engine on the connection. A nil lane keeps
 // the row path. The gate calls this before the read.
 func (conn *ArrowDBConn) SetArrowLane(lane iop.ArrowLane, check LaneSchemaCheck) {
-	conn.lane = lane
-	conn.laneCheck = check
+	conn.laneRead = laneReader{lane: lane, check: check}
 }
 
 // Init initiates the connection
@@ -1245,7 +1254,7 @@ func (conn *ArrowDBConn) StreamRowsContext(ctx context.Context, sql string, opti
 	// Arrow lane: stage 2 of the gate runs on the real reader schema, before
 	// the datastream starts, so the stream mode never changes after Start.
 	if arrowRecords && !noArrowLane && limit == 0 {
-		ds, err = conn.laneReaderStream(queryContext, sql, reader, srcCols, func() { stmt.Close() })
+		ds, err = conn.laneRead.stream(queryContext, conn, sql, reader, srcCols, func() { stmt.Close() })
 		if !errors.Is(err, ErrArrowLaneDeclined) {
 			return ds, err
 		}
@@ -1260,7 +1269,7 @@ func (conn *ArrowDBConn) StreamRowsContext(ctx context.Context, sql string, opti
 
 	columns := iop.ArrowSchemaToColumns(reader.Schema()).KeepCatalogTypes(srcCols)
 	ds = iop.NewDatastreamIt(queryContext.Ctx, columns, conn.makeRecordNextFunc(queryContext, reader, stmt, limit))
-	conn.setStreamProps(ds, sql)
+	setStreamProps(conn, ds, sql)
 
 	err = ds.Start()
 	if err != nil {
@@ -1271,33 +1280,30 @@ func (conn *ArrowDBConn) StreamRowsContext(ctx context.Context, sql string, opti
 	return ds, nil
 }
 
-// laneReaderStream is the lane's read over an Arrow record reader: the ADBC
-// driver's, or a native one. It runs stage 2 of the gate on the reader schema.
-// A decline returns ErrArrowLaneDeclined and keeps the reader open, so the
-// caller can read it on the row path or close it. Otherwise the stream owns
-// the reader, and closeReader runs after the last record. srcCols are the
-// catalog columns of the source, which give the precision and scale of a
-// decimal that the driver gives as text.
-func (conn *ArrowDBConn) laneReaderStream(queryContext *g.Context, sql string, reader array.RecordReader, srcCols iop.Columns, closeReader func()) (ds *iop.Datastream, err error) {
-	if conn.lane == nil || conn.laneCheck == nil {
+// stream is the lane's read over an Arrow record reader. It runs stage 2 of
+// the gate on the reader schema. A decline returns ErrArrowLaneDeclined and
+// keeps the reader open, so the caller can read it on the row path or close
+// it. Otherwise the stream owns the reader, and closeReader runs after the
+// last record. conn gives the stream props (metadata, transforms). srcCols
+// are the catalog columns of the source, which give the precision and scale
+// of a decimal that the driver gives as text.
+func (lr laneReader) stream(queryContext *g.Context, conn Connection, sql string, reader array.RecordReader, srcCols iop.Columns, closeReader func()) (ds *iop.Datastream, err error) {
+	if lr.lane == nil || lr.check == nil {
 		return nil, ErrArrowLaneDeclined
 	}
 
-	// the lane reads the driver's type labels; the row path keeps the
-	// plain columns and infers from the values, as before the lane
-	laneRead := newAdbcLaneRead(reader.Schema(), srcCols)
-	ok, _, maxCol := conn.laneCheck(laneRead.schema, laneRead.columns) // the check logs its own decline line
+	laneRead, ok, maxCol := lr.accept(reader.Schema(), srcCols)
 	if !ok {
 		return nil, ErrArrowLaneDeclined
 	}
 
-	ds = conn.arrowDatastream(queryContext, laneRead, reader, closeReader, maxCol)
-	conn.setStreamProps(ds, sql)
+	ds = lr.arrowDatastream(queryContext, laneRead, reader, closeReader, maxCol)
+	setStreamProps(conn, ds, sql)
 
 	// the gate classified the transforms, so the lane evaluates them on
 	// records instead of rows. The sink still casts (Normalize) and renames
 	// (Project) the transformed records.
-	if err = conn.setArrowLaneTransforms(ds); err != nil {
+	if err = lr.setArrowLaneTransforms(conn, ds); err != nil {
 		queryContext.Cancel()
 		return ds, g.Error(err, "could not set the arrow lane transforms")
 	}
@@ -1310,7 +1316,20 @@ func (conn *ArrowDBConn) laneReaderStream(queryContext *g.Context, sql string, r
 	return ds, nil
 }
 
-func (conn *ArrowDBConn) setStreamProps(ds *iop.Datastream, sql string) {
+// accept runs stage 2 of the gate on a reader schema. The check logs its own
+// decline line, once.
+func (lr laneReader) accept(schema *arrow.Schema, srcCols iop.Columns) (laneRead *adbcLaneRead, ok bool, maxCol int) {
+	// the lane reads the driver's type labels; the row path keeps the
+	// plain columns and infers from the values, as before the lane
+	laneRead = newAdbcLaneRead(schema, srcCols)
+	if lr.describedTypes {
+		laneRead.keepDescribedTypes(srcCols)
+	}
+	ok, _, maxCol = lr.check(laneRead.schema, laneRead.columns)
+	return laneRead, ok, maxCol
+}
+
+func setStreamProps(conn Connection, ds *iop.Datastream, sql string) {
 	ds.NoDebug = strings.Contains(sql, noDebugKey)
 	ds.Inferred = !InferDBStream && ds.Columns.Sourced()
 
@@ -1323,7 +1342,7 @@ func (conn *ArrowDBConn) setStreamProps(ds *iop.Datastream, sql string) {
 // arrowDatastream builds the Arrow-mode datastream: the reader goroutine
 // pushes records into a RecordStream and the sink pulls them. No []any row is
 // built and no string is cloned.
-func (conn *ArrowDBConn) arrowDatastream(queryContext *g.Context, laneRead *adbcLaneRead, reader array.RecordReader, closeReader func(), maxCol int) *iop.Datastream {
+func (lr laneReader) arrowDatastream(queryContext *g.Context, laneRead *adbcLaneRead, reader array.RecordReader, closeReader func(), maxCol int) *iop.Datastream {
 	// a reader with many sources changes the records in its own goroutines
 	toLane := laneRead.Record
 	if tr, ok := reader.(laneRecordTransformer); ok {
@@ -1334,7 +1353,7 @@ func (conn *ArrowDBConn) arrowDatastream(queryContext *g.Context, laneRead *adbc
 		}
 	}
 
-	rs := iop.NewRecordStream(queryContext, conn.lane, laneRead.schema, iop.ArrowLaneBuffer)
+	rs := iop.NewRecordStream(queryContext, lr.lane, laneRead.schema, iop.ArrowLaneBuffer)
 	rs.Columns = laneRead.columns // the labels, which the plain schema does not carry
 	if maxCol >= 0 {
 		rs.TrackMax(maxCol)
@@ -1383,12 +1402,17 @@ type laneRecordTransformer interface {
 // the lane evaluates them on records. The payload is the same one the stream
 // processor parsed into ds.Sp.Config.Transforms, so both paths run the same
 // functions map.
-func (conn *ArrowDBConn) setArrowLaneTransforms(ds *iop.Datastream) error {
-	payload := conn.GetProp("transforms")
-	if strings.TrimSpace(payload) == "" {
+func (lr laneReader) setArrowLaneTransforms(conn Connection, ds *iop.Datastream) error {
+	prop := conn.GetProp("transforms")
+	if strings.TrimSpace(prop) == "" {
 		return nil
 	}
 
+	// the prop is JSON text, as BaseConn.setTransforms reads it
+	var payload any
+	if err := g.Unmarshal(prop, &payload); err != nil {
+		return g.Error(err, "could not parse the source transforms")
+	}
 	stages, err := iop.ParseStageTransforms(payload)
 	if err != nil {
 		return g.Error(err, "could not parse the source transforms")
@@ -1399,7 +1423,7 @@ func (conn *ArrowDBConn) setArrowLaneTransforms(ds *iop.Datastream) error {
 
 	// the gate classified these stages, so a failure here is a wiring bug: the
 	// stream must not run without them
-	return ds.RecordStream().SetTransform(stages, ds.Sp)
+	return ds.SetArrowTransform(stages)
 }
 
 // makeRecordNextFunc tears each record into []any rows, for the row path.
@@ -2946,6 +2970,25 @@ func newAdbcLaneRead(src *arrow.Schema, srcCols iop.Columns) *adbcLaneRead {
 	meta := src.Metadata()
 	r.schema = arrow.NewSchema(fields, &meta)
 	return r
+}
+
+// keepDescribedTypes takes the json and uuid types of the described source
+// columns, by name, for the utf8 fields that have no label. The uuid type
+// keeps the stream on the row path, as for a labeled uuid.
+func (r *adbcLaneRead) keepDescribedTypes(srcCols iop.Columns) {
+	srcColMap := srcCols.FieldMap(true)
+	for i, field := range r.schema.Fields() {
+		j, ok := srcColMap[strings.ToLower(field.Name)]
+		if !ok || adbcFieldTypeName(field) != "" || !g.In(field.Type.ID(), arrow.STRING, arrow.LARGE_STRING) {
+			continue
+		}
+		switch srcCols[j].Type {
+		case iop.JsonType:
+			r.columns[i].Type, r.columns[i].DbType = iop.JsonType, "JSON"
+		case iop.UUIDType:
+			r.columns[i].Type, r.columns[i].DbType = iop.UUIDType, "UUID"
+		}
+	}
 }
 
 // Record returns rec in the lane schema. The caller owns the result, and
