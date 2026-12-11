@@ -5725,3 +5725,20 @@
     - 'SUCCESS: iceberg maintenance kept rows'
   output_does_not_contain:
     - 'lake maintenance of'
+
+# DuckLake data inlining default for change-capture with maintenance compact:
+# micro-batches stay inlined until the gate flushes them. Rows and sums stay right.
+- id: 1165
+  name: 'ducklake change-capture inlines micro-batches and flushes them'
+  run: |
+    rm -rf temp/ducklake_inline
+    mkdir -p temp/ducklake_inline
+    LAKE_INLINE='{type: ducklake, catalog_conn_string: "temp/ducklake_inline/meta.sqlite", data_path: "temp/ducklake_inline/data/"}' sling run -d -p tests/pipelines/p.140.ducklake_inlining.yaml
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: main.lake_inline compacted'
+    - 'flushed 3000 rows'
+    - 'SUCCESS: ducklake inlined micro-batches flushed'
+  output_does_not_contain:
+    - 'lake maintenance of'

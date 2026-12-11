@@ -447,7 +447,7 @@ type LakeMaintenanceResult struct {
 // String returns a one-line summary
 func (r LakeMaintenanceResult) String() string {
 	return g.F(
-		"compacted %d files into %d, flushed %d rows, expired %d snapshots, removed %d files (data+delete files %d -> %d) in %s",
+		"compacted %d files into %d, flushed %d rows, expired %d snapshots, removed %d files (files and inlined batches %d -> %d) in %s",
 		r.FilesCompacted, r.FilesCreated, r.RowsFlushed, r.SnapshotsExpired, r.FilesRemoved,
 		r.FilesBefore, r.FilesAfter, r.Duration.Round(time.Millisecond),
 	)
@@ -459,28 +459,53 @@ type duckLakeStep struct {
 }
 
 // lakeSQL renders a core.lake_* template of this connection
-func (conn *DuckLakeConn) lakeSQL(key string, table Table, seconds int64) string {
+func (conn *DuckLakeConn) lakeSQL(key string, table Table, seconds int64, extra ...string) string {
 	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
 	schema := lo.Ternary(table.Schema == "", "main", table.Schema)
 	return g.R(
 		strings.TrimSpace(dbio.TypeDbDuckLake.GetTemplateValue("core."+key)),
-		"catalog", esc(conn.Database),
-		"schema", esc(schema),
-		"table", esc(table.Name),
-		"seconds", cast.ToString(seconds),
+		append([]string{
+			"catalog", esc(conn.Database),
+			"schema", esc(schema),
+			"table", esc(table.Name),
+			"seconds", cast.ToString(seconds),
+		}, extra...)...,
 	)
 }
 
-// LakeFileCount returns the data files plus delete files of the table
+// LakeFileCount returns the small units of the table: data files, delete files
+// and live inlined commits (one per micro-batch)
 func (conn *DuckLakeConn) LakeFileCount(table Table) (int, error) {
 	data, err := conn.Self().Query(conn.lakeSQL("lake_file_count", table, 0) + noDebugKey)
 	if err != nil {
 		return 0, g.Error(err, "could not count files of %s", table.FullName())
 	}
-	if len(data.Rows) == 0 {
-		return 0, nil
+	count := 0
+	if len(data.Rows) > 0 {
+		count = cast.ToInt(data.Rows[0][0])
 	}
-	return cast.ToInt(data.Rows[0][0]), nil
+
+	// inlined batches are optional: a catalog without the metadata views counts files only
+	inlined, err := conn.Self().Query(conn.lakeSQL("lake_inlined_tables", table, 0) + noDebugKey)
+	if err != nil {
+		g.Debug("could not list inlined data of %s: %s", table.FullName(), err)
+		return count, nil
+	}
+	for _, row := range inlined.Rows {
+		name := cast.ToString(row[0])
+		if strings.Contains(name, `"`) {
+			continue
+		}
+		data, err := conn.Self().Query(conn.lakeSQL("lake_inlined_commits", table, 0, "inlined_table", name) + noDebugKey)
+		if err != nil {
+			g.Debug("could not count inlined data of %s: %s", table.FullName(), err)
+			continue
+		}
+		if len(data.Rows) > 0 {
+			count += cast.ToInt(data.Rows[0][0])
+		}
+	}
+	return count, nil
 }
 
 // maintenanceSQL renders the maintenance steps in run order

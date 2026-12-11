@@ -413,6 +413,62 @@ streams:
 	assert.NoError(t, err)
 }
 
+func TestLakeMaintenanceInliningDefault(t *testing.T) {
+	compact := &database.LakeMaintenance{Compact: g.Ptr(true)}
+	cdc := g.Ptr(database.MergeStrategyChangeCapture)
+
+	newCfg := func(typ dbio.Type, mode Mode, opts *TargetOptions, data map[string]any) *Config {
+		cfg := &Config{Mode: mode}
+		cfg.TgtConn = connection.Connection{Type: typ, Data: data}
+		cfg.Target = Target{Object: "main.t", Options: opts}
+		return cfg
+	}
+
+	cases := []struct {
+		name string
+		cfg  *Config
+		want bool
+	}{
+		{"ducklake merge strategy + compact", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: compact}, nil), true},
+		{"ducklake soft strategy + compact", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: g.Ptr(database.MergeStrategyChangeCaptureSoft), Maintenance: compact}, nil), true},
+		{"ducklake change-capture mode + compact", newCfg(dbio.TypeDbDuckLake, ChangeCaptureMode, &TargetOptions{Maintenance: compact}, nil), true},
+		{"user limit set", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: compact}, map[string]any{"data_inlining_limit": 0}), false},
+		{"compact off", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: &database.LakeMaintenance{Compact: g.Ptr(false)}}, nil), false},
+		{"expire only", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: &database.LakeMaintenance{ExpireSnapshots: g.Ptr("7d")}}, nil), false},
+		{"no maintenance", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc}, nil), false},
+		{"no target options", newCfg(dbio.TypeDbDuckLake, ChangeCaptureMode, nil, nil), false},
+		{"incremental without change capture", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: g.Ptr(database.MergeStrategyUpdateInsert), Maintenance: compact}, nil), false},
+		{"full-refresh", newCfg(dbio.TypeDbDuckLake, FullRefreshMode, &TargetOptions{Maintenance: compact}, nil), false},
+		{"duckdb target", newCfg(dbio.TypeDbDuckDb, ChangeCaptureMode, &TargetOptions{MergeStrategy: cdc, Maintenance: compact}, nil), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			limit, ok := tc.cfg.duckLakeInliningDefault()
+			assert.Equal(t, tc.want, ok)
+			if tc.want {
+				assert.Equal(t, 10000, limit)
+			}
+		})
+	}
+}
+
+func TestLakeMaintenanceInliningPoolKey(t *testing.T) {
+	conn, err := connection.NewConnection("LAKE", dbio.TypeDbDuckLake, g.M("catalog_conn_string", "meta.ducklake"))
+	assert.NoError(t, err)
+
+	// the pool key is the connection hash: copies with the limit share one key,
+	// which differs from the key without it
+	newCopy := func(limit int) *connection.Connection {
+		c := conn.Copy()
+		c.Data["data_inlining_limit"] = limit
+		return c
+	}
+	assert.Equal(t, newCopy(duckLakeCDCInliningRows).Hash(), newCopy(duckLakeCDCInliningRows).Hash())
+	assert.NotEqual(t, newCopy(duckLakeCDCInliningRows).Hash(), conn.Copy().Hash())
+	assert.NotContains(t, conn.Data, "data_inlining_limit")
+}
+
 type fakeLakeConn struct {
 	database.Connection
 	calls int

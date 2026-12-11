@@ -7374,6 +7374,17 @@ func TestDuckLakeConnMaintenanceSQL(t *testing.T) {
 
 	count := conn.lakeSQL("lake_file_count", table, 0)
 	assert.Contains(t, count, "ducklake_list_files('ducklake', 'orders', schema => 'main')")
+
+	// inlined batches count as small units
+	tables := conn.lakeSQL("lake_inlined_tables", table, 0)
+	assert.Contains(t, tables, "__ducklake_metadata_ducklake.ducklake_inlined_data_tables")
+	assert.Contains(t, tables, "s.schema_name = 'main' and ti.table_name = 'orders'")
+	assert.NotContains(t, tables, "{")
+
+	commits := conn.lakeSQL("lake_inlined_commits", table, 0, "inlined_table", "ducklake_inlined_data_3_1")
+	assert.Contains(t, commits, `__ducklake_metadata_ducklake."ducklake_inlined_data_3_1"`)
+	assert.Contains(t, commits, "count(distinct begin_snapshot)")
+	assert.NotContains(t, commits, "{")
 }
 
 func TestIcebergMaintenanceFileCount(t *testing.T) {

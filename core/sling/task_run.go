@@ -356,10 +356,25 @@ func (t *TaskExecution) getTgtDBConn(ctx context.Context) (conn database.Connect
 
 	// merge options
 	opt := connection.AsConnOptions{UseCache: t.isUsingPool(), Extra: options}
-	conn, err = t.Config.TgtConn.AsDatabaseContext(ctx, opt)
+	tgtConn := &t.Config.TgtConn
+	if limit, ok := t.Config.duckLakeInliningDefault(); ok {
+		if t.isUsingPool() {
+			// the pool key is the connection hash, and an open session keeps its
+			// first ATTACH: a copy with the limit in its data gets its own key
+			tgtConn = tgtConn.Copy()
+			tgtConn.Data["data_inlining_limit"] = limit
+		} else {
+			options["data_inlining_limit"] = limit
+		}
+	}
+	conn, err = tgtConn.AsDatabaseContext(ctx, opt)
 	if err != nil {
 		err = g.Error(err, "Could not initialize target connection")
 		return
+	}
+
+	if tgtConn != &t.Config.TgtConn {
+		t.Config.TgtConn.Database = conn // keep the original closable
 	}
 
 	err = conn.Connect()

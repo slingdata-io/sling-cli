@@ -1689,7 +1689,7 @@
         },
         "data_inlining_limit": {
           "type": "number",
-          "description": "Row limit for DATA_INLINING_ROW_LIMIT"
+          "description": "Row limit for DATA_INLINING_ROW_LIMIT. DuckLake inlines below 10 rows by default. For change-capture streams with maintenance compact, Sling uses 10000 when not set."
         },
         "copy_format": {
           "type": "string",

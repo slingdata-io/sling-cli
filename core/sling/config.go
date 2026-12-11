@@ -464,6 +464,35 @@ func (cfg *Config) ClearTableForChunkLoadWithRange() (err error) {
 
 var lakeMaintenanceWarnOnce sync.Once
 
+// duckLakeCDCInliningRows is the DuckLake inlining row limit for compacted change-capture targets
+const duckLakeCDCInliningRows = 10000
+
+// duckLakeInliningDefault returns the data inlining limit to attach a DuckLake
+// target with. It applies to change-capture streams with maintenance 'compact'
+// (the flush runs there) when the connection sets no 'data_inlining_limit'.
+func (cfg *Config) duckLakeInliningDefault() (limit int, ok bool) {
+	if cfg.TgtConn.Type != dbio.TypeDbDuckLake || cfg.Target.Options == nil {
+		return 0, false
+	}
+
+	compact := cfg.Target.Options.Maintenance
+	if compact == nil || compact.Compact == nil || !*compact.Compact {
+		return 0, false
+	}
+
+	strategy := g.PtrVal(cfg.Target.Options.MergeStrategy)
+	isCDC := cfg.Mode == ChangeCaptureMode || g.In(strategy, database.MergeStrategyChangeCapture, database.MergeStrategyChangeCaptureSoft)
+	if !isCDC {
+		return 0, false
+	}
+
+	if _, set := cfg.TgtConn.Data["data_inlining_limit"]; set {
+		return 0, false
+	}
+
+	return duckLakeCDCInliningRows, true
+}
+
 func (cfg *Config) DetermineType() (Type JobType, err error) {
 
 	srcFileProvided := cfg.sourceIsFile()
