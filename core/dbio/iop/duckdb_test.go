@@ -19,6 +19,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/flarco/g"
 	"github.com/flarco/g/process"
@@ -2278,4 +2279,191 @@ func TestDuckDbCliArgsQuack(t *testing.T) {
 	args := duck.cliArgs()
 	assert.NotContains(t, args, "-readonly")
 	assert.NotContains(t, args, "quack:h")
+}
+
+// duckArrowCacheFile writes rows with every column type the arrow lane carries
+// and nulls, as the CDC cache writer does (file format, zstd, 10000-row
+// batches), and returns the expected aggregates by SQL expression.
+func duckArrowCacheFile(t *testing.T, path string, rows int) (wantAgg map[string]string) {
+	t.Helper()
+
+	cols := NewColumns(
+		Column{Name: "c_bool", Type: BoolType},
+		Column{Name: "c_small", Type: SmallIntType},
+		Column{Name: "c_int", Type: IntegerType},
+		Column{Name: "c_big", Type: BigIntType},
+		Column{Name: "c_float", Type: FloatType},
+		Column{Name: "c_dec", Type: DecimalType, DbPrecision: 18, DbScale: 4},
+		Column{Name: "c_date", Type: DateType},
+		Column{Name: "c_datetime", Type: DatetimeType},
+		Column{Name: "c_ts", Type: TimestampType},
+		Column{Name: "c_tsz", Type: TimestampzType},
+		Column{Name: "c_time", Type: TimeType},
+		Column{Name: "c_str", Type: StringType},
+		Column{Name: "c_text", Type: TextType},
+		Column{Name: "c_json", Type: JsonType},
+		Column{Name: "c_bin", Type: BinaryType},
+	)
+
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	writer, err := NewArrowWriter(file, cols, ipc.WithZstd())
+	require.NoError(t, err)
+
+	base := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	var nonNull [15]int64
+	var sumSmall, sumInt, sumBig, sumDec, sumStrLen, sumJsonLen, sumBinLen, sumBool int64
+	var sumFloat float64
+	var minTs, maxTs time.Time
+	var minDate, maxDate time.Time
+	var minStr, maxStr string
+
+	for i := range rows {
+		ts := base.Add(time.Duration(i) * time.Second)
+		date := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i%3000)
+		row := make([]any, len(cols))
+
+		set := func(idx, mod int, val func() any) {
+			if i%mod == 0 {
+				return // null
+			}
+			row[idx] = val()
+			nonNull[idx]++
+		}
+		set(0, 7, func() any { v := i%2 == 0; sumBool += cast.ToInt64(v); return v })
+		set(1, 11, func() any { sumSmall += int64(i % 1000); return int16(i % 1000) })
+		set(2, 13, func() any { sumInt += int64(i); return int32(i) })
+		set(3, 17, func() any { sumBig += int64(i) * 1000003; return int64(i) * 1000003 })
+		set(4, 19, func() any { sumFloat += float64(i) / 4; return float64(i) / 4 })
+		set(5, 23, func() any {
+			scaled := int64(i)*10000 + int64(i%10000)
+			sumDec += scaled
+			return g.F("%d.%04d", scaled/10000, scaled%10000)
+		})
+		set(6, 29, func() any {
+			if minDate.IsZero() || date.Before(minDate) {
+				minDate = date
+			}
+			if date.After(maxDate) {
+				maxDate = date
+			}
+			return date
+		})
+		set(7, 31, func() any { return ts })
+		set(8, 37, func() any { return ts })
+		set(9, 41, func() any {
+			if minTs.IsZero() {
+				minTs = ts
+			}
+			maxTs = ts
+			return ts
+		})
+		set(10, 43, func() any { return ts.Format("15:04:05") })
+		set(11, 47, func() any {
+			v := g.F("s%06d", i)
+			if minStr == "" {
+				minStr = v
+			}
+			maxStr = v
+			sumStrLen += int64(len(v))
+			return v
+		})
+		set(12, 53, func() any { return g.F("text %d", i) })
+		set(13, 59, func() any { v := g.F(`{"i":%d}`, i); sumJsonLen += int64(len(v)); return v })
+		set(14, 61, func() any { v := g.F("b%d", i); sumBinLen += int64(len(v)); return v })
+
+		require.NoError(t, writer.WriteRow(row))
+	}
+	require.NoError(t, writer.Close())
+	require.NoError(t, file.Close())
+
+	wantAgg = map[string]string{
+		"count(*)":                           cast.ToString(rows),
+		"count(c_bool)":                      cast.ToString(nonNull[0]),
+		"sum(c_bool::int)":                   cast.ToString(sumBool),
+		"sum(c_small::bigint)":               cast.ToString(sumSmall),
+		"sum(c_int::bigint)":                 cast.ToString(sumInt),
+		"sum(c_big)":                         cast.ToString(sumBig),
+		"sum(c_float)":                       cast.ToString(sumFloat),
+		"sum(c_dec)::decimal(38,4)::varchar": g.F("%d.%04d", sumDec/10000, sumDec%10000),
+		"count(c_ts)":                        cast.ToString(nonNull[8]),
+		"min(epoch_us(c_tsz))":               cast.ToString(minTs.UnixMicro()),
+		"max(epoch_us(c_tsz))":               cast.ToString(maxTs.UnixMicro()),
+		"min(c_date)::varchar":               minDate.Format("2006-01-02"),
+		"max(c_date)::varchar":               maxDate.Format("2006-01-02"),
+		"count(c_datetime)":                  cast.ToString(nonNull[7]),
+		"count(c_time)":                      cast.ToString(nonNull[10]),
+		"min(c_str)":                         minStr,
+		"max(c_str)":                         maxStr,
+		"sum(length(c_str))":                 cast.ToString(sumStrLen),
+		"count(c_text)":                      cast.ToString(nonNull[12]),
+		"sum(length(c_json))":                cast.ToString(sumJsonLen),
+		"sum(octet_length(c_bin))":           cast.ToString(sumBinLen),
+		"count(c_bin)":                       cast.ToString(nonNull[14]),
+	}
+	return wantAgg
+}
+
+func TestDuckDbReadArrowCacheFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "it's a dir")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	path := filepath.Join(dir, "cache.arrow")
+	wantAgg := duckArrowCacheFile(t, path, 25000)
+
+	// the cut file is the cache file rewritten with the first rows only
+	cutPath := filepath.Join(dir, "cut.arrow")
+	{
+		in, err := os.Open(path)
+		require.NoError(t, err)
+		rdr, err := ipc.NewFileReader(in)
+		require.NoError(t, err)
+		out, err := os.Create(cutPath)
+		require.NoError(t, err)
+		w, err := ipc.NewFileWriter(out, ipc.WithSchema(rdr.Schema()), ipc.WithZstd())
+		require.NoError(t, err)
+		left := int64(12345)
+		for i := 0; i < rdr.NumRecords() && left > 0; i++ {
+			rec, err := rdr.RecordBatchAt(i)
+			require.NoError(t, err)
+			if rec.NumRows() > left {
+				rec = rec.NewSlice(0, left)
+			}
+			left -= rec.NumRows()
+			require.NoError(t, w.Write(rec))
+		}
+		require.NoError(t, w.Close())
+		require.NoError(t, out.Close())
+		require.NoError(t, rdr.Close())
+		require.NoError(t, in.Close())
+	}
+
+	for _, version := range []string{DuckDbVersion, "2.0.0"} {
+		t.Run("duckdb "+version, func(t *testing.T) {
+			duck := NewDuckDb(context.Background(), "duckdb_version="+version)
+			defer duck.Close()
+
+			format, err := duck.SessionFormat()
+			require.NoError(t, err)
+			if format != dbio.FileTypeArrow {
+				t.Skipf("duckdb %s could not load the arrow extension", version)
+			}
+
+			from := duck.ReadArrowExpr(path)
+			for expr, want := range wantAgg {
+				data, err := duck.Query(g.F("select %s from %s", expr, from))
+				require.NoError(t, err, expr)
+				require.Len(t, data.Rows, 1, expr)
+				got := cast.ToString(data.Rows[0][0])
+				if strings.Contains(expr, "c_float") {
+					assert.InDelta(t, cast.ToFloat64(want), cast.ToFloat64(got), 0.001, expr)
+				} else {
+					assert.Equal(t, want, got, expr)
+				}
+			}
+
+			data, err := duck.Query(g.F("select count(*) from %s", duck.ReadArrowExpr(cutPath)))
+			require.NoError(t, err)
+			assert.EqualValues(t, 12345, cast.ToInt(data.Rows[0][0]), "the cut file")
+		})
+	}
 }

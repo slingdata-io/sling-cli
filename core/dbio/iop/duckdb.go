@@ -2832,7 +2832,7 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 			arrowSc.MaxDecPrecision = env.DdlMaxDecLength // duckdb reads no decimal256
 			for batchR := range ds.NewArrowReaderChnl(arrowSc) {
 				g.Trace("processing duckdb arrow batch", g.M("id", batchR.Batch.ID(), "part_index", partIndex+1, "max_rows", sc.FileMaxRows))
-				if !serve(batchR, g.F(`read_arrow('%s')`, httpURL), partIndex) {
+				if !serve(batchR, duck.ReadArrowExpr(httpURL), partIndex) {
 					return
 				}
 				partIndex++
@@ -3051,6 +3051,11 @@ func (duck *DuckDb) MaxLineSize(columns Columns) int {
 func (duck *DuckDb) ReadCsvExpr(uri string, columns Columns) string {
 	maxLineSize := duck.MaxLineSize(columns)
 	return g.F(`read_csv('%s', delim=',', header=True, columns=%s, max_line_size=%d, buffer_size=%d, parallel=false, quote='"', escape='"', nullstr='\N', auto_detect=false)`, uri, duck.GenerateCsvColumns(columns), maxLineSize, maxLineSize)
+}
+
+// ReadArrowExpr returns the read_arrow call for an Arrow IPC file or URL.
+func (duck *DuckDb) ReadArrowExpr(uri string) string {
+	return g.F(`read_arrow('%s')`, strings.ReplaceAll(uri, "'", "''"))
 }
 
 func (duck *DuckDb) GenerateCsvColumns(columns Columns) (colStr string) {

@@ -5181,6 +5181,171 @@ func TestIcebergDuckMergeSQLUpdateThenDelete(t *testing.T) {
 	}
 }
 
+// duckArrowImportFile writes a CDC cache style Arrow file (zstd, lower-case
+// names, a timestampz column) and returns a dataflow on it. The columns get
+// upper-case names, as the target typing does.
+func duckArrowImportFile(t *testing.T, dir string, rows int, expected int64) (df *iop.Dataflow, path string) {
+	t.Helper()
+
+	cols := iop.NewColumns(
+		iop.Column{Name: "id", Type: iop.IntegerType},
+		iop.Column{Name: "amount", Type: iop.IntegerType},
+		iop.Column{Name: "note", Type: iop.StringType},
+		iop.Column{Name: "_sling_synced_at", Type: iop.TimestampzType},
+	)
+
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	path = filepath.Join(dir, "cache.arrow")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	writer, err := iop.NewArrowWriter(f, cols, ipc.WithZstd())
+	require.NoError(t, err)
+	for i := 1; i <= rows; i++ {
+		require.NoError(t, writer.WriteRow([]any{i, i * 10, g.F("note %d", i), time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}))
+	}
+	require.NoError(t, writer.Close())
+	require.NoError(t, f.Close())
+
+	ds := iop.NewDatastreamContext(context.Background(), nil)
+	require.NoError(t, ds.ConsumeArrowFile(path, expected))
+	df, err = iop.MakeDataFlow(ds)
+	require.NoError(t, err)
+	for i := range df.Columns {
+		df.Columns[i].Name = strings.ToUpper(df.Columns[i].Name)
+	}
+	return df, path
+}
+
+const duckArrowImportDDL = `create table main.tmp_cdc ("ID" integer, "AMOUNT" bigint, "NOTE" varchar, "_SLING_SYNCED_AT" timestamp)`
+
+func TestDuckDbConnImportArrowFile(t *testing.T) {
+	// the quote in the directory name checks the escape in read_arrow
+	dir := filepath.Join(t.TempDir(), "it's")
+
+	newConn := func(t *testing.T) Connection {
+		dbPath := filepath.Join(t.TempDir(), "x.duckdb")
+		conn, err := NewConn("duckdb://"+dbPath, "instance="+dbPath)
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		t.Cleanup(func() { conn.Close() })
+		_, err = conn.Exec(duckArrowImportDDL)
+		require.NoError(t, err)
+		return conn
+	}
+
+	t.Run("loads the rows by position", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 25, 25)
+
+		count, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.NoError(t, err)
+		assert.EqualValues(t, 25, count)
+		assert.EqualValues(t, 25, df.Count())
+
+		data, err := conn.Query(`select count(*), sum("AMOUNT"), min("NOTE"), max("_SLING_SYNCED_AT")::varchar from main.tmp_cdc`)
+		require.NoError(t, err)
+		assert.EqualValues(t, 25, cast.ToInt(data.Rows[0][0]))
+		assert.EqualValues(t, 3250, cast.ToInt(data.Rows[0][1]))
+		assert.Equal(t, "note 1", cast.ToString(data.Rows[0][2]))
+		assert.Contains(t, cast.ToString(data.Rows[0][3]), "2026-01-02 03:04:05")
+	})
+
+	t.Run("a second load adds the rows once", func(t *testing.T) {
+		conn := newConn(t)
+		for range 2 {
+			df, _ := duckArrowImportFile(t, dir, 7, 7)
+			count, err := conn.BulkImportFlow("main.tmp_cdc", df)
+			require.NoError(t, err)
+			assert.EqualValues(t, 7, count)
+		}
+		data, err := conn.Query(`select count(*) from main.tmp_cdc`)
+		require.NoError(t, err)
+		assert.EqualValues(t, 14, cast.ToInt(data.Rows[0][0]))
+	})
+
+	t.Run("unknown row count loads", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 4, -1)
+		count, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.NoError(t, err)
+		assert.EqualValues(t, 4, count)
+	})
+
+	t.Run("a wrong row count is an error", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 5, 6)
+		_, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "loaded 5 rows, expected 6")
+	})
+
+	t.Run("fewer fields than columns is an error", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 5, 5)
+		df.Columns = append(df.Columns, iop.Column{Name: "EXTRA", Type: iop.StringType})
+		_, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "has 4 fields, the stream has 5")
+	})
+}
+
+func TestDuckLakeConnImportArrowFile(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "cat.ducklake"),
+		"data_path="+filepath.Join(dir, "data"),
+	)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	assert.Empty(t, conn.(interface{ ArrowFileImportReason() string }).ArrowFileImportReason())
+
+	_, err = conn.Exec(`create temp table tmp_cdc ("ID" integer, "AMOUNT" bigint, "NOTE" varchar, "_SLING_SYNCED_AT" timestamp)`)
+	require.NoError(t, err)
+	_, err = conn.Exec(`create table main.tgt ("ID" integer, "AMOUNT" bigint, "NOTE" varchar, "_SLING_SYNCED_AT" timestamp)`)
+	require.NoError(t, err)
+
+	df, _ := duckArrowImportFile(t, filepath.Join(dir, "it's"), 12, 12)
+	count, err := conn.BulkImportFlow("tmp_cdc", df)
+	require.NoError(t, err)
+	assert.EqualValues(t, 12, count)
+
+	_, err = conn.Exec(`insert into main.tgt select * from tmp_cdc`)
+	require.NoError(t, err)
+	data, err := conn.Query(`select count(*), sum("AMOUNT") from main.tgt`)
+	require.NoError(t, err)
+	assert.EqualValues(t, 12, cast.ToInt(data.Rows[0][0]))
+	assert.EqualValues(t, 780, cast.ToInt(data.Rows[0][1]))
+}
+
+func TestDuckDbConnArrowFileImportReason(t *testing.T) {
+	newReason := func(t *testing.T, url string, props ...string) string {
+		conn, err := NewConn(url, props...)
+		require.NoError(t, err)
+		defer conn.Close()
+		target, ok := conn.(interface{ ArrowFileImportReason() string })
+		require.True(t, ok)
+		return target.ArrowFileImportReason()
+	}
+
+	dbURL := "duckdb://" + filepath.Join(t.TempDir(), "x.duckdb")
+
+	t.Run("duckdb loads arrow files", func(t *testing.T) {
+		assert.Empty(t, newReason(t, dbURL))
+	})
+	t.Run("copy_format csv declines", func(t *testing.T) {
+		assert.Equal(t, "copy_format is csv", newReason(t, dbURL, "copy_format=csv"))
+		assert.Equal(t, "copy_format is csv", newReason(t, dbURL, "copy_method=csv_http"))
+	})
+	t.Run("use_adbc declines", func(t *testing.T) {
+		assert.Contains(t, newReason(t, dbURL, "use_adbc=true"), "use_adbc is on")
+	})
+	t.Run("lancedb declines on the type", func(t *testing.T) {
+		assert.Contains(t, newReason(t, "lancedb://", "path="+t.TempDir()), "target type lancedb")
+	})
+}
+
 // An Arrow import gets a default bound of bytes for each INSERT (SLING-780).
 func TestDuckDbConnImportMaxBytes(t *testing.T) {
 	t.Run("config", func(t *testing.T) {

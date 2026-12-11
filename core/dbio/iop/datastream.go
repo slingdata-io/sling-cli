@@ -86,6 +86,26 @@ type Datastream struct {
 	// creation by the arrow lane gate; never changes after Start.
 	rs        *RecordStream
 	ArrowOnly bool
+	arrowFile *ArrowFile // a local file that the sink loads by itself
+}
+
+// ArrowFile is a local Arrow IPC file (file format) that a sink may load by
+// itself. Rows is the count the producer knows, -1 when unknown. Size is the
+// bytes on disk.
+type ArrowFile struct {
+	Path   string
+	Schema *arrow.Schema
+	Rows   int64
+	Size   int64
+
+	ds *Datastream
+}
+
+// MarkLoaded tells the datastream of the file that the sink loaded it.
+func (f *ArrowFile) MarkLoaded(rows int64) {
+	if f.ds != nil {
+		f.ds.MarkArrowFileLoaded(rows)
+	}
 }
 
 // DatastreamStats is a copy of the stream stats. It is read-only: nobody
@@ -332,6 +352,16 @@ func (ds *Datastream) refreshArrowTypes() {
 // the sample rows from the first record, and sets the stream ready. There is
 // no goroutine; the sink pulls from ds.rs.
 func (ds *Datastream) startArrow() (err error) {
+	if ds.rs == nil && ds.arrowFile != nil {
+		// the sink loads the file: no record is read here, and the file has rows
+		if len(ds.metaColumnValues()) > 0 {
+			return g.Error("arrow file: metadata columns need a record stream")
+		}
+		ds.Buffer = [][]any{}
+		ds.SetReady()
+		return nil
+	}
+
 	if ds.rs == nil {
 		return g.Error("arrow lane: datastream has no record stream")
 	}
@@ -2191,6 +2221,62 @@ func (ds *Datastream) ConsumeArrowRecords(file *os.File, lane ArrowLane) (err er
 	}
 
 	return
+}
+
+// ConsumeArrowFile puts the datastream in Arrow mode on a local Arrow IPC file
+// that the sink loads by itself. Only the footer schema is read: no record is
+// decoded and no goroutine starts. rows is the count the producer knows, -1 when
+// unknown. The stream format returns an error, so the caller can fall back.
+func (ds *Datastream) ConsumeArrowFile(path string, rows int64) (err error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return g.Error(err, "could not open arrow file %s", path)
+	}
+	defer file.Close()
+
+	isFile, err := IsArrowIPCFile(file)
+	if err != nil {
+		return err
+	} else if !isFile {
+		return g.Error("arrow file %s is not the IPC file format", path)
+	}
+
+	schema, err := ArrowIPCFileSchema(file)
+	if err != nil {
+		return err
+	}
+
+	info, err := file.Stat()
+	if err != nil {
+		return g.Error(err, "could not stat arrow file %s", path)
+	}
+
+	ds.arrowFile = &ArrowFile{Path: path, Schema: schema, Rows: rows, Size: info.Size(), ds: ds}
+	ds.Columns = ArrowSchemaToColumns(schema)
+	ds.ArrowOnly = true
+	ds.Inferred = true
+	ds.SetFileURI()
+
+	if err = ds.Start(); err != nil {
+		return g.Error(err, "could start datastream")
+	}
+
+	return nil
+}
+
+// ArrowFile returns the file of a ConsumeArrowFile stream, nil otherwise.
+func (ds *Datastream) ArrowFile() *ArrowFile {
+	return ds.arrowFile
+}
+
+// MarkArrowFileLoaded tells that the sink loaded the file: it sets the row and
+// byte counts and closes the datastream.
+func (ds *Datastream) MarkArrowFileLoaded(rows int64) {
+	atomic.StoreUint64(&ds.Count, uint64(rows))
+	if ds.arrowFile != nil {
+		ds.Bytes.Store(uint64(ds.arrowFile.Size))
+	}
+	ds.Close()
 }
 
 // ArrowIPCFileSchema returns the schema of an Arrow IPC file and rewinds the

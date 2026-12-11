@@ -5315,3 +5315,52 @@
     - 'from temp table'
   output_does_not_contain:
     - 'streaming data (direct insert)'
+# SLING-782: CDC Phase B loads the Arrow cache file into the DuckDB-family temp
+# table with read_arrow, with no Go rows and no HTTP import.
+- id: 1178
+  name: 'CDC Phase B MySQL -> DUCKDB loads the Arrow cache file with read_arrow'
+  group: cdc_arrow_duckdb_family
+  run: |
+    set -e
+    P=tests/pipelines/cdc/p.43.cdc_arrow_duckdb.yaml
+    LOG=$(mktemp -d)
+    PHASE=setup sling run -d -p $P
+    PHASE=run sling run -d -p $P 2>&1 | tee $LOG/run.log
+    ! grep -q 'started http://127.0.0.1' $LOG/run.log || { echo 'FAIL: HTTP import in the CDC run'; exit 1; }
+    PHASE=check sling run -d -p $P
+  env:
+    TARGET: DUCKDB
+    SCHEMA: main
+    NAME: duckdb
+    SLING_STATE: POSTGRES/sling_state_cdc_arrow_duckdb
+  output_contains:
+    - 'arrow lane: enabled (arrow file -> duckdb/read_arrow)'
+    - 'duckdb: loaded arrow file'
+    - 'CDC arrow DUCKDB PASSED'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'FAIL: HTTP import in the CDC run'
+
+- id: 1179
+  name: 'CDC Phase B MySQL -> DUCKLAKE loads the Arrow cache file with read_arrow'
+  group: cdc_arrow_duckdb_family
+  run: |
+    set -e
+    P=tests/pipelines/cdc/p.43.cdc_arrow_duckdb.yaml
+    LOG=$(mktemp -d)
+    PHASE=setup sling run -d -p $P
+    PHASE=run sling run -d -p $P 2>&1 | tee $LOG/run.log
+    ! grep -q 'started http://127.0.0.1' $LOG/run.log || { echo 'FAIL: HTTP import in the CDC run'; exit 1; }
+    PHASE=check sling run -d -p $P
+  env:
+    TARGET: DUCKLAKE
+    SCHEMA: main
+    NAME: ducklake
+    SLING_STATE: POSTGRES/sling_state_cdc_arrow_ducklake
+  output_contains:
+    - 'arrow lane: enabled (arrow file -> ducklake/read_arrow)'
+    - 'duckdb: loaded arrow file'
+    - 'CDC arrow DUCKLAKE PASSED'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'FAIL: HTTP import in the CDC run'

@@ -118,6 +118,25 @@ func (df *Dataflow) ArrowOnly() bool {
 	return true
 }
 
+// ArrowFiles returns the files when every stream of the dataflow is a
+// ConsumeArrowFile stream, nil otherwise.
+func (df *Dataflow) ArrowFiles() []*ArrowFile {
+	df.mux.Lock()
+	defer df.mux.Unlock()
+
+	if len(df.Streams) == 0 {
+		return nil
+	}
+	files := make([]*ArrowFile, 0, len(df.Streams))
+	for _, ds := range df.Streams {
+		if ds == nil || ds.arrowFile == nil {
+			return nil
+		}
+		files = append(files, ds.arrowFile)
+	}
+	return files
+}
+
 // CleanUp refers the defer functions
 func (df *Dataflow) CleanUp() {
 	g.Trace("executing defer functions")
@@ -554,6 +573,9 @@ func (df *Dataflow) SyncStats() {
 				// stream-processor stats. Fill the count, the nulls and the
 				// update-key max from the record stream instead.
 				if ds.ArrowOnly {
+					if ds.RecordStream() == nil {
+						dfCols[i].Stats.TotalCnt = dfCols[i].Stats.TotalCnt + int64(atomic.LoadUint64(&ds.Count))
+					}
 					if rs := ds.RecordStream(); rs != nil {
 						dfCols[i].Stats.TotalCnt = dfCols[i].Stats.TotalCnt + int64(atomic.LoadUint64(&ds.Count))
 						if nulls := rs.NullCounts(); j < len(nulls) {

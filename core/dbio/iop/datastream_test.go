@@ -1726,3 +1726,98 @@ func BenchmarkDatastreamStartRows(b *testing.B) {
 	b.Run("status_url_empty", func(b *testing.B) { run(b, false) })
 	b.Run("status_url_set", func(b *testing.B) { run(b, true) })
 }
+
+// writeArrowFileTestRows writes rows (id, name) to an Arrow IPC file with the
+// zstd writer of the CDC cache, in batches of 10000 rows.
+func writeArrowFileTestRows(t testing.TB, path string, rows int) {
+	t.Helper()
+
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	defer file.Close()
+
+	cols := NewColumns(
+		Column{Name: "id", Type: BigIntType},
+		Column{Name: "name", Type: StringType},
+	)
+	writer, err := NewArrowWriter(file, cols, ipc.WithZstd())
+	require.NoError(t, err)
+	for i := range rows {
+		require.NoError(t, writer.WriteRow([]any{int64(i), fmt.Sprintf("n%d", i)}))
+	}
+	require.NoError(t, writer.Close())
+}
+
+func TestDatastreamArrowFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "cache.arrow")
+	writeArrowFileTestRows(t, path, 25000) // 3 batches
+
+	t.Run("holds the footer and no records", func(t *testing.T) {
+		ds := NewDatastreamContext(context.Background(), nil)
+		require.NoError(t, ds.ConsumeArrowFile(path, 25000))
+
+		assert.Equal(t, []string{"id", "name"}, ds.Columns.Names())
+		assert.True(t, ds.ArrowOnly)
+		assert.True(t, ds.Ready)
+		assert.Nil(t, ds.RecordStream())
+		assert.Empty(t, ds.Buffer)
+		assert.False(t, ds.empty, "the file has rows")
+
+		file := ds.ArrowFile()
+		require.NotNil(t, file)
+		assert.Equal(t, path, file.Path)
+		assert.EqualValues(t, 25000, file.Rows)
+		assert.Greater(t, file.Size, int64(0))
+		assert.Equal(t, 2, file.Schema.NumFields())
+
+		df, err := MakeDataFlow(ds)
+		require.NoError(t, err)
+		files := df.ArrowFiles()
+		require.Len(t, files, 1)
+		assert.EqualValues(t, 25000, files[0].Rows)
+
+		files[0].MarkLoaded(25000)
+		assert.EqualValues(t, 25000, df.Count())
+		assert.EqualValues(t, files[0].Size, ds.Bytes.Load())
+		assert.True(t, ds.IsClosed())
+
+		df.SyncStats()
+		assert.EqualValues(t, 25000, df.Columns[0].Stats.TotalCnt)
+	})
+
+	t.Run("the stream format is refused", func(t *testing.T) {
+		streamPath := filepath.Join(dir, "stream.arrow")
+		file, err := os.Create(streamPath)
+		require.NoError(t, err)
+		schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+		writer := ipc.NewWriter(file, ipc.WithSchema(schema))
+		require.NoError(t, writer.Close())
+		require.NoError(t, file.Close())
+
+		ds := NewDatastreamContext(context.Background(), nil)
+		err = ds.ConsumeArrowFile(streamPath, -1)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not the IPC file format")
+	})
+
+	t.Run("a missing file is an error", func(t *testing.T) {
+		ds := NewDatastreamContext(context.Background(), nil)
+		err := ds.ConsumeArrowFile(filepath.Join(dir, "missing.arrow"), -1)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "could not open arrow file")
+	})
+
+	t.Run("a mixed dataflow has no files", func(t *testing.T) {
+		fileDs := NewDatastreamContext(context.Background(), nil)
+		require.NoError(t, fileDs.ConsumeArrowFile(path, 25000))
+
+		rowDs := NewDatastreamContext(context.Background(), NewColumns(Column{Name: "id", Type: BigIntType}))
+		df := NewDataflow()
+		df.Streams = []*Datastream{fileDs, rowDs}
+		assert.Nil(t, df.ArrowFiles())
+
+		df.Streams = []*Datastream{rowDs}
+		assert.Nil(t, df.ArrowFiles())
+	})
+}

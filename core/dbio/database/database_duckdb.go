@@ -406,6 +406,90 @@ func (conn *DuckDbConn) InsertStream(tableFName string, ds *iop.Datastream) (cou
 	return conn.BulkImportFlow(tableFName, df)
 }
 
+// ArrowFileImportReason returns "" when this connection can load a local Arrow
+// IPC file with read_arrow, else the reason why not.
+func (conn *DuckDbConn) ArrowFileImportReason() string {
+	if !g.In(conn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck) {
+		return g.F("target type %s does not load arrow files with read_arrow", conn.GetType())
+	}
+	if conn.BaseConn.UseADBC() {
+		return "use_adbc is on, the ADBC handle loads the data"
+	}
+
+	format, _, err := conn.duck.CopyFormat()
+	if err != nil {
+		return err.Error()
+	} else if format != dbio.FileTypeArrow {
+		return "copy_format is csv"
+	}
+
+	if format, err = conn.duck.SessionFormat(); err != nil {
+		return err.Error()
+	} else if format != dbio.FileTypeArrow {
+		return "duckdb could not load the arrow extension"
+	}
+	return ""
+}
+
+// importArrowFiles loads local Arrow IPC files into a table with read_arrow.
+// The file fields map to the dataflow columns by position, and DuckDB casts
+// the values to the column types of the table.
+func (conn *DuckDbConn) importArrowFiles(tableFName string, df *iop.Dataflow, files []*iop.ArrowFile) (count uint64, err error) {
+	table, err := ParseTableName(tableFName, conn.GetType())
+	if err != nil {
+		return 0, g.Error(err, "could not get table name for import")
+	}
+
+	// loads the extension of the session, one time
+	if format, err := conn.duck.SessionFormat(); err != nil {
+		return 0, err
+	} else if format != dbio.FileTypeArrow {
+		return 0, g.Error("duckdb could not load the arrow extension")
+	}
+
+	columnNames := lo.Map(df.Columns.Names(), func(col string, i int) string {
+		return `"` + col + `"`
+	})
+
+	// the sidecar reports the running total_changes of the session, so the
+	// rows of one insert are the difference of the total before and after
+	totalChanges := func(sql string) (int64, error) {
+		result, err := conn.duck.ExecContext(conn.Context().Ctx, sql)
+		if err != nil || result == nil {
+			return 0, err
+		}
+		return result.RowsAffected()
+	}
+
+	for _, file := range files {
+		if n := len(file.Schema.Fields()); n != len(df.Columns) {
+			return count, g.Error("arrow file %s has %d fields, the stream has %d", file.Path, n, len(df.Columns))
+		}
+
+		before, err := totalChanges("select 1" + noDebugKey)
+		if err != nil {
+			return count, g.Error(err, "could not read the changes of the duckdb session")
+		}
+
+		sql := g.F(`insert into %s (%s) select * from %s`, table.FDQN(), strings.Join(columnNames, ", "), conn.duck.ReadArrowExpr(file.Path))
+		total, err := totalChanges(sql)
+		if err != nil {
+			return count, g.Error(err, "could not insert into %s", tableFName)
+		}
+
+		loaded := total - before
+		if file.Rows >= 0 && loaded != file.Rows {
+			return count, g.Error("arrow file %s loaded %d rows, expected %d", file.Path, loaded, file.Rows)
+		}
+
+		count += uint64(loaded)
+		file.MarkLoaded(loaded)
+		g.Debug("duckdb: loaded arrow file %s into %s (%d rows)", file.Path, tableFName, loaded)
+	}
+
+	return count, nil
+}
+
 // generateImportSelectExprs returns the select list for an import insert.
 // A geometry column that the table stores as native geometry is parsed from
 // its hex WKB csv encoding. A non-geometry table column gets plain hex WKB.
