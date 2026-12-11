@@ -20,6 +20,9 @@ func (conn *DuckDbConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (cou
 	if conn.useADBC() {
 		// the CLI import paths below read the CSV through the CLI session,
 		// which cannot share the instance file with the ADBC handle
+		if err = conn.applyADBCSession(conn.Context().Ctx); err != nil {
+			return 0, err
+		}
 		return conn.adbc.BulkImportFlow(tableFName, df)
 	}
 	if files := df.ArrowFiles(); len(files) > 0 {

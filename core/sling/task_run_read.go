@@ -614,9 +614,9 @@ func logADBCReadNote(conn database.Connection, stream, reason string) {
 }
 
 // adbcReadNote is empty when the read uses ADBC. Only the arrow lane reads
-// through ADBC, except for DuckDB and adbc connections, which always do.
+// through ADBC, except for DuckDB, DuckLake and adbc connections, which always do.
 func adbcReadNote(conn database.Connection, stream, reason string) string {
-	if conn == nil || !conn.UseADBC() || g.In(conn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbArrowDBC) {
+	if conn == nil || !conn.UseADBC() || g.In(conn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbArrowDBC) {
 		return ""
 	}
 	return g.F("use_adbc has no effect on the read of stream %q: the arrow lane is off (%s), so the %s driver reads the rows", stream, reason, conn.GetType())

@@ -29,6 +29,10 @@ type DuckDbConn struct {
 
 	extensions []string // from the 'extensions' property
 
+	// the session statements that ran on the ADBC connection (0 = none)
+	adbcSessionGen uint64
+	adbcSessionMu  sync.Mutex
+
 	isInteractive bool
 
 	txID int // the sidecar transaction that this connection opened, 0 when none
@@ -212,8 +216,11 @@ func (conn *DuckDbConn) loadExtensions() error {
 		var err error
 		if useADBC {
 			_, err = conn.adbc.ExecMulti(sql)
-		} else if _, err = conn.duck.Exec(sql); err == nil {
-			conn.duck.AddExtension(extension)
+		} else {
+			_, err = conn.duck.Exec(sql)
+		}
+		if err == nil {
+			conn.duck.AddExtension(extension) // the session loads it again
 		}
 		if err != nil {
 			if gErr, ok := err.(*g.ErrType); ok {
@@ -225,12 +232,46 @@ func (conn *DuckDbConn) loadExtensions() error {
 	return nil
 }
 
+// applyADBCSession runs the session of the DuckDB instance (extensions,
+// secrets, settings, session SQL such as the DuckLake ATTACH) on the ADBC
+// connection, when it changed since the last run. The CLI sidecar runs the
+// same statements at the start of each of its sessions.
+func (conn *DuckDbConn) applyADBCSession(ctx context.Context) (err error) {
+	if !conn.useADBC() {
+		return nil
+	}
+
+	conn.adbcSessionMu.Lock()
+	defer conn.adbcSessionMu.Unlock()
+
+	stmts, gen := conn.duck.SessionStatements()
+	if gen == conn.adbcSessionGen {
+		return nil
+	}
+
+	for i := range stmts {
+		stmts[i] = stmts[i] + noDebugKey
+	}
+	if _, err = conn.adbc.ExecMultiContext(ctx, stmts...); err != nil {
+		msg := conn.duck.RedactSecrets(env.Clean(conn.Props(), err.Error()))
+		return g.Error("could not run the duckdb session on the ADBC connection: %s", msg)
+	}
+	conn.adbcSessionGen = gen
+	return nil
+}
+
 func (conn *DuckDbConn) Connect(timeOut ...int) (err error) {
 	if conn.useADBC() {
 		if err = conn.adbc.Connect(timeOut...); err != nil {
 			return g.Error(err, "could not connect via ADBC")
 		}
+		conn.adbcSessionMu.Lock()
+		conn.adbcSessionGen = 0 // a new ADBC connection has no session
+		conn.adbcSessionMu.Unlock()
 		if err = conn.loadExtensions(); err != nil {
+			return err
+		}
+		if err = conn.applyADBCSession(conn.Context().Ctx); err != nil {
 			return err
 		}
 		conn.SetProp("connected", "true")
@@ -342,6 +383,9 @@ func (conn *DuckDbConn) ExecMultiContext(ctx context.Context, sqls ...string) (r
 		return nil, g.Error(err, "Could not reconnect")
 	}
 	if conn.useADBC() {
+		if err = conn.applyADBCSession(ctx); err != nil {
+			return nil, err
+		}
 		return conn.adbc.ExecMultiContext(ctx, sqls...)
 	}
 	stmts := []string{}
@@ -356,6 +400,9 @@ func (conn *DuckDbConn) ExecContext(ctx context.Context, sql string, args ...int
 		return nil, g.Error(err, "Could not reconnect")
 	}
 	if conn.useADBC() {
+		if err = conn.applyADBCSession(ctx); err != nil {
+			return nil, err
+		}
 		return conn.adbc.ExecContext(ctx, sql, args...)
 	}
 	return conn.duck.ExecContext(ctx, sql, args...)
@@ -383,6 +430,9 @@ func (conn *DuckDbConn) Close() (err error) {
 
 func (conn *DuckDbConn) StreamRowsContext(ctx context.Context, sql string, options ...map[string]interface{}) (ds *iop.Datastream, err error) {
 	if conn.useADBC() {
+		if err = conn.applyADBCSession(ctx); err != nil {
+			return nil, err
+		}
 		return conn.adbc.StreamRowsContext(ctx, sql, options...)
 	}
 	return conn.duck.StreamContext(ctx, sql, options...)

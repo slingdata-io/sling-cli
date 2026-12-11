@@ -555,6 +555,7 @@ func (c *Connection) setUseADBC() {
 		dbio.TypeDbSnowflake,
 		dbio.TypeDbSQLite,
 		dbio.TypeDbDuckDb,
+		dbio.TypeDbDuckLake,
 		dbio.TypeDbBigQuery,
 		dbio.TypeDbMySQL,
 		dbio.TypeDbTrino,

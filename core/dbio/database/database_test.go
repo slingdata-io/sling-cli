@@ -3630,6 +3630,23 @@ func TestArrowDBConnGenericMetadata(t *testing.T) {
 	}
 }
 
+// NewAdbcConn: DuckLake opens an in-memory DuckDB (the ATTACH is session SQL),
+// and MotherDuck is not supported.
+func TestArrowDBConnDuckFamily(t *testing.T) {
+	_, err := NewConn("motherduck://my_db", "motherduck_token=x", "use_adbc=true")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "use_adbc is not supported for MotherDuck; remove use_adbc to use the DuckDB CLI")
+
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://", "catalog_conn_string="+filepath.Join(dir, "c.ducklake"), "data_path="+dir, "use_adbc=true", "database=other")
+	if err != nil {
+		t.Skipf("ADBC duckdb driver is not available: %s", err)
+	}
+	adbcConn := conn.(*DuckLakeConn).adbc
+	assert.Equal(t, ":memory:", adbcConn.GetProp("path"))
+	assert.Equal(t, "duckdb", adbcConn.GetProp("driver_name"))
+}
+
 func TestArrowDBConn_IngestReaderSlices(t *testing.T) {
 	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
 	newRecord := func(rows int) arrow.RecordBatch {
@@ -4644,6 +4661,93 @@ func TestDuckDbConnExtensions(t *testing.T) {
 		assert.Contains(t, err.Error(), "could not load duckdb extension 'no_such_ext_866' from the 'extensions' property")
 		assert.Contains(t, err.Error(), "no_such_ext_866")
 	})
+}
+
+// use_adbc runs the session of the DuckDB instance (settings, extensions,
+// session SQL) on the ADBC connection, as the CLI sidecar does.
+func TestDuckDbConnADBCSession(t *testing.T) {
+	t.Setenv("TZ", "America/Sao_Paulo")
+	conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "adbc.duckdb"), "use_adbc=true", "memory_limit=1GB", "extensions=spatial")
+	if err != nil {
+		t.Skipf("ADBC duckdb driver is not available: %s", err)
+	}
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	value := func(sql string) string {
+		data, err := conn.Query(sql)
+		require.NoError(t, err)
+		require.Len(t, data.Rows, 1)
+		return cast.ToString(data.Rows[0][0])
+	}
+	assert.Equal(t, "UTC", value("select current_setting('TimeZone') as v"))
+	assert.Equal(t, "953.6 MiB", value("select current_setting('memory_limit') as v"))
+	assert.Equal(t, "POINT (1 2)", value("select ST_AsText(ST_Point(1, 2)) as v"))
+
+	// session SQL added after Connect runs before the next query
+	conn.(*DuckDbConn).DuckDb().AddSessionSQL("create or replace temp view v as select 1 a")
+	assert.Equal(t, "1", value("select a from v"))
+
+	// a new ADBC connection gets the session again
+	require.NoError(t, conn.Close())
+	require.NoError(t, conn.Connect())
+	assert.Equal(t, "1", value("select a from v"))
+}
+
+// DuckLake on use_adbc: the ADBC handle is in memory and attaches the catalog
+// with the session SQL. No sidecar opens the catalog file.
+func TestDuckLakeConnADBC(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "catalog.ducklake"),
+		"data_path="+filepath.Join(dir, "data"),
+		"use_adbc=true",
+	)
+	if err != nil {
+		t.Skipf("ADBC duckdb driver is not available: %s", err)
+	}
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	lake := conn.(*DuckLakeConn)
+	assert.Equal(t, ":memory:", lake.adbc.GetProp("path"))
+
+	_, err = conn.ExecMulti("create table main.t1 (id bigint, name varchar); create view main.v1 as select id, name from main.t1")
+	require.NoError(t, err)
+
+	data := iop.NewDataset(iop.NewColumnsFromFields("id", "name"))
+	data.Columns[0].Type = iop.BigIntType
+	data.Columns[1].Type = iop.StringType
+	for i := 0; i < 10000; i++ {
+		data.Append([]any{int64(i), fmt.Sprintf("n%d", i)})
+	}
+	df, err := iop.MakeDataFlow(data.Stream())
+	require.NoError(t, err)
+	count, err := conn.BulkImportFlow("main.t1", df)
+	require.NoError(t, err)
+	assert.EqualValues(t, 10000, count)
+
+	res, err := conn.Query("select count(*) as cnt, max(name) as mx from ducklake.main.t1")
+	require.NoError(t, err)
+	require.Len(t, res.Rows, 1)
+	assert.EqualValues(t, 10000, cast.ToInt64(res.Rows[0][0]))
+	assert.Equal(t, "n9999", cast.ToString(res.Rows[0][1]))
+
+	// view columns (columns and schemata templates) come from DESCRIBE on ADBC
+	cols, err := conn.GetColumns("main.v1")
+	require.NoError(t, err)
+	require.Len(t, cols, 2)
+	assert.Equal(t, "id", cols[0].Name)
+	assert.Equal(t, iop.BigIntType, cols[0].Type)
+	assert.True(t, cols[1].Type.IsString())
+
+	viewData, err := lake.SubmitTemplate("single", conn.Template().Metadata, "schemata", g.M("schema", "main", "tables", "'v1'"))
+	require.NoError(t, err)
+	viewCols := lo.Filter(viewData.Records(), func(rec map[string]any, _ int) bool { return rec["table_name"] == "v1" })
+	require.Len(t, viewCols, 2)
+	assert.Equal(t, "name", viewCols[1]["column_name"])
+	assert.Equal(t, true, viewCols[1]["is_view"])
+	assert.Nil(t, lake.duck.Proc, "no sidecar must open the catalog file")
 }
 
 // startQuackServer starts a DuckDB 2.0 Quack server on a free local port. It

@@ -2425,6 +2425,14 @@ func NewAdbcConn(parentConn Connection) (adbcConn Connection, err error) {
 		connMap["driver_name"] = "duckdb"
 		connMap["path"] = buildDuckDbAdbcPath(info, getProp)
 
+	case dbio.TypeDbDuckLake:
+		// the catalog comes from the session SQL (ATTACH), not a database file
+		connMap["driver_name"] = "duckdb"
+		connMap["path"] = ":memory:"
+
+	case dbio.TypeDbMotherDuck:
+		return nil, g.Error("use_adbc is not supported for MotherDuck; remove use_adbc to use the DuckDB CLI")
+
 	case dbio.TypeDbBigQuery:
 		connMap["driver_name"] = "bigquery"
 		buildBigQueryAdbcConfig(getProp, connMap)
@@ -2459,7 +2467,7 @@ func NewAdbcConn(parentConn Connection) (adbcConn Connection, err error) {
 
 	if uri := parentConn.GetProp("adbc_uri"); uri != "" {
 		switch parentConn.GetType() {
-		case dbio.TypeDbDuckDb:
+		case dbio.TypeDbDuckDb, dbio.TypeDbDuckLake:
 			connMap["path"] = uri
 		case dbio.TypeDbBigQuery:
 			// no uri option exists, and unknown keys are rejected

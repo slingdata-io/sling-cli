@@ -7,7 +7,7 @@
 #   cd cmd/sling && go build . && SLING_BIN=sling go test -v -run TestCLI -- --debug "arrow"
 #
 # Groups:
-#   arrow-on     701-733, 734, 735       the stream must engage the lane:
+#   arrow-on     701-733, 734, 735, 792  the stream must engage the lane:
 #                `arrow lane: enabled`, no `falling back to row-based`, rows.
 #   arrow-off    729, 740-760, 775        the stream must fall back at info:
 #                `falling back to row-based` plus the reason, no `enabled`.
@@ -1332,3 +1332,24 @@
     - 'arrow lane: enabled'
     - 'Sling cannot load them into clickhouse'
     - 'change these dates to NULL'
+# DuckLake with use_adbc: the ADBC handle is in memory and attaches the catalog
+# with the session SQL, so the lane ingests over ADBC (kind adbc).
+- id: 792
+  name: 'arrow lane: Postgres to DuckLake with use_adbc'
+  env:
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+    DUCKLAKE_ADBC_792: '{type: ducklake, catalog_conn_string: "/tmp/sling_792/catalog.ducklake", data_path: "/tmp/sling_792/data/", use_adbc: true}'
+  rows: 10000
+  run: |
+    /bin/rm -rf /tmp/sling_792 && mkdir -p /tmp/sling_792
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn DUCKLAKE_ADBC_792 --tgt-object "main.arrow_dst_792" --mode full-refresh
+    SLING_ROW_CNT= sling conns exec DUCKLAKE_ADBC_792 "select 'cnt=' || count(*) as res from main.arrow_dst_792"
+    /bin/rm -rf /tmp/sling_792
+  output_contains:
+    - 'arrow lane: enabled (postgres -> ducklake/adbc)'
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'Conflicting lock'

@@ -253,7 +253,7 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 
 		if isView {
 			view := Table{Schema: schemaName, Name: tableName, Dialect: dbio.TypeDbDuckLake}
-			cols, err := conn.duck.Describe("select * from " + view.FullName())
+			cols, err := conn.describeView(view)
 			if err != nil {
 				return data, g.Error(err, "could not describe "+view.FullName())
 			}
@@ -284,7 +284,7 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 			}
 
 			view := Table{Schema: schemaName, Name: viewName, Dialect: dbio.TypeDbDuckLake}
-			cols, err := conn.duck.Describe("select * from " + view.FullName())
+			cols, err := conn.describeView(view)
 			if err != nil {
 				return data, g.Error(err, "could not describe "+view.FullName())
 			}
@@ -296,6 +296,21 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 	}
 
 	return
+}
+
+// describeView returns the columns of a view. With ADBC, DESCRIBE runs on the
+// ADBC connection: a sidecar session would open the catalog file a second time.
+func (conn *DuckLakeConn) describeView(view Table) (iop.Columns, error) {
+	sql := "select * from " + view.FullName()
+	if !conn.useADBC() {
+		return conn.duck.Describe(sql)
+	}
+
+	data, err := conn.Self().Query("describe " + sql + noDebugKey)
+	if err != nil {
+		return nil, g.Error(err, "could not describe query")
+	}
+	return iop.DuckDbDescribeColumns(data), nil
 }
 
 // TableExists uses the columns query of SubmitTemplate in an open

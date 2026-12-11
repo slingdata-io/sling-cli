@@ -2193,6 +2193,48 @@ func TestDuckDbSessionSQLReopen(t *testing.T) {
 	assert.Equal(t, int64(1), cast.ToInt64(data.Rows[0][0]), "the session SQL must attach x again")
 }
 
+// SessionStatements gives the session of the CLI sidecar to the ADBC engine.
+func TestDuckDbSessionStatements(t *testing.T) {
+	duck := NewDuckDb(context.Background(), "memory_limit=1GB")
+	duck.version = 20000 // the CLI-only logging line must stay out
+
+	stmts, gen := duck.SessionStatements()
+	assert.NotZero(t, gen)
+	assert.Equal(t, []string{"SET http_timeout = 9999", "SET memory_limit = '1GB'", "SET TimeZone = 'UTC'"}, stmts)
+
+	duck.AddSessionSQL("USE x;")
+	stmts, gen2 := duck.SessionStatements()
+	assert.NotEqual(t, gen, gen2)
+	assert.Equal(t, "USE x", stmts[len(stmts)-1])
+
+	duck.AddSecret(NewDuckDbSecret("s3_secret", DuckDbSecretTypeS3, map[string]string{"secret": "abcd1234"}))
+	stmts, gen3 := duck.SessionStatements()
+	assert.NotEqual(t, gen2, gen3)
+
+	duck.AddExtension("spatial")
+	stmts, gen4 := duck.SessionStatements()
+	assert.NotEqual(t, gen3, gen4)
+
+	duck.AddExtension("spatial") // already present: no change
+	_, gen5 := duck.SessionStatements()
+	assert.Equal(t, gen4, gen5)
+
+	// extensions, then secrets, then settings, then session SQL
+	require.Len(t, stmts, 8)
+	assert.Equal(t, "INSTALL aws; LOAD aws", stmts[0])
+	assert.Equal(t, "INSTALL httpfs; LOAD httpfs", stmts[1])
+	assert.Equal(t, "INSTALL spatial; LOAD spatial", stmts[2])
+	assert.True(t, strings.HasPrefix(stmts[3], "CREATE SECRET IF NOT EXISTS s3_secret"))
+	assert.Equal(t, "SET http_timeout = 9999", stmts[4])
+	assert.Equal(t, "SET TimeZone = 'UTC'", stmts[6])
+	assert.Equal(t, "USE x", stmts[7])
+	for _, stmt := range stmts {
+		assert.NotContains(t, stmt, "logging_storage")
+	}
+	assert.Contains(t, duck.getSessionSettingsSQL(), "SET logging_storage = 'memory'")
+	assert.Equal(t, "*** and *** true", duck.RedactSecrets("abcd1234 and abcd1234 true"))
+}
+
 func TestDuckDbArrowCastVariant(t *testing.T) {
 	assert.Equal(t, "to_json(%s)::VARCHAR", duckArrowCast("VARIANT"))
 	assert.Equal(t, "CAST(%s AS VARCHAR)", duckArrowCast(`"NULL"`))

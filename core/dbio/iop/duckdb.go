@@ -88,6 +88,7 @@ type DuckDb struct {
 	sessionSQL  []string // runs in each new sidecar session, after the secrets
 	quackReady  bool     // the quack secret and ATTACH are in the session SQL
 	initialized bool
+	sessionGen  uint64 // changes with each change of the session statements
 	queryMu     sync.RWMutex
 	query       *duckDbQuery // only one active query at a time
 	version     int
@@ -318,6 +319,7 @@ func (duck *DuckDb) AddExtension(extension string) {
 	if !lo.Contains(duck.extensions, extension) {
 		duck.extensions = append(duck.extensions, extension)
 		duck.initialized = false // to re-initialize
+		duck.sessionGen++
 	}
 }
 
@@ -613,6 +615,7 @@ func (duck *DuckDb) PrepareFsSecretAndURI(uri string) string {
 func (duck *DuckDb) AddSecret(secret DuckDbSecret) {
 	duck.secrets = append(duck.secrets, secret)
 	duck.initialized = false // to re-initialize
+	duck.sessionGen++
 
 	// add extension
 	switch secret.Type {
@@ -629,6 +632,18 @@ func (duck *DuckDb) AddSecret(secret DuckDbSecret) {
 	case DuckDbSecretTypeQuack:
 		duck.AddExtension("quack")
 	}
+}
+
+// RedactSecrets replaces the secret values of the session in text.
+func (duck *DuckDb) RedactSecrets(text string) string {
+	for _, secret := range duck.secrets {
+		for _, v := range secret.Props {
+			if len(v) >= 4 && !g.In(strings.ToLower(v), "true", "false") {
+				text = strings.ReplaceAll(text, v, "***")
+			}
+		}
+	}
+	return text
 }
 
 // DuckMapLiteral returns a DuckDB MAP literal, with sorted keys.
@@ -718,14 +733,7 @@ func (duck *DuckDb) quackAttachSQL() string {
 func (duck *DuckDb) AddSessionSQL(sql string) {
 	duck.sessionSQL = append(duck.sessionSQL, strings.TrimRight(strings.TrimSpace(sql), ";"))
 	duck.initialized = false
-}
-
-// getLoadExtensionSQL generates SQL statements to load extensions
-func (duck *DuckDb) getLoadExtensionSQL() (sql string) {
-	for _, extension := range duck.extensions {
-		sql += DuckDbExtensionSQL(extension)
-	}
-	return
+	duck.sessionGen++
 }
 
 // duckArrowExtension gives the ARROWS copy format and the arrow stream reader.
@@ -774,18 +782,27 @@ func DuckDbExtensionSQL(extension string) string {
 	return fmt.Sprintf("INSTALL %s; LOAD %s;", extension, name)
 }
 
-// getSessionSettingsSQL returns SET statements applied on every DuckDB session.
+// getSessionSettingsSQL returns SET statements applied on every DuckDB CLI session.
 func (duck *DuckDb) getSessionSettingsSQL() (sql string) {
+	for _, stmt := range duck.sessionSettings(true) {
+		sql += stmt + ";"
+	}
+	return
+}
+
+// sessionSettings returns the SET statements of a session. The cli flag adds
+// the statements that only the CLI sidecar needs.
+func (duck *DuckDb) sessionSettings(cli bool) (stmts []string) {
 	// raise http_timeout on every session (not just when httpfs is registered)
 	httpTimeout := 9999
 	if val := cast.ToInt(duck.GetProp("http_timeout")); val > 0 {
 		httpTimeout = val
 	}
 
-	sql += fmt.Sprintf("SET http_timeout = %d;", httpTimeout)
+	stmts = append(stmts, fmt.Sprintf("SET http_timeout = %d", httpTimeout))
 
 	if limit := duck.GetProp("memory_limit"); limit != "" {
-		sql += fmt.Sprintf("SET memory_limit = '%s';", limit)
+		stmts = append(stmts, fmt.Sprintf("SET memory_limit = '%s'", limit))
 	}
 
 	// UTC by default: a TIMESTAMPTZ to TIMESTAMP cast must not use the local zone
@@ -793,24 +810,35 @@ func (duck *DuckDb) getSessionSettingsSQL() (sql string) {
 	if val := duck.GetProp("timezone"); val != "" {
 		timeZone = val
 	}
-	sql += fmt.Sprintf("SET TimeZone = '%s';", strings.ReplaceAll(timeZone, "'", "''"))
+	stmts = append(stmts, fmt.Sprintf("SET TimeZone = '%s'", strings.ReplaceAll(timeZone, "'", "''")))
 
 	// the 2.0 CLI prints log lines to stdout, which breaks the result parse
-	if duck.version >= 20000 {
-		sql += "SET logging_storage = 'memory';"
+	if cli && duck.version >= 20000 {
+		stmts = append(stmts, "SET logging_storage = 'memory'")
 	}
 	return
 }
 
-// getCreateSecretSQL generates SQL statements to create secrets
-func (duck *DuckDb) getCreateSecretSQL() (sql string) {
-	for _, s := range duck.secrets {
+// SessionStatements returns the statements that start a session of this
+// instance, for an engine other than the CLI sidecar (ADBC): the extensions,
+// the secrets, the settings, then the session SQL. An entry can hold more
+// than one statement. gen changes when the list changes, and is never 0.
+func (duck *DuckDb) SessionStatements() (stmts []string, gen uint64) {
+	return duck.sessionStatements(false), duck.sessionGen + 1
+}
 
+// sessionStatements is the session in the order that SubmitSQL runs it.
+func (duck *DuckDb) sessionStatements(cli bool) (stmts []string) {
+	for _, extension := range duck.extensions {
+		stmts = append(stmts, strings.TrimRight(strings.TrimSpace(DuckDbExtensionSQL(extension)), ";"))
+	}
+	for _, s := range duck.secrets {
 		secret := s.Render()
 		env.LogSQL(nil, secret+env.NoDebugKey)
-		sql += fmt.Sprintf("%s;", secret)
+		stmts = append(stmts, secret)
 	}
-	return
+	stmts = append(stmts, duck.sessionSettings(cli)...)
+	return append(stmts, duck.sessionSQL...)
 }
 
 // Open initializes the DuckDb connection
@@ -872,6 +900,7 @@ func (duck *DuckDb) openOnce(timeOut ...int) (err error) {
 	duck.initialized = false // a new session loads extensions and secrets again
 	duck.session++
 	duck.txSession = 0
+	duck.sessionGen++
 	args := duck.cliArgs()
 	duck.Proc.Env = g.KVArrToMap(os.Environ()...)
 
@@ -1124,17 +1153,8 @@ func (duck *DuckDb) SubmitSQL(sql string, showChanges bool) (err error) {
 
 	extensionSecretSQL := ""
 	if !duck.initialized {
-		if extensionsSQL := duck.getLoadExtensionSQL(); extensionsSQL != "" {
-			extensionSecretSQL = extensionSecretSQL + strings.Trim(extensionsSQL, ";") + ";"
-		}
-		if secretSQL := duck.getCreateSecretSQL(); secretSQL != "" {
-			extensionSecretSQL = extensionSecretSQL + strings.Trim(secretSQL, ";") + ";"
-		}
-		if settingsSQL := duck.getSessionSettingsSQL(); settingsSQL != "" {
-			extensionSecretSQL = extensionSecretSQL + strings.Trim(settingsSQL, ";") + ";"
-		}
-		for _, sessionSQL := range duck.sessionSQL {
-			extensionSecretSQL = extensionSecretSQL + sessionSQL + ";"
+		for _, stmt := range duck.sessionStatements(true) {
+			extensionSecretSQL = extensionSecretSQL + stmt + ";"
 		}
 		duck.initialized = true // commented out for now
 		if extensionSecretSQL != "" {
@@ -2299,6 +2319,19 @@ func (duck *DuckDb) Describe(query string) (columns Columns, err error) {
 		}
 	}
 
+	columns = DuckDbDescribeColumns(data)
+
+	if len(columns) == 0 {
+		return nil, g.Error("no columns found for: %s", query)
+	} else {
+		g.Trace("duckdb describe got %d column(s)", len(columns))
+	}
+
+	return
+}
+
+// DuckDbDescribeColumns converts the result of a DuckDB DESCRIBE into columns.
+func DuckDbDescribeColumns(data Dataset) (columns Columns) {
 	for k, rec := range data.Records() {
 		var col Column
 
@@ -2327,14 +2360,7 @@ func (duck *DuckDb) Describe(query string) (columns Columns, err error) {
 
 		columns = append(columns, col)
 	}
-
-	if len(columns) == 0 {
-		return nil, g.Error("no columns found for: %s", query)
-	} else {
-		g.Trace("duckdb describe got %d column(s)", len(columns))
-	}
-
-	return
+	return columns
 }
 
 func (duck *DuckDb) GetScannerFunc(format dbio.FileType) (scanFunc string) {
