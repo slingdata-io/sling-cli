@@ -1710,6 +1710,63 @@ func TestDuckDbHttpStreamReread(t *testing.T) {
 	})
 }
 
+// TestDuckDbHttpStreamFileMaxBytes checks that FileMaxBytes splits an Arrow
+// import into more than one part (one INSERT each), and that no row is lost.
+func TestDuckDbHttpStreamFileMaxBytes(t *testing.T) {
+	const rows = 200000
+
+	load := func(t *testing.T, maxBytes int64) (parts int) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		duck := NewDuckDb(ctx)
+		defer duck.Close()
+		format, err := duck.SessionFormat()
+		require.NoError(t, err)
+		require.Equal(t, dbio.FileTypeArrow, format)
+		_, err = duck.Exec("create table t (id bigint, name varchar)")
+		require.NoError(t, err)
+
+		columns := NewColumnsFromFields("id", "name")
+		columns[0].Type = BigIntType
+		columns[1].Type = StringType
+		data := NewDataset(columns)
+		for i := 0; i < rows; i++ {
+			data.Rows = append(data.Rows, []any{int64(i), "name-" + cast.ToString(i)})
+		}
+		df, err := MakeDataFlow(data.Stream())
+		require.NoError(t, err)
+
+		partChn, err := duck.DataflowToHttpStream(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: maxBytes})
+		require.NoError(t, err)
+		for part := range partChn {
+			_, err := duck.Exec(g.F("insert into t select * from %s", part.FromExpr))
+			part.Done()
+			require.NoError(t, err)
+			parts++
+		}
+		require.NoError(t, df.Err())
+
+		res, err := duck.Query("select count(*) as cnt, count(distinct id) as ids, max(id) as mx from t")
+		require.NoError(t, err)
+		require.Len(t, res.Rows, 1)
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+		assert.EqualValues(t, rows-1, cast.ToInt64(res.Rows[0][2]))
+		return parts
+	}
+
+	t.Run("bound", func(t *testing.T) {
+		parts := load(t, 1<<20)
+		t.Logf("%d parts", parts)
+		assert.Greater(t, parts, 1)
+	})
+
+	t.Run("no bound", func(t *testing.T) {
+		assert.Equal(t, 1, load(t, 0))
+	})
+}
+
 func TestDuckDbCliArgs(t *testing.T) {
 	newDuck := func(version int, props ...string) *DuckDb {
 		duck := NewDuckDb(context.Background(), props...)

@@ -5181,6 +5181,67 @@ func TestIcebergDuckMergeSQLUpdateThenDelete(t *testing.T) {
 	}
 }
 
+// An Arrow import gets a default bound of bytes for each INSERT (SLING-780).
+func TestDuckDbConnImportMaxBytes(t *testing.T) {
+	t.Run("config", func(t *testing.T) {
+		cases := []struct {
+			props    []string
+			format   dbio.FileType
+			maxBytes int64
+			maxRows  int64
+		}{
+			{format: dbio.FileTypeArrow, maxBytes: iop.DuckDbArrowImportMaxBytes, maxRows: 250000},
+			{format: dbio.FileTypeCsv, maxRows: 250000},
+			{props: []string{"file_max_rows=0", "file_max_bytes=0"}, format: dbio.FileTypeArrow},
+			{props: []string{"file_max_rows=0", "file_max_bytes=1000"}, format: dbio.FileTypeArrow, maxBytes: 1000},
+			{props: []string{"file_max_rows=0", "file_max_bytes=1000"}, format: dbio.FileTypeCsv, maxBytes: 1000},
+			{props: []string{"file_max_rows=0"}, format: dbio.FileTypeArrow, maxBytes: iop.DuckDbArrowImportMaxBytes},
+			{props: []string{"file_max_rows=5"}, format: dbio.FileTypeArrow, maxBytes: iop.DuckDbArrowImportMaxBytes, maxRows: 5},
+		}
+		for _, c := range cases {
+			conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "x.duckdb"), c.props...)
+			require.NoError(t, err)
+			sc := conn.(*DuckDbConn).importConfig(c.format)
+			assert.Equal(t, c.format, sc.Format, c.props)
+			assert.Equal(t, c.maxBytes, sc.FileMaxBytes, c.props)
+			assert.Equal(t, c.maxRows, sc.FileMaxRows, c.props)
+		}
+	})
+
+	t.Run("import", func(t *testing.T) {
+		defer func(v int64) { iop.DuckDbArrowImportMaxBytes = v }(iop.DuckDbArrowImportMaxBytes)
+		iop.DuckDbArrowImportMaxBytes = 1 << 20
+
+		conn, err := NewConn("duckdb://" + filepath.Join(t.TempDir(), "x.duckdb"))
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		defer conn.Close()
+		_, err = conn.Exec("create table main.t (id bigint, name varchar)")
+		require.NoError(t, err)
+
+		const rows = 200000
+		columns := iop.NewColumnsFromFields("id", "name")
+		columns[0].Type = iop.BigIntType
+		columns[1].Type = iop.StringType
+		data := iop.NewDataset(columns)
+		for i := 0; i < rows; i++ {
+			data.Rows = append(data.Rows, []any{int64(i), "name-" + cast.ToString(i)})
+		}
+		df, err := iop.MakeDataFlow(data.Stream())
+		require.NoError(t, err)
+
+		count, err := conn.BulkImportFlow("main.t", df)
+		require.NoError(t, err)
+		assert.EqualValues(t, rows, count)
+
+		res, err := conn.Query("select count(*) as cnt, count(distinct id) as ids from main.t")
+		require.NoError(t, err)
+		require.Len(t, res.Rows, 1)
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+	})
+}
+
 func TestSQLServerOrderByOffset(t *testing.T) {
 	cases := []struct {
 		name     string

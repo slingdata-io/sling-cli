@@ -3316,6 +3316,18 @@ func (ds *Datastream) closeArrowWriter(aw *ArrowWriter, pipeW *io.PipeWriter) er
 	}
 }
 
+// countWriter adds the bytes it writes to n.
+type countWriter struct {
+	w io.Writer
+	n *int64
+}
+
+func (cw *countWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	*cw.n += int64(n)
+	return n, err
+}
+
 // NewArrowReaderChnl provides a channel of readers as the limit is reached
 // each channel flows as fast as the consumer consumes
 func (ds *Datastream) NewArrowReaderChnl(sc StreamConfig) (readerChn chan *BatchReader) {
@@ -3365,7 +3377,9 @@ func (ds *Datastream) NewArrowReaderChnl(sc StreamConfig) (readerChn chan *Batch
 			br = &BatchReader{batch, columns, pipeR, 0}
 			readerChn <- br
 
-			aw, err = NewArrowWriter(pipeW, columns)
+			// the writer sends bytes at each flush, so FileMaxBytes counts the
+			// buffered rows when they are flushed
+			aw, err = NewArrowWriter(&countWriter{w: pipeW, n: &tbw}, columns)
 			if err != nil {
 				return g.Error(err, "could not create arrow writer")
 			}

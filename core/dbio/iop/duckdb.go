@@ -2595,6 +2595,11 @@ func (duck *DuckDb) DataflowToHttpStream(df *Dataflow, sc StreamConfig) (streamP
 	return streamPartChn, nil
 }
 
+// DuckDbArrowImportMaxBytes is the default bound of Arrow bytes for one import
+// INSERT when file_max_bytes is not set. read_arrow over HTTP keeps the whole
+// body in memory, so one INSERT for the whole stream needs memory for all rows.
+var DuckDbArrowImportMaxBytes int64 = 128 << 20
+
 func (duck *DuckDb) DefaultCsvConfig() (config StreamConfig) {
 	config = DefaultStreamConfig()
 	config.FileMaxRows = 250000

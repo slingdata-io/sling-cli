@@ -434,7 +434,7 @@ func (conn *DuckDbConn) importViaTempCSVs(tableFName string, df *iop.Dataflow) (
 			return
 		}
 
-		_, err = fs.WriteDataflowReady(df, folderPath, fileReadyChn, conn.defaultCsvConfig())
+		_, err = fs.WriteDataflowReady(df, folderPath, fileReadyChn, conn.importConfig(dbio.FileTypeNone))
 		if err != nil {
 			df.Context.CaptureErr(g.Error(err, "Error writing dataflow to disk: "+folderPath))
 			return
@@ -495,8 +495,7 @@ func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, forma
 	}
 
 	// Use the new DataflowToHttpStream function
-	sc := conn.defaultCsvConfig()
-	sc.Format = format
+	sc := conn.importConfig(format)
 
 	streamPartChn, err := conn.duck.DataflowToHttpStream(df, sc)
 	if err != nil {
@@ -546,10 +545,19 @@ func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, forma
 	return df.Count(), nil
 }
 
-func (conn *DuckDbConn) defaultCsvConfig() (config iop.StreamConfig) {
+// importConfig gives the stream config of an import in format. Each part of
+// the stream goes to one INSERT. An Arrow import without file_max_bytes gets
+// iop.DuckDbArrowImportMaxBytes; file_max_bytes: 0 removes the bound.
+func (conn *DuckDbConn) importConfig(format dbio.FileType) (config iop.StreamConfig) {
 	config = conn.duck.DefaultCsvConfig()
+	config.Format = format
 	if val := conn.GetProp("file_max_rows"); val != "" {
 		config.FileMaxRows = cast.ToInt64(val)
+	}
+	if val := conn.GetProp("file_max_bytes"); val != "" {
+		config.FileMaxBytes = cast.ToInt64(val)
+	} else if format == dbio.FileTypeArrow {
+		config.FileMaxBytes = iop.DuckDbArrowImportMaxBytes
 	}
 	return config
 }
