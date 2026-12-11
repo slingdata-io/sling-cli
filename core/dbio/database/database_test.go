@@ -2517,44 +2517,75 @@ func TestIcebergMergeSplitsSeqOutOfOrder(t *testing.T) {
 }
 
 func TestIcebergMergeEngineRouter(t *testing.T) {
+	const (
+		rest     = dbio.IcebergCatalogTypeREST
+		s3tables = dbio.IcebergCatalogTypeS3Tables
+		glue     = dbio.IcebergCatalogTypeGlue
+		sqlCat   = dbio.IcebergCatalogTypeSQL
+	)
 	tests := []struct {
-		name        string
-		needMerge   bool
-		catalog     dbio.IcebergCatalogType
-		storage     icebergStorageKind
-		goHas       bool
-		want        icebergMergeEngine
-		wantErr     bool
-		neverDuckDB bool
+		name      string
+		needMerge bool
+		catalog   dbio.IcebergCatalogType
+		storage   icebergStorageKind
+		requested icebergMergeEngine
+		want      icebergMergeEngine
+		wantErr   string
 	}{
-		{"append no merge", false, dbio.IcebergCatalogTypeREST, icebergStorageS3, true, icebergMergeEngineAppend, false, false},
-		{"sql catalog go", true, dbio.IcebergCatalogTypeSQL, icebergStorageS3, true, icebergMergeEngineGo, false, true},
-		{"sql catalog old fork", true, dbio.IcebergCatalogTypeSQL, icebergStorageS3, false, "", true, true},
-		{"azure go", true, dbio.IcebergCatalogTypeREST, icebergStorageAzure, true, icebergMergeEngineGo, false, true},
-		{"azure old fork", true, dbio.IcebergCatalogTypeREST, icebergStorageAzure, false, "", true, true},
-		{"rest old fork duckdb", true, dbio.IcebergCatalogTypeREST, icebergStorageS3, false, icebergMergeEngineDuckDB, false, false},
-		{"s3tables old fork duckdb", true, dbio.IcebergCatalogTypeS3Tables, icebergStorageS3, false, icebergMergeEngineDuckDB, false, false},
-		{"glue go never duckdb", true, dbio.IcebergCatalogTypeGlue, icebergStorageS3, true, icebergMergeEngineGo, false, true},
-		{"glue old fork error", true, dbio.IcebergCatalogTypeGlue, icebergStorageS3, false, "", true, true},
-		{"gcs rest old fork duckdb", true, dbio.IcebergCatalogTypeREST, icebergStorageGCS, false, icebergMergeEngineDuckDB, false, false},
+		{"append no merge", false, rest, icebergStorageS3, "", icebergMergeEngineAppend, ""},
+		{"append ignores duckdb", false, glue, icebergStorageS3, "duckdb", icebergMergeEngineAppend, ""},
+		{"default rest", true, rest, icebergStorageS3, "", icebergMergeEngineGo, ""},
+		{"default sql", true, sqlCat, icebergStorageS3, "", icebergMergeEngineGo, ""},
+		{"default glue", true, glue, icebergStorageS3, "", icebergMergeEngineGo, ""},
+		{"default azure", true, rest, icebergStorageAzure, "", icebergMergeEngineGo, ""},
+		{"go glue", true, glue, icebergStorageS3, "go", icebergMergeEngineGo, ""},
+		{"go azure", true, rest, icebergStorageAzure, "go", icebergMergeEngineGo, ""},
+		{"duckdb rest s3", true, rest, icebergStorageS3, "duckdb", icebergMergeEngineDuckDB, ""},
+		{"duckdb s3tables s3", true, s3tables, icebergStorageS3, "duckdb", icebergMergeEngineDuckDB, ""},
+		{"duckdb rest gcs", true, rest, icebergStorageGCS, "duckdb", icebergMergeEngineDuckDB, ""},
+		{"duckdb glue", true, glue, icebergStorageS3, "duckdb", "", "merge_engine=duckdb"},
+		{"duckdb sql", true, sqlCat, icebergStorageS3, "duckdb", "", "merge_engine=duckdb"},
+		{"duckdb rest azure", true, rest, icebergStorageAzure, "duckdb", "", "merge_engine=duckdb"},
+		{"unknown", true, rest, icebergStorageS3, "spark", "", "unknown merge_engine"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := icebergConnFor(tt.catalog, tt.storage).mergeEngineWith(tt.needMerge, tt.goHas)
-			if tt.wantErr {
+			got, err := icebergConnFor(tt.catalog, tt.storage).mergeEngineWith(tt.needMerge, tt.requested)
+			if tt.wantErr != "" {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "Iceberg merge is not supported")
-				assert.NotEqual(t, icebergMergeEngineDuckDB, got)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Empty(t, got)
 				return
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
-			if tt.neverDuckDB {
-				assert.NotEqual(t, icebergMergeEngineDuckDB, got)
-			}
 		})
 	}
+}
+
+func TestIcebergMergeEngineFromProp(t *testing.T) {
+	conn := icebergConnFor(dbio.IcebergCatalogTypeREST, icebergStorageS3)
+
+	t.Setenv("SLING_ICEBERG_MERGE_ENGINE", "")
+	got, err := conn.mergeEngine(true)
+	require.NoError(t, err)
+	assert.Equal(t, icebergMergeEngineGo, got)
+
+	t.Setenv("SLING_ICEBERG_MERGE_ENGINE", "DuckDB")
+	got, err = conn.mergeEngine(true)
+	require.NoError(t, err)
+	assert.Equal(t, icebergMergeEngineDuckDB, got)
+
+	conn.SetProp("merge_engine", "go")
+	got, err = conn.mergeEngine(true)
+	require.NoError(t, err)
+	assert.Equal(t, icebergMergeEngineGo, got)
+
+	conn.SetProp("merge_engine", "spark")
+	_, err = conn.mergeEngine(true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown merge_engine")
 }
 
 func TestIcebergStorageKind(t *testing.T) {
@@ -2660,8 +2691,129 @@ func TestIcebergRESTErrorAddsStatus(t *testing.T) {
 	assert.NotContains(t, msg, "HTTP 400")
 }
 
-func TestIcebergGoHasRowDelta(t *testing.T) {
-	assert.True(t, icebergGoHasRowDelta(), "apache iceberg-go v0.6+ should expose NewRowDelta")
+func TestIcebergMergeSplitUniqueRows(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	cols := icebergCdcCols()
+	ids := func(rows [][]any) []any {
+		var out []any
+		for _, row := range rows {
+			out = append(out, row[0])
+		}
+		return out
+	}
+
+	st := MergeStrategyChangeCapture
+	split, err := conn.dedupMergeRows(cols, [][]any{
+		{1, "a", "U", int64(1)},
+		{2, "b", "D", int64(2)},
+		{3, "c", "I", int64(3)},
+	}, []string{"id"}, &st)
+	require.NoError(t, err)
+	rows, err := split.uniqueRows([]string{"id"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []any{1, 2, 3}, ids(rows))
+
+	// an upsert row wins over the delete row of the same key
+	split = icebergMergeSplit{
+		Columns: cols,
+		Upserts: [][]any{{1, "new", "U", int64(2)}},
+		Deletes: [][]any{{1, "old", "U", int64(1)}, {2, "gone", "D", int64(3)}},
+	}
+	rows, err = split.uniqueRows([]string{"id"})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "new", rows[0][1])
+	assert.Equal(t, 2, rows[1][0])
+
+	st = MergeStrategyChangeCaptureSoft
+	split, err = conn.dedupMergeRows(cols, [][]any{{5, "x", "D", int64(9)}}, []string{"id"}, &st)
+	require.NoError(t, err)
+	rows, err = split.uniqueRows([]string{"id"})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "D", rows[0][2])
+
+	_, err = split.uniqueRows([]string{"missing"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "primary-key column missing not found")
+}
+
+func icebergDuckLoadCols() iop.Columns {
+	return iop.Columns{
+		{Name: "id", Type: iop.IntegerType},
+		{Name: "code", Type: iop.StringType},
+		{Name: "note", Type: iop.StringType},
+		{Name: "amount", Type: iop.DecimalType, DbPrecision: 18, DbScale: 4, Sourced: true},
+		{Name: "ts", Type: iop.TimestampzType},
+	}
+}
+
+func TestIcebergDuckLoadSQL(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	conn.duck = iop.NewDuckDb(context.Background())
+	cols := icebergDuckLoadCols()
+
+	sql := conn.duckLoadSQL("src", "/tmp/a.arrow", dbio.FileTypeArrow, cols)
+	assert.Contains(t, sql, "TEMP TABLE src")
+	assert.Contains(t, sql, "read_arrow('/tmp/a.arrow')")
+	assert.NotContains(t, sql, "read_csv_auto")
+
+	sql = conn.duckLoadSQL("src", "/tmp/a.csv", dbio.FileTypeCsv, cols)
+	assert.NotContains(t, sql, "read_csv_auto")
+	assert.Contains(t, sql, "auto_detect=false")
+	assert.Contains(t, strings.ToLower(sql), "'amount':'decimal(18,4)'")
+	assert.Contains(t, strings.ToLower(sql), "'ts':'timestamptz'")
+	assert.Contains(t, strings.ToLower(sql), "'code':'text'")
+
+	sql = conn.duckLoadSQL("src", "/tmp/it's.arrow", dbio.FileTypeArrow, cols)
+	assert.Contains(t, sql, "read_arrow('/tmp/it''s.arrow')")
+}
+
+func TestIcebergDuckLoadTempTableTypes(t *testing.T) {
+	for _, format := range []string{"csv", "arrow"} {
+		t.Run(format, func(t *testing.T) { testIcebergDuckLoadTempTableTypes(t, format) })
+	}
+}
+
+func testIcebergDuckLoadTempTableTypes(t *testing.T, format string) {
+	conn := newTestIcebergConn(t)
+	conn.duck = iop.NewDuckDb(context.Background(), "copy_format", format)
+	require.NoError(t, conn.duck.Open())
+	defer conn.duck.Close()
+
+	if _, err := conn.duck.SessionFormat(); err != nil {
+		t.Skipf("duckdb cannot load the %s lane: %v", format, err)
+	}
+
+	ts := time.Date(2024, 2, 29, 23, 59, 59, 123456000, time.UTC)
+	rows := [][]any{
+		{1, "00123", "", "12345.6789", ts},
+		{2, nil, nil, nil, nil},
+	}
+	require.NoError(t, conn.duckLoadTempTable("sling_merge_src", icebergDuckLoadCols(), rows))
+
+	data, err := conn.duck.Query(`select typeof(code) as code_t, typeof(amount) as amount_t, typeof(ts) as ts_t,
+		code, note is not null as note_set, note = '' as note_empty, amount::varchar as amount_s,
+		strftime(ts, '%Y-%m-%d %H:%M:%S.%f') as ts_s
+		from sling_merge_src where id = 1`)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 1)
+	row := data.Rows[0]
+	assert.Equal(t, "VARCHAR", row[0])
+	assert.Equal(t, "DECIMAL(18,4)", row[1])
+	assert.Equal(t, "TIMESTAMP WITH TIME ZONE", row[2])
+	assert.Equal(t, "00123", row[3])
+	assert.Equal(t, "true", fmt.Sprint(row[4]))
+	assert.Equal(t, "true", fmt.Sprint(row[5]))
+	assert.Equal(t, "12345.6789", row[6])
+	assert.Equal(t, "2024-02-29 23:59:59.123456", row[7])
+
+	data, err = conn.duck.Query(`select code is null, amount is null, ts is null from sling_merge_src where id = 2`)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 1)
+	for _, v := range data.Rows[0] {
+		assert.Equal(t, "true", fmt.Sprint(v))
+	}
 }
 
 func TestIcebergDuckMergeSQLFromTemplates(t *testing.T) {

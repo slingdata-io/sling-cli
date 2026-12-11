@@ -1848,6 +1848,15 @@
           "description": "Default schema",
           "default": "main"
         },
+        "merge_engine": {
+          "type": "string",
+          "description": "Engine for incremental and CDC merges. duckdb: REST and S3 Tables only; writes positional deletes through the DuckDB iceberg extension",
+          "default": "go",
+          "enum": [
+            "go",
+            "duckdb"
+          ]
+        },
         "rest_uri": {
           "type": "string",
           "description": "REST catalog endpoint URI"

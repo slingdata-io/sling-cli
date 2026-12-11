@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -2006,14 +2005,6 @@ const (
 	icebergStorageUnknown icebergStorageKind = "unknown"
 )
 
-// icebergGoHasRowDelta reports whether the linked iceberg-go build exposes
-// Transaction.NewRowDelta (apache iceberg-go v0.6+).
-func icebergGoHasRowDelta() bool {
-	t := reflect.TypeOf((*table.Transaction)(nil))
-	_, ok := t.MethodByName("NewRowDelta")
-	return ok
-}
-
 // IcebergMergeBatchRowsDefault is the default number of rows in one merge batch.
 const IcebergMergeBatchRowsDefault int64 = 250000
 
@@ -2098,7 +2089,11 @@ func (conn *IcebergConn) icebergStorageKind() icebergStorageKind {
 }
 
 func (conn *IcebergConn) mergeEngine(needMerge bool) (icebergMergeEngine, error) {
-	engine, err := conn.mergeEngineWith(needMerge, icebergGoHasRowDelta())
+	requested := conn.GetProp("merge_engine")
+	if requested == "" {
+		requested = os.Getenv("SLING_ICEBERG_MERGE_ENGINE")
+	}
+	engine, err := conn.mergeEngineWith(needMerge, icebergMergeEngine(strings.ToLower(strings.TrimSpace(requested))))
 	if err != nil {
 		return "", err
 	}
@@ -2106,25 +2101,26 @@ func (conn *IcebergConn) mergeEngine(needMerge bool) (icebergMergeEngine, error)
 	return engine, nil
 }
 
-// mergeEngineWith chooses append / go / duckdb. DuckDB is never used for
-// Glue, SQL catalog, or Azure.
-func (conn *IcebergConn) mergeEngineWith(needMerge bool, goHasRowDelta bool) (icebergMergeEngine, error) {
-	catalog := conn.icebergCatalogKind()
-	storage := conn.icebergStorageKind()
+// mergeEngineWith chooses append / go / duckdb. The go engine is the default.
+// DuckDB is opt-in, and never used for Glue, SQL catalog, or Azure.
+func (conn *IcebergConn) mergeEngineWith(needMerge bool, requested icebergMergeEngine) (icebergMergeEngine, error) {
 	if !needMerge {
 		return icebergMergeEngineAppend, nil
 	}
-	if goHasRowDelta {
+
+	switch requested {
+	case "", icebergMergeEngineGo:
 		return icebergMergeEngineGo, nil
+	case icebergMergeEngineDuckDB:
+		catalog := conn.icebergCatalogKind()
+		storage := conn.icebergStorageKind()
+		if (catalog == dbio.IcebergCatalogTypeREST || catalog == dbio.IcebergCatalogTypeS3Tables) &&
+			(storage == icebergStorageS3 || storage == icebergStorageGCS || storage == icebergStorageUnknown) {
+			return icebergMergeEngineDuckDB, nil
+		}
+		return "", g.Error("merge_engine=duckdb needs a REST or S3 Tables catalog on S3 or GCS storage (catalog=%s storage=%s)", catalog, storage)
 	}
-
-	duckOK := (catalog == dbio.IcebergCatalogTypeREST || catalog == dbio.IcebergCatalogTypeS3Tables) &&
-		(storage == icebergStorageS3 || storage == icebergStorageGCS || storage == icebergStorageUnknown)
-	if duckOK {
-		return icebergMergeEngineDuckDB, nil
-	}
-
-	return "", g.Error("Iceberg merge is not supported for catalog=%s storage=%s", catalog, storage)
+	return "", g.Error("unknown merge_engine %q (use go or duckdb)", string(requested))
 }
 
 // CheckMergeSupported fails fast when Iceberg incremental+PK / CDC cannot merge
@@ -2281,7 +2277,7 @@ func (m *icebergMerge) splits(ds *iop.Datastream) iter.Seq2[icebergMergeSplit, e
 // transaction. The DuckDB engine commits the batch at once.
 func (m *icebergMerge) apply(split icebergMergeSplit) error {
 	if m.engine == icebergMergeEngineDuckDB {
-		return m.conn.mergeStreamDuckDB(m.tableFName, split, m.opts.PKFields, m.opts.Strategy)
+		return m.applyDuckDB(split)
 	}
 	if m.engine != icebergMergeEngineGo {
 		return g.Error("Iceberg merge is not supported for catalog=%s storage=%s", m.conn.icebergCatalogKind(), m.conn.icebergStorageKind())
@@ -2695,47 +2691,62 @@ func releaseArrowRecords(records []arrow.Record) {
 	}
 }
 
-func (conn *IcebergConn) mergeStreamDuckDB(tableFName string, split icebergMergeSplit, pkFields []string, strategy *MergeStrategy) error {
+// uniqueRows returns one row for each PK: the upserts, then the delete-only rows.
+func (s icebergMergeSplit) uniqueRows(pkFields []string) ([][]any, error) {
+	fieldMap := s.Columns.FieldMap(true)
+	pkIdx := make([]int, len(pkFields))
+	for i, pk := range pkFields {
+		idx, ok := fieldMap[strings.ToLower(pk)]
+		if !ok {
+			return nil, g.Error("primary-key column %s not found in merge stream", pk)
+		}
+		pkIdx[i] = idx
+	}
+
+	rows := make([][]any, 0, len(s.Upserts)+len(s.Deletes))
+	seen := make(map[string]struct{}, len(s.Upserts)+len(s.Deletes))
+	for _, group := range [][][]any{s.Upserts, s.Deletes} {
+		for _, row := range group {
+			key := icebergPKKey(row, pkIdx)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+// applyDuckDB merges one batch with the DuckDB iceberg extension. Each batch
+// is its own catalog commit.
+func (m *icebergMerge) applyDuckDB(split icebergMergeSplit) error {
+	conn := m.conn
 	if err := conn.ensureDuckCatalog(); err != nil {
 		return err
 	}
 
-	t, err := ParseTableName(tableFName, conn.Type)
+	t, err := ParseTableName(m.tableFName, conn.Type)
 	if err != nil {
-		return g.Error(err, "could not parse table name: %s", tableFName)
+		return g.Error(err, "could not parse table name: %s", m.tableFName)
 	}
 
 	tgt := conn.duckQualified(t.Schema, t.Name)
 	srcName := "sling_merge_src"
 
-	fieldMap := split.Columns.FieldMap(true)
-	pkIdx := make([]int, 0, len(pkFields))
-	for _, pk := range pkFields {
-		if i, ok := fieldMap[strings.ToLower(pk)]; ok {
-			pkIdx = append(pkIdx, i)
-		}
+	rows, err := split.uniqueRows(m.opts.PKFields)
+	if err != nil {
+		return err
 	}
-	allRows := make([][]any, 0, len(split.Upserts)+len(split.Deletes))
-	seen := map[string]struct{}{}
-	for _, row := range append(append([][]any{}, split.Upserts...), split.Deletes...) {
-		key := icebergPKKey(row, pkIdx)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		allRows = append(allRows, row)
-	}
-
-	if err = conn.duckLoadTempTable(srcName, split.Columns, allRows); err != nil {
+	if err = conn.duckLoadTempTable(srcName, split.Columns, rows); err != nil {
 		return err
 	}
 
 	st := MergeStrategyNone
-	if strategy != nil {
-		st = *strategy
+	if m.opts.Strategy != nil {
+		st = *m.opts.Strategy
 	}
-
-	sqls, err := conn.duckMergeSQL(tgt, srcName, split.Columns, pkFields, st)
+	sqls, err := conn.duckMergeSQL(tgt, srcName, split.Columns, m.opts.PKFields, st)
 	if err != nil {
 		return err
 	}
@@ -2744,7 +2755,7 @@ func (conn *IcebergConn) mergeStreamDuckDB(tableFName string, split icebergMerge
 		return g.Error(err, "DuckDB Iceberg merge failed")
 	}
 
-	g.Debug("committed iceberg snapshot", g.M("engine", "duckdb", "target", tgt, "rows", split.Count))
+	g.Debug("committed iceberg snapshot", g.M("engine", "duckdb", "target", tgt, "batch", split.Batch, "rows", split.Count))
 	return nil
 }
 
@@ -2819,32 +2830,71 @@ func (conn *IcebergConn) duckMergeSQL(tgt, src string, columns iop.Columns, pkFi
 	return sqls, nil
 }
 
+// duckLoadSQL returns the SQL that loads the file of the rows into a temp table
+// with the column types of the stream.
+func (conn *IcebergConn) duckLoadSQL(srcName string, file string, format dbio.FileType, columns iop.Columns) string {
+	escaped := strings.ReplaceAll(file, `'`, `''`)
+	from := g.F("read_arrow('%s')", escaped)
+	if format != dbio.FileTypeArrow {
+		from = conn.duck.ReadCsvExpr(escaped, columns)
+	}
+	return g.F("CREATE OR REPLACE TEMP TABLE %s AS SELECT * FROM %s", srcName, from)
+}
+
+// duckLoadTempTable loads the rows into a DuckDB temp table. It keeps the
+// column types: Arrow if the extension loads, else CSV with explicit types.
 func (conn *IcebergConn) duckLoadTempTable(srcName string, columns iop.Columns, rows [][]any) error {
+	format, err := conn.duck.SessionFormat()
+	if err != nil {
+		return g.Error(err, "could not load DuckDB temp merge table")
+	}
+
 	folder := path.Join(env.GetTempFolder(), "iceberg-merge", g.RandSuffix("src", 6))
-	if err := os.MkdirAll(folder, 0755); err != nil {
+	if err = os.MkdirAll(folder, 0755); err != nil {
 		return g.Error(err, "could not create temp dir for Iceberg merge")
 	}
 	defer env.RemoveAllLocalTempFile(folder)
 
-	csvPath := path.Join(folder, "src.csv")
-	f, err := os.Create(csvPath)
+	filePath := path.Join(folder, "src."+string(format))
+	f, err := os.Create(filePath)
 	if err != nil {
-		return g.Error(err, "could not create temp csv")
-	}
-	data := iop.NewDataset(columns)
-	data.Rows = rows
-	if _, err = data.WriteCsv(f); err != nil {
-		f.Close()
-		return g.Error(err, "could not write merge csv")
-	}
-	if err = f.Close(); err != nil {
-		return err
+		return g.Error(err, "could not create temp file for Iceberg merge")
 	}
 
-	escaped := strings.ReplaceAll(csvPath, `'`, `''`)
-	sql := g.F("CREATE OR REPLACE TEMP TABLE %s AS SELECT * FROM read_csv_auto('%s', header=true)", srcName, escaped)
+	if format == dbio.FileTypeArrow {
+		err = writeMergeArrow(f, columns, rows)
+	} else {
+		data := iop.NewDataset(columns)
+		data.Rows = rows
+		data.Sp.Config = conn.duck.DefaultCsvConfig()
+		_, err = data.WriteCsv(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return g.Error(err, "could not write Iceberg merge %s file", format)
+	}
+
+	sql := conn.duckLoadSQL(srcName, filePath, format, columns)
 	if _, err = conn.duck.Exec(sql + env.NoDebugKey); err != nil {
 		return g.Error(err, "could not load DuckDB temp merge table")
 	}
 	return nil
+}
+
+func writeMergeArrow(f *os.File, columns iop.Columns, rows [][]any) error {
+	// DuckDB reads no decimal256
+	columns, _ = columns.FileDecimals().DecimalsAsString(env.DdlMaxDecLength)
+	aw, err := iop.NewArrowWriter(f, columns)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err = aw.WriteRow(row); err != nil {
+			aw.Close()
+			return err
+		}
+	}
+	return aw.Close()
 }

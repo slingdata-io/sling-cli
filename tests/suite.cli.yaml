@@ -5575,3 +5575,17 @@
   output_contains:
     - iceberg cdc batch merge OK
     - execution succeeded
+
+# Opt-in DuckDB merge engine with a typed (Arrow) temp load.
+- id: 1165
+  name: Run sling iceberg_r2 typed merge with the DuckDB engine
+  run: |
+    sling run -d -r tests/replications/r.176.iceberg_merge_typed_duckdb.yaml
+  env:
+    TARGET: iceberg_r2
+    SLING_ICEBERG_MERGE_ENGINE: duckdb
+  after: [1163]
+  output_contains:
+    - iceberg merge engine=duckdb
+    - iceberg typed merge OK
+    - execution succeeded
