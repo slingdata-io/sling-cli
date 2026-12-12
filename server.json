@@ -1,0 +1,31 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "io.slingdata/sling-cli",
+  "title": "Sling CLI",
+  "description": "Sling CLI MCP server: query 34 databases, manage files and validate pipelines over stdio.",
+  "version": "1.6.9",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "sling",
+      "version": "1.6.9",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ],
+  "repository": {
+    "url": "https://github.com/slingdata-io/sling-cli",
+    "source": "github"
+  },
+  "websiteUrl": "https://slingdata.io",
+  "icons": [
+    {
+      "src": "https://slingdata.io/favicons/apple-touch-icon.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "180x180"
+      ]
+    }
+  ]
+}
