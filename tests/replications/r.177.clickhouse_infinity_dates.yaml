@@ -109,7 +109,7 @@ hooks:
       failure_message: 'ch_inf_nobulk row 3 has wrong values: {store.ch_inf_nobulk[2]}'
 
     - type: log
-      message: 'SUCCESS clickhouse infinity dates for {target.name}'
+      message: 'SUCCESS clickhouse infinity dates for [{target.name}]'
 
     - type: query
       connection: '{source.name}'

@@ -685,18 +685,16 @@ func (conn *ClickhouseConn) insertBatch(tx *chInsertTx, table Table, tableFName 
 	}
 
 	var decimalCols, intCols, jsonCols, int64Cols, floatCols, boolCols []int
-	var timeCols []struct {
+	type timeCol struct {
 		i   int
 		col iop.Column
 	}
+	var timeCols []timeCol
 	insColMap := insCols.Map()
 	for i, col := range batch.Columns {
 		insCol := g.PtrVal(insColMap[col.Name])
 		if insCol.IsDate() || insCol.IsDatetime() {
-			timeCols = append(timeCols, struct {
-				i   int
-				col iop.Column
-			}{i, insCol})
+			timeCols = append(timeCols, timeCol{i, insCol})
 		}
 		switch {
 		case col.Type == iop.DecimalType:

@@ -5060,6 +5060,6 @@
     - clickhouse_http
     - clickhouse_adbc
   output_contains:
-    - 'SUCCESS clickhouse infinity dates for clickhouse'
-    - 'SUCCESS clickhouse infinity dates for clickhouse_http'
-    - 'SUCCESS clickhouse infinity dates for CLICKHOUSE_ADBC'
+    - 'SUCCESS clickhouse infinity dates for [clickhouse]'
+    - 'SUCCESS clickhouse infinity dates for [clickhouse_http]'
+    - 'SUCCESS clickhouse infinity dates for [CLICKHOUSE_ADBC]'
