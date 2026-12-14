@@ -674,6 +674,27 @@ func (df *Dataflow) StatsSnapshot() []DatastreamStats {
 	return out
 }
 
+// InfinityCounts sums the "infinity" counts of all streams by column name.
+// It is safe on any goroutine.
+func (df *Dataflow) InfinityCounts() map[string]int64 {
+	counts := map[string]int64{}
+	if df == nil {
+		return counts
+	}
+	df.mux.Lock()
+	defer df.mux.Unlock()
+
+	for _, ds := range df.Streams {
+		if ds.Sp == nil {
+			continue
+		}
+		for name, cnt := range ds.Sp.InfinityCounts() {
+			counts[name] += cnt
+		}
+	}
+	return counts
+}
+
 // Count returns the aggregate count
 func (df *Dataflow) Count() (cnt uint64) {
 	if ready, streams := df.readyStreams(); ready {

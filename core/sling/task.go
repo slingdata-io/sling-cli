@@ -1,11 +1,15 @@
 package sling
 
 import (
+	"maps"
 	"math"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/dustin/go-humanize"
 	"github.com/flarco/g"
@@ -790,4 +794,96 @@ func ErrorHelper(err error, connTypes ...dbio.Type) (helpString string) {
 		}
 	}
 	return
+}
+
+// infinityDateErrors are the error texts (lower case) that a date column with
+// infinity values can cause on a target.
+var infinityDateErrors = []string{
+	"infinity",
+	"parsing time",
+	"out of allowed date",
+	"incorrect date value",
+	"incorrect datetime value",
+	"cast specification",
+	"is not recognized",
+	"date value out of range",
+	"out of range for type date",
+	"invalid date",
+}
+
+// arrowInfinitySentinels are the numbers that Arrow date and timestamp
+// columns use for infinity. The lane does not count them, so an error text
+// that holds one gives a general hint.
+var arrowInfinitySentinels = []string{
+	"2147483647", "-2147483647", "-2147483648", "-2147472692", "-2147472691",
+	"9223372036854775807", "-9223372036854775807", "-9223372036854775808",
+	"-9222425352054775809",
+}
+
+// infinityHint returns advice for infinity date values, or "" for none.
+// An empty errText means that the run succeeded.
+func infinityHint(counts map[string]int64, tgtType dbio.Type, errText string) string {
+	// SQLite and D1 keep the text
+	if !tgtType.IsDb() || g.In(tgtType, dbio.TypeDbSQLite, dbio.TypeDbD1) {
+		return ""
+	}
+
+	errText = strings.ToLower(errText)
+	if errText != "" && !slices.ContainsFunc(infinityDateErrors, func(s string) bool { return strings.Contains(errText, s) }) {
+		return ""
+	}
+
+	cause := "The target may keep wrong dates:"
+	if errText != "" {
+		cause = "This may be the cause of the error:"
+	}
+	const docs = "See https://docs.slingdata.io/concepts/replication/transforms"
+
+	if len(counts) == 0 {
+		if errText == "" || !slices.ContainsFunc(arrowInfinitySentinels, func(s string) bool { return strings.Contains(errText, s) }) {
+			return ""
+		}
+		return g.F("The source may have infinity date values. Sling cannot load them into %s. "+
+			"This may be the cause of the error. Sling did not find the columns. "+
+			"In the source query, change the dates to NULL or to a date that the target accepts.", tgtType)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(g.F("The source has infinity date values. Sling cannot load them into %s. %s\n", tgtType, cause))
+	names := slices.Sorted(maps.Keys(counts))
+	for _, name := range names {
+		unit := "values"
+		if counts[name] == 1 {
+			unit = "value"
+		}
+		sb.WriteString(g.F("  column %q: %d %s\n", name, counts[name], unit))
+	}
+
+	key := func(name string) string {
+		if strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' }) {
+			return strconv.Quote(name)
+		}
+		return name
+	}
+
+	sb.WriteString("To load NULL in their place, add a transform:\n  transforms:\n")
+	for _, name := range names {
+		sb.WriteString(g.F("    - %s: 'nullif(value, \"infinity\", \"-infinity\")'\n", key(name)))
+	}
+	sb.WriteString("To load a fixed date, use a date that the target accepts, for example:\n")
+	for _, name := range names {
+		sb.WriteString(g.F("    - %s: 'if(equals(value, \"infinity\"), \"2099-12-31\", nullif(value, \"-infinity\"))'\n", key(name)))
+	}
+	sb.WriteString(docs)
+	return sb.String()
+}
+
+// infinityHint returns the infinity advice for this task. It uses the task
+// error as the error text, or none when the task has no error.
+func (t *TaskExecution) infinityHint() string {
+	errText := ""
+	if t.Err != nil {
+		errText = t.Err.Error()
+	}
+	return infinityHint(t.Df().InfinityCounts(), t.Config.TgtConn.Type, errText)
 }

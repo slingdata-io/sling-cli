@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -43,6 +44,8 @@ type StreamProcessor struct {
 	rowBlankValCnt   int
 	transformers     Transformers
 	digitString      map[int]string
+	infinityCnt      map[string]int64 // "infinity" values by column name
+	infinityMux      sync.Mutex
 }
 
 type StreamConfig struct {
@@ -1072,6 +1075,9 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 			sVal = cast.ToString(val)
 			sp.rowChecksum[i] = uint64(len(sVal))
 			nVal = sVal
+			if sVal == "infinity" || sVal == "-infinity" {
+				sp.countInfinity(col.Name)
+			}
 		} else if g.In(val, "0000-00-00", "0000-00-00 00:00:00") {
 			nVal = nil
 			cs.NullCnt++
@@ -1097,6 +1103,27 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 	}
 	cs.TotalCnt++
 	return nVal
+}
+
+func (sp *StreamProcessor) countInfinity(colName string) {
+	sp.infinityMux.Lock()
+	defer sp.infinityMux.Unlock()
+	if sp.infinityCnt == nil {
+		sp.infinityCnt = map[string]int64{}
+	}
+	sp.infinityCnt[colName]++
+}
+
+// InfinityCounts returns a copy of the "infinity" and "-infinity" counts
+// of the date and timestamp columns. It is safe on any goroutine.
+func (sp *StreamProcessor) InfinityCounts() map[string]int64 {
+	sp.infinityMux.Lock()
+	defer sp.infinityMux.Unlock()
+	counts := make(map[string]int64, len(sp.infinityCnt))
+	for name, cnt := range sp.infinityCnt {
+		counts[name] = cnt
+	}
+	return counts
 }
 
 // Pre-computed hex digits to avoid runtime computation
