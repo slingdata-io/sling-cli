@@ -1713,35 +1713,6 @@ func TestSoftMergeGuardIsNullSafe(t *testing.T) {
 // ("Types of column 1 in section IN don't match: Int32 on the left, Int64 on
 // the right"). The merge templates must select the source PK through a cast to
 // the target type, so every IN compares equal types.
-func TestClickhouseInfiniteTimeToNull(t *testing.T) {
-	nullableDate := iop.Column{Name: "d", DbType: "Nullable(Date)"}
-	nullableTs := iop.Column{Name: "ts", DbType: "Nullable(DateTime64(6))"}
-
-	val, err := clickhouseInfiniteTimeToNull("infinity", nullableDate)
-	assert.NoError(t, err)
-	assert.Nil(t, val)
-
-	val, err = clickhouseInfiniteTimeToNull("-infinity", nullableTs)
-	assert.NoError(t, err)
-	assert.Nil(t, val)
-
-	// no target type (ADBC without target columns)
-	val, err = clickhouseInfiniteTimeToNull("-infinity", iop.Column{Name: "d"})
-	assert.NoError(t, err)
-	assert.Nil(t, val)
-
-	now := time.Now()
-	for _, in := range []any{"2024-01-02", now, nil} {
-		val, err = clickhouseInfiniteTimeToNull(in, nullableDate)
-		assert.NoError(t, err)
-		assert.Equal(t, in, val)
-	}
-
-	_, err = clickhouseInfiniteTimeToNull("infinity", iop.Column{Name: "d", DbType: "Date"})
-	assert.ErrorContains(t, err, `column "d"`)
-	assert.ErrorContains(t, err, "not Nullable")
-}
-
 func TestClickhouseMergeTemplatesCastPK(t *testing.T) {
 	tmpl, err := dbio.TypeDbClickhouse.Template()
 	assert.NoError(t, err)
@@ -3666,10 +3637,10 @@ func TestArrowDBConn_IngestReaderSlices(t *testing.T) {
 	}
 
 	conn := &ArrowDBConn{BaseConn: BaseConn{context: g.NewContext(context.Background())}, driverType: dbio.TypeDbPostgres}
-	assert.Equal(t, reader, conn.ingestReader(reader, nil), "other drivers get the records as they are")
+	assert.Equal(t, reader, conn.ingestReader(reader), "other drivers get the records as they are")
 
 	conn.driverType = dbio.TypeDbDuckDb
-	sliced := conn.ingestReader(reader, nil)
+	sliced := conn.ingestReader(reader)
 	sliced.Retain()
 	sizes := []int64{}
 	for sliced.Next() {
@@ -3679,178 +3650,6 @@ func TestArrowDBConn_IngestReaderSlices(t *testing.T) {
 	assert.NoError(t, sliced.Err())
 	sliced.Release()
 	sliced.Release()
-}
-
-func TestClickhouseNullInfiniteRecord(t *testing.T) {
-	const (
-		pgDateInf  = math.MinInt32 + 10956
-		pgDateNInf = math.MinInt32 + 10957
-		pgTsInf    = math.MinInt64 + 946684799999999
-		pgTsNInf   = math.MinInt64 + 946684800000000
-	)
-	valid := int32(19724) // 2024-01-02
-	dates := []int32{math.MaxInt32, -math.MaxInt32, math.MinInt32, pgDateInf, pgDateNInf, valid, 0}
-	tss := []int64{math.MaxInt64, -math.MaxInt64, math.MinInt64, pgTsInf, pgTsNInf, 1704164645000000, 0}
-	const rows = 7 // the last cell of d and ts is null
-
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
-		{Name: "d", Type: arrow.FixedWidthTypes.Date32},
-		{Name: "ts", Type: arrow.FixedWidthTypes.Timestamp_us},
-	}, nil)
-	mem := memory.NewGoAllocator()
-	newRecord := func(dates []int32, tss []int64) arrow.RecordBatch {
-		idB := array.NewInt64Builder(mem)
-		dB := array.NewDate32Builder(mem)
-		tB := array.NewTimestampBuilder(mem, arrow.FixedWidthTypes.Timestamp_us.(*arrow.TimestampType))
-		defer idB.Release()
-		defer dB.Release()
-		defer tB.Release()
-		for i := range dates {
-			idB.Append(int64(i))
-			if i == rows-1 {
-				dB.AppendNull()
-				tB.AppendNull()
-				continue
-			}
-			dB.Append(arrow.Date32(dates[i]))
-			tB.Append(arrow.Timestamp(tss[i]))
-		}
-		cols := []arrow.Array{idB.NewArray(), dB.NewArray(), tB.NewArray()}
-		for _, c := range cols {
-			defer c.Release()
-		}
-		return array.NewRecord(schema, cols, int64(len(dates)))
-	}
-	tgtCols := iop.Columns{
-		{Name: "id", Type: iop.BigIntType, DbType: "Nullable(Int64)"},
-		{Name: "D", Type: iop.DateType, DbType: "Nullable(Date)"},
-		{Name: "ts", Type: iop.DatetimeType, DbType: "Nullable(DateTime64(6))"},
-	}
-	// the null flags of the cells that the sentinels hit, and the valid cell
-	assertNulls := func(rec arrow.RecordBatch, offset int) {
-		d, ts := rec.Column(1), rec.Column(2)
-		for i := 0; i < int(rec.NumRows()); i++ {
-			src := i + offset
-			wantNull := src != 5
-			assert.Equal(t, wantNull, d.IsNull(i), "d row %d", src)
-			assert.Equal(t, wantNull, ts.IsNull(i), "ts row %d", src)
-		}
-	}
-
-	t.Run("sentinels", func(t *testing.T) {
-		rec := newRecord(dates, tss)
-		defer rec.Release()
-
-		out, changed, err := clickhouseNullInfiniteRecord(rec, tgtCols)
-		require.NoError(t, err)
-		require.True(t, changed)
-		defer out.Release()
-		assertNulls(out, 0)
-		assert.Equal(t, valid, int32(out.Column(1).(*array.Date32).Value(5)))
-		assert.Equal(t, int64(1704164645000000), int64(out.Column(2).(*array.Timestamp).Value(5)))
-		assert.Same(t, rec.Column(0), out.Column(0), "other columns are shared")
-		assert.Equal(t, arrow.Date32(0), out.Column(1).(*array.Date32).Value(0), "the value under a null is zero")
-		assert.Equal(t, arrow.Timestamp(0), out.Column(2).(*array.Timestamp).Value(0))
-		assert.Equal(t, arrow.Date32(math.MaxInt32), rec.Column(1).(*array.Date32).Value(0), "the input is not changed")
-		assert.True(t, out.Schema().Field(1).Nullable)
-		assert.True(t, out.Schema().Field(2).Nullable)
-	})
-
-	t.Run("no sentinel", func(t *testing.T) {
-		rec := newRecord([]int32{valid, 0}, []int64{1704164645000000, 0})
-		defer rec.Release()
-		out, changed, err := clickhouseNullInfiniteRecord(rec, tgtCols)
-		require.NoError(t, err)
-		assert.False(t, changed)
-		assert.Same(t, rec, out)
-	})
-
-	t.Run("no target columns", func(t *testing.T) {
-		rec := newRecord(dates, tss)
-		defer rec.Release()
-		out, changed, err := clickhouseNullInfiniteRecord(rec, nil)
-		require.NoError(t, err)
-		require.True(t, changed)
-		defer out.Release()
-		assertNulls(out, 0)
-	})
-
-	t.Run("not nullable target", func(t *testing.T) {
-		rec := newRecord(dates, tss)
-		defer rec.Release()
-		bad := iop.Columns{{Name: "d", Type: iop.DateType, DbType: "Date"}}
-		_, _, err := clickhouseNullInfiniteRecord(rec, bad)
-		assert.ErrorContains(t, err, `column "d"`)
-	})
-
-	t.Run("slice and not nullable field", func(t *testing.T) {
-		rec := newRecord(dates, tss)
-		defer rec.Release()
-		slice := rec.NewSlice(2, 6)
-		defer slice.Release()
-		out, changed, err := clickhouseNullInfiniteRecord(slice, tgtCols)
-		require.NoError(t, err)
-		require.True(t, changed)
-		defer out.Release()
-		assertNulls(out, 2)
-		assert.False(t, slice.Schema().Field(1).Nullable)
-		assert.True(t, out.Schema().Field(1).Nullable)
-	})
-}
-
-func TestArrowDBConn_IngestReaderClickhouseInfinity(t *testing.T) {
-	schema := arrow.NewSchema([]arrow.Field{{Name: "d", Type: arrow.FixedWidthTypes.Date32}}, nil)
-	newRecord := func(vals ...int32) arrow.RecordBatch {
-		b := array.NewDate32Builder(memory.NewGoAllocator())
-		defer b.Release()
-		for _, v := range vals {
-			b.Append(arrow.Date32(v))
-		}
-		arr := b.NewArray()
-		defer arr.Release()
-		return array.NewRecord(schema, []arrow.Array{arr}, int64(len(vals)))
-	}
-	newReader := func(recs ...arrow.RecordBatch) array.RecordReader {
-		reader, err := array.NewRecordReader(schema, recs)
-		require.NoError(t, err)
-		for _, rec := range recs {
-			rec.Release()
-		}
-		return reader
-	}
-
-	conn := &ArrowDBConn{BaseConn: BaseConn{context: g.NewContext(context.Background())}, driverType: dbio.TypeDbClickhouse}
-
-	t.Run("nullable", func(t *testing.T) {
-		tgtCols := iop.Columns{{Name: "d", Type: iop.DateType, DbType: "Nullable(Date)"}}
-		r := conn.ingestReader(newReader(newRecord(math.MaxInt32, 19724), newRecord(19725)), tgtCols)
-		defer r.Release()
-
-		require.True(t, r.Next())
-		d := r.RecordBatch().Column(0)
-		assert.True(t, d.IsNull(0))
-		assert.False(t, d.IsNull(1))
-		require.True(t, r.Next())
-		assert.False(t, r.RecordBatch().Column(0).IsNull(0))
-		assert.False(t, r.Next())
-		assert.NoError(t, r.Err())
-	})
-
-	t.Run("not nullable", func(t *testing.T) {
-		tgtCols := iop.Columns{{Name: "d", Type: iop.DateType, DbType: "Date"}}
-		r := conn.ingestReader(newReader(newRecord(math.MinInt32+10956)), tgtCols)
-		defer r.Release()
-		assert.False(t, r.Next())
-		assert.ErrorContains(t, r.Err(), `column "d"`)
-	})
-
-	t.Run("other drivers", func(t *testing.T) {
-		reader := newReader(newRecord(1))
-		defer reader.Release()
-		other := &ArrowDBConn{BaseConn: BaseConn{context: g.NewContext(context.Background())}, driverType: dbio.TypeDbPostgres}
-		assert.Equal(t, reader, other.ingestReader(reader, nil))
-	})
 }
 
 func TestArrowDBConn_IngestSchema(t *testing.T) {
@@ -4652,59 +4451,6 @@ func TestArrowDBConnBatchToRecordReader_OpenDecimal(t *testing.T) {
 
 	_, err = read(strings.Repeat("9", 70) + "." + strings.Repeat("1", 10))
 	assert.ErrorContains(t, err, "column d does not fit a decimal type")
-}
-
-func TestArrowDBConnBatchToRecordReader_ClickhouseInfinity(t *testing.T) {
-	cols := iop.Columns{{Name: "d", Type: iop.DateType}, {Name: "ts", Type: iop.DatetimeType}}
-	tgtCols := iop.Columns{
-		{Name: "d", Type: iop.DateType, DbType: "Nullable(Date)"},
-		{Name: "ts", Type: iop.DatetimeType, DbType: "Nullable(DateTime64(6))"},
-	}
-
-	read := func(driverType dbio.Type, tgt iop.Columns) (arrow.Record, error) {
-		ds := iop.NewDatastream(cols)
-		batch := ds.NewBatch(cols)
-		batch.Push([]any{"infinity", "-infinity"})
-		batch.Push([]any{"2024-01-02", "2024-01-02 03:04:05"})
-		batch.Close()
-
-		conn := &ArrowDBConn{driverType: driverType}
-		reader, _, err := conn.batchToRecordReader(batch, tgt)
-		if err != nil {
-			return nil, err
-		}
-		require.True(t, reader.Next())
-		rec := reader.RecordBatch()
-		rec.Retain()
-		reader.Release()
-		return rec, nil
-	}
-
-	rec, err := read(dbio.TypeDbClickhouse, tgtCols)
-	require.NoError(t, err)
-	defer rec.Release()
-	assert.True(t, rec.Column(0).IsNull(0))
-	assert.True(t, rec.Column(1).IsNull(0))
-	assert.False(t, rec.Column(0).IsNull(1))
-	assert.False(t, rec.Column(1).IsNull(1))
-
-	rec2, err := read(dbio.TypeDbClickhouse, nil)
-	require.NoError(t, err)
-	defer rec2.Release()
-	assert.True(t, rec2.Column(0).IsNull(0))
-	assert.True(t, rec2.Column(1).IsNull(0))
-
-	_, err = read(dbio.TypeDbClickhouse, iop.Columns{
-		{Name: "d", Type: iop.DateType, DbType: "Date"},
-		{Name: "ts", Type: iop.DatetimeType, DbType: "Nullable(DateTime64(6))"},
-	})
-	assert.ErrorContains(t, err, `column "d"`)
-
-	// other targets keep the value path
-	rec3, err := read(dbio.TypeDbPostgres, tgtCols)
-	require.NoError(t, err)
-	defer rec3.Release()
-	assert.False(t, rec3.Column(0).IsNull(0))
 }
 
 func TestSnowflakeStage(t *testing.T) {

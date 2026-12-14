@@ -5,9 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,10 +14,6 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2"
 	_ "github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/chcol"
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/bitutil"
-	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/flarco/g"
 	"github.com/flarco/g/net"
 	"github.com/jmoiron/sqlx"
@@ -685,17 +679,9 @@ func (conn *ClickhouseConn) insertBatch(tx *chInsertTx, table Table, tableFName 
 	}
 
 	var decimalCols, intCols, jsonCols, int64Cols, floatCols, boolCols []int
-	type timeCol struct {
-		i   int
-		col iop.Column
-	}
-	var timeCols []timeCol
 	insColMap := insCols.Map()
 	for i, col := range batch.Columns {
 		insCol := g.PtrVal(insColMap[col.Name])
-		if insCol.IsDate() || insCol.IsDatetime() {
-			timeCols = append(timeCols, timeCol{i, insCol})
-		}
 		switch {
 		case col.Type == iop.DecimalType:
 			decimalCols = append(decimalCols, i)
@@ -779,13 +765,6 @@ func (conn *ClickhouseConn) insertBatch(tx *chInsertTx, table Table, tableFName 
 				row[colI], err = cast.ToBoolE(row[colI])
 				eG.Capture(err)
 			}
-		}
-
-		// set infinity dates to NULL
-		for _, tc := range timeCols {
-			val, err := clickhouseInfiniteTimeToNull(row[tc.i], tc.col)
-			row[tc.i] = val
-			eG.Capture(err)
 		}
 
 		if err = eG.Err(); err != nil {
@@ -952,204 +931,6 @@ func (conn *ClickhouseConn) GenerateMergeSQL(srcTable string, tgtTable string, p
 // ClickHouse only supports insert and delete_insert strategies (no native MERGE support).
 func (conn *ClickhouseConn) GenerateMergeSQLWithStrategy(srcTable string, tgtTable string, pkFields []string, strategy *MergeStrategy) (sql string, err error) {
 	return conn.BaseConn.GenerateMergeSQLWithStrategy(srcTable, tgtTable, pkFields, strategy)
-}
-
-// clickhouseInfiniteTimeToNull maps the Postgres and DuckDB "infinity" and
-// "-infinity" values to NULL. An empty DbType counts as Nullable.
-func clickhouseInfiniteTimeToNull(val any, tgtCol iop.Column) (any, error) {
-	s, ok := val.(string)
-	if !ok || (s != "infinity" && s != "-infinity") {
-		return val, nil
-	}
-	if tgtCol.DbType == "" || strings.HasPrefix(tgtCol.DbType, "Nullable(") {
-		return nil, nil
-	}
-	return nil, g.Error("column %q (%s) is not Nullable and cannot hold %q. Make the column Nullable or change the source value", tgtCol.Name, tgtCol.DbType, s)
-}
-
-// clickhouseInfiniteSentinel returns the label of an Arrow date or timestamp
-// value that a Postgres or DuckDB driver uses for infinity. The Postgres ADBC
-// driver wraps its int32 / int64 infinity around the 2000-01-01 epoch offset.
-func clickhouseInfiniteSentinel(dt arrow.DataType, raw int64) (label string, ok bool) {
-	const (
-		pgDateOffset = 10956
-		pgTsOffset   = 946684799999999
-	)
-	switch dt := dt.(type) {
-	case *arrow.Date32Type:
-		switch raw {
-		case math.MaxInt32, math.MinInt32 + pgDateOffset:
-			return "infinity", true
-		case -math.MaxInt32, math.MinInt32, math.MinInt32 + pgDateOffset + 1:
-			return "-infinity", true
-		}
-	case *arrow.TimestampType:
-		switch raw {
-		case math.MaxInt64:
-			return "infinity", true
-		case -math.MaxInt64, math.MinInt64:
-			return "-infinity", true
-		}
-		if dt.Unit == arrow.Microsecond {
-			switch raw {
-			case math.MinInt64 + pgTsOffset:
-				return "infinity", true
-			case math.MinInt64 + pgTsOffset + 1:
-				return "-infinity", true
-			}
-		}
-	}
-	return "", false
-}
-
-// clickhouseNullInfiniteRecord sets the infinity cells of the date and
-// timestamp columns to NULL. It returns rec when no cell matches. Else it
-// returns a new record that the caller owns, and true.
-func clickhouseNullInfiniteRecord(rec arrow.RecordBatch, tgtCols iop.Columns) (out arrow.RecordBatch, changed bool, err error) {
-	schema := rec.Schema()
-	arrs := make([]arrow.Array, rec.NumCols())
-	defer func() {
-		for i, arr := range arrs {
-			if arr != nil && arr != rec.Column(i) {
-				arr.Release()
-			}
-		}
-	}()
-
-	var fields []arrow.Field
-	for i, col := range rec.Columns() {
-		arrs[i] = col
-
-		var raw func(j int) int64
-		switch a := col.(type) {
-		case *array.Date32:
-			raw = func(j int) int64 { return int64(a.Value(j)) }
-		case *array.Timestamp:
-			raw = func(j int) int64 { return int64(a.Value(j)) }
-		default:
-			continue
-		}
-
-		var hits []int
-		var labels []string
-		for j := 0; j < col.Len(); j++ {
-			if col.IsNull(j) {
-				continue
-			}
-			if label, ok := clickhouseInfiniteSentinel(col.DataType(), raw(j)); ok {
-				hits = append(hits, j)
-				labels = append(labels, label)
-			}
-		}
-		if len(hits) == 0 {
-			continue
-		}
-
-		field := schema.Field(i)
-		tgtCol := iop.Column{Name: field.Name}
-		if c := tgtCols.GetColumn(field.Name); c != nil {
-			tgtCol = *c
-		}
-		for k := range hits {
-			if _, err = clickhouseInfiniteTimeToNull(labels[k], tgtCol); err != nil {
-				return nil, false, err
-			}
-		}
-
-		data := col.Data()
-		offset, length := data.Offset(), col.Len()
-		bitmap := memory.NewResizableBuffer(memory.NewGoAllocator())
-		bitmap.Resize(int(bitutil.BytesForBits(int64(offset + length))))
-		nulls := 0
-		for j := 0; j < length; j++ {
-			valid := !col.IsNull(j)
-			bitutil.SetBitTo(bitmap.Bytes(), offset+j, valid)
-			if !valid {
-				nulls++
-			}
-		}
-		for _, j := range hits {
-			bitutil.ClearBit(bitmap.Bytes(), offset+j)
-		}
-		nulls += len(hits)
-
-		// ClickHouse range-checks the values under the nulls: zero the sentinels
-		width := col.DataType().(arrow.FixedWidthDataType).BitWidth() / 8
-		vals := slices.Clone(data.Buffers()[1].Bytes())
-		for _, j := range hits {
-			clear(vals[(offset+j)*width : (offset+j+1)*width])
-		}
-		valBuf := memory.NewBufferBytes(vals)
-
-		newData := array.NewData(col.DataType(), length, []*memory.Buffer{bitmap, valBuf}, nil, nulls, offset)
-		arrs[i] = array.MakeFromData(newData)
-		newData.Release()
-		bitmap.Release()
-		valBuf.Release()
-
-		if fields == nil {
-			fields = slices.Clone(schema.Fields())
-		}
-		fields[i].Nullable = true
-	}
-
-	if fields == nil {
-		return rec, false, nil
-	}
-
-	meta := schema.Metadata()
-	return array.NewRecord(arrow.NewSchema(fields, &meta), arrs, rec.NumRows()), true, nil
-}
-
-// clickhouseInfinityReader sets the infinity dates of the records to NULL.
-type clickhouseInfinityReader struct {
-	array.RecordReader
-	cols  iop.Columns
-	refs  atomic.Int64
-	cur   arrow.RecordBatch
-	owned bool
-	err   error
-}
-
-func (r *clickhouseInfinityReader) Retain() { r.refs.Add(1) }
-
-func (r *clickhouseInfinityReader) Release() {
-	if r.refs.Add(-1) != 0 {
-		return
-	}
-	r.releaseCur()
-	r.RecordReader.Release()
-}
-
-func (r *clickhouseInfinityReader) releaseCur() {
-	if r.cur != nil && r.owned {
-		r.cur.Release()
-	}
-	r.cur, r.owned = nil, false
-}
-
-func (r *clickhouseInfinityReader) Next() bool {
-	r.releaseCur()
-	if r.err != nil || !r.RecordReader.Next() {
-		return false
-	}
-	r.cur, r.owned, r.err = clickhouseNullInfiniteRecord(r.RecordReader.RecordBatch(), r.cols)
-	if r.err != nil {
-		r.cur = nil
-		return false
-	}
-	return true
-}
-
-func (r *clickhouseInfinityReader) RecordBatch() arrow.RecordBatch { return r.cur }
-
-func (r *clickhouseInfinityReader) Record() arrow.RecordBatch { return r.cur }
-
-func (r *clickhouseInfinityReader) Err() error {
-	if r.err != nil {
-		return r.err
-	}
-	return r.RecordReader.Err()
 }
 
 func (conn *ClickhouseConn) GetNativeType(col iop.Column) (nativeType string, err error) {
