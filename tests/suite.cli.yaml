@@ -5045,3 +5045,21 @@
     - 'OK oracle procedural blocks'
     - 'OK snowflake procedural blocks'
     - 'procedural blocks PASSED'
+
+# Postgres infinity / -infinity dates load as NULL into ClickHouse
+# (bulk load, use_bulk: false, ADBC). Native, HTTP and ADBC targets.
+- id: 1182
+  name: 'ClickHouse maps infinity dates to NULL (SLING-189)'
+  run: |
+    TARGET=clickhouse sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml
+    TARGET=clickhouse_http sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml
+    TARGET=CLICKHOUSE_ADBC sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml
+  conns:
+    - postgres
+    - clickhouse
+    - clickhouse_http
+    - clickhouse_adbc
+  output_contains:
+    - 'SUCCESS clickhouse infinity dates for clickhouse'
+    - 'SUCCESS clickhouse infinity dates for clickhouse_http'
+    - 'SUCCESS clickhouse infinity dates for CLICKHOUSE_ADBC'

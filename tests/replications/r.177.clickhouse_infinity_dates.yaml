@@ -1,0 +1,142 @@
+# ClickHouse targets map Postgres infinity / -infinity dates to NULL (SLING-189)
+# Streams cover the bulk load (full-refresh and incremental merge) and the
+# use_bulk: false row load. The suite runs it for the native, HTTP and ADBC targets.
+# The ts check keeps the date only: the ADBC row path shifts a naive timestamp by
+# the local offset (existing behavior, not part of this case).
+source: postgres
+target: '{TARGET}'
+
+env:
+  TARGET: ${TARGET}
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.ch_inf_src;
+        DROP TABLE IF EXISTS public.ch_inf_src_inc;
+        CREATE TABLE public.ch_inf_src (id int, d date, ts timestamp, tstz timestamptz);
+        CREATE TABLE public.ch_inf_src_inc (id int, d date, ts timestamp, tstz timestamptz);
+        INSERT INTO public.ch_inf_src VALUES
+          (1, 'infinity', 'infinity', 'infinity'),
+          (2, '-infinity', '-infinity', '-infinity'),
+          (3, '2024-01-02', '2024-01-02 03:04:05', '2024-01-02 03:04:05+00');
+        INSERT INTO public.ch_inf_src_inc SELECT * FROM public.ch_inf_src;
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        DROP TABLE IF EXISTS default.ch_inf_full;
+        DROP TABLE IF EXISTS default.ch_inf_inc;
+        DROP TABLE IF EXISTS default.ch_inf_nobulk;
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        SELECT id, isNull(d) AS d_null, isNull(ts) AS ts_null, isNull(tstz) AS tstz_null,
+          toString(d) AS d_str, toString(toDate(ts)) AS ts_str, toString(toDateTime(tstz, 'UTC')) AS tstz_str
+        FROM default.ch_inf_full ORDER BY id
+      into: ch_inf_full
+
+    - type: check
+      check: length(store.ch_inf_full) == 3
+      failure_message: 'expected 3 rows in ch_inf_full, got {length(store.ch_inf_full)}'
+
+    - type: check
+      check: int_parse(store.ch_inf_full[0].d_null) == 1 && int_parse(store.ch_inf_full[0].ts_null) == 1 && int_parse(store.ch_inf_full[0].tstz_null) == 1
+      failure_message: 'ch_inf_full row 1 must be NULL: {store.ch_inf_full[0]}'
+
+    - type: check
+      check: int_parse(store.ch_inf_full[1].d_null) == 1 && int_parse(store.ch_inf_full[1].ts_null) == 1 && int_parse(store.ch_inf_full[1].tstz_null) == 1
+      failure_message: 'ch_inf_full row 2 must be NULL: {store.ch_inf_full[1]}'
+
+    - type: check
+      check: store.ch_inf_full[2].d_str == "2024-01-02" && store.ch_inf_full[2].ts_str == "2024-01-02" && store.ch_inf_full[2].tstz_str == "2024-01-02 03:04:05"
+      failure_message: 'ch_inf_full row 3 has wrong values: {store.ch_inf_full[2]}'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        SELECT id, isNull(d) AS d_null, isNull(ts) AS ts_null, isNull(tstz) AS tstz_null,
+          toString(d) AS d_str, toString(toDate(ts)) AS ts_str, toString(toDateTime(tstz, 'UTC')) AS tstz_str
+        FROM default.ch_inf_inc ORDER BY id
+      into: ch_inf_inc
+
+    - type: check
+      check: length(store.ch_inf_inc) == 3
+      failure_message: 'expected 3 rows in ch_inf_inc, got {length(store.ch_inf_inc)}'
+
+    - type: check
+      check: int_parse(store.ch_inf_inc[0].d_null) == 1 && int_parse(store.ch_inf_inc[0].ts_null) == 1 && int_parse(store.ch_inf_inc[0].tstz_null) == 1
+      failure_message: 'ch_inf_inc row 1 must be NULL: {store.ch_inf_inc[0]}'
+
+    - type: check
+      check: int_parse(store.ch_inf_inc[1].d_null) == 1 && int_parse(store.ch_inf_inc[1].ts_null) == 1 && int_parse(store.ch_inf_inc[1].tstz_null) == 1
+      failure_message: 'ch_inf_inc row 2 must be NULL: {store.ch_inf_inc[1]}'
+
+    - type: check
+      check: store.ch_inf_inc[2].d_str == "2024-01-02" && store.ch_inf_inc[2].ts_str == "2024-01-02" && store.ch_inf_inc[2].tstz_str == "2024-01-02 03:04:05"
+      failure_message: 'ch_inf_inc row 3 has wrong values: {store.ch_inf_inc[2]}'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        SELECT id, isNull(d) AS d_null, isNull(ts) AS ts_null, isNull(tstz) AS tstz_null,
+          toString(d) AS d_str, toString(toDate(ts)) AS ts_str, toString(toDateTime(tstz, 'UTC')) AS tstz_str
+        FROM default.ch_inf_nobulk ORDER BY id
+      into: ch_inf_nobulk
+
+    - type: check
+      check: length(store.ch_inf_nobulk) == 3
+      failure_message: 'expected 3 rows in ch_inf_nobulk, got {length(store.ch_inf_nobulk)}'
+
+    - type: check
+      check: int_parse(store.ch_inf_nobulk[0].d_null) == 1 && int_parse(store.ch_inf_nobulk[0].ts_null) == 1 && int_parse(store.ch_inf_nobulk[0].tstz_null) == 1
+      failure_message: 'ch_inf_nobulk row 1 must be NULL: {store.ch_inf_nobulk[0]}'
+
+    - type: check
+      check: int_parse(store.ch_inf_nobulk[1].d_null) == 1 && int_parse(store.ch_inf_nobulk[1].ts_null) == 1 && int_parse(store.ch_inf_nobulk[1].tstz_null) == 1
+      failure_message: 'ch_inf_nobulk row 2 must be NULL: {store.ch_inf_nobulk[1]}'
+
+    - type: check
+      check: store.ch_inf_nobulk[2].d_str == "2024-01-02" && store.ch_inf_nobulk[2].ts_str == "2024-01-02" && store.ch_inf_nobulk[2].tstz_str == "2024-01-02 03:04:05"
+      failure_message: 'ch_inf_nobulk row 3 has wrong values: {store.ch_inf_nobulk[2]}'
+
+    - type: log
+      message: 'SUCCESS clickhouse infinity dates for {target.name}'
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.ch_inf_src;
+        DROP TABLE IF EXISTS public.ch_inf_src_inc;
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        DROP TABLE IF EXISTS default.ch_inf_full;
+        DROP TABLE IF EXISTS default.ch_inf_inc;
+        DROP TABLE IF EXISTS default.ch_inf_nobulk;
+
+streams:
+  public.ch_inf_src:
+    object: default.ch_inf_full
+    mode: full-refresh
+
+  public.ch_inf_src_inc:
+    object: default.ch_inf_inc
+    mode: incremental
+    primary_key: id
+
+  ch_inf_nobulk:
+    sql: select * from public.ch_inf_src
+    object: default.ch_inf_nobulk
+    mode: full-refresh
+    target_options:
+      use_bulk: false

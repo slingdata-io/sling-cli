@@ -1972,8 +1972,11 @@ func (conn *ArrowDBConn) BulkImportStream(tableFName string, ds *iop.Datastream)
 				return g.Error(err, "error converting batch to Arrow")
 			}
 
-			reader = conn.ingestReader(reader)
+			reader = conn.ingestReader(reader, tgtCols)
 			ingested, err := adbc.IngestStream(ctx, c, reader, table.Name, ingestMode, opts)
+			if rerr := reader.Err(); rerr != nil {
+				err = rerr // the reader holds the clear message
+			}
 			reader.Release()
 
 			if err != nil {
@@ -1997,8 +2000,14 @@ func (conn *ArrowDBConn) BulkImportStream(tableFName string, ds *iop.Datastream)
 // ADBC ingest fails with "Vector::SetSize out of range" on a larger record.
 const duckDbVectorSize = 2048
 
-// ingestReader cuts the records for drivers that limit the rows of a record.
-func (conn *ArrowDBConn) ingestReader(reader array.RecordReader) array.RecordReader {
+// ingestReader sets the infinity dates to NULL for ClickHouse, and cuts the
+// records for drivers that limit the rows of a record.
+func (conn *ArrowDBConn) ingestReader(reader array.RecordReader, tgtCols iop.Columns) array.RecordReader {
+	if conn.driverType == dbio.TypeDbClickhouse {
+		r := &clickhouseInfinityReader{RecordReader: reader, cols: tgtCols}
+		r.refs.Store(1)
+		return r
+	}
 	driver := strings.ToLower(filepath.Base(conn.GetProp("driver")))
 	if conn.driverType != dbio.TypeDbDuckDb && !strings.Contains(driver, "duckdb") {
 		return reader
@@ -2179,7 +2188,8 @@ func (conn *ArrowDBConn) ingestRecordStream(tableFName string, ds *iop.Datastrea
 	// on the column set. The driver matches the record schema against the
 	// target table, so its names and order win.
 	cols := ds.Columns
-	if tgtCols, err := conn.GetSQLColumns(table); err == nil && len(tgtCols) > 0 && sameColumnNames(tgtCols, ds.Columns) {
+	tgtCols, err := conn.GetSQLColumns(table)
+	if err == nil && len(tgtCols) > 0 && sameColumnNames(tgtCols, ds.Columns) {
 		rs, err = rs.Project(tgtCols)
 		if err != nil {
 			return 0, g.Error(err, "could not project records for %s", tableFName)
@@ -2187,6 +2197,7 @@ func (conn *ArrowDBConn) ingestRecordStream(tableFName string, ds *iop.Datastrea
 		cols = tgtCols
 	} else if err != nil {
 		g.Debug("arrow lane: could not get columns of %s: %s", tableFName, err.Error())
+		tgtCols = nil
 	}
 
 	rs, err = rs.Relabel(conn.ingestSchema(rs.Schema, cols))
@@ -2200,10 +2211,13 @@ func (conn *ArrowDBConn) ingestRecordStream(tableFName string, ds *iop.Datastrea
 	readers := rs.Readers(n)
 	var ingested atomic.Int64
 	err = conn.withIngestConns(ds.Context.Ctx, n, func(ctx context.Context, i int, c adbc.Connection) error {
-		reader := conn.ingestReader(readers[i])
+		reader := conn.ingestReader(readers[i], tgtCols)
 		defer reader.Release()
 
 		cnt, err := adbc.IngestStream(ctx, c, reader, table.Name, conn.getIngestMode(), conn.ingestOptions(table))
+		if rerr := reader.Err(); rerr != nil {
+			err = rerr // the reader holds the clear message
+		}
 		if err != nil {
 			if n > 1 {
 				rs.Fail(err) // stop the readers of the other connections
@@ -2326,6 +2340,15 @@ func (conn *ArrowDBConn) batchToRecordReader(batch *iop.Batch, tgtCols iop.Colum
 		}
 	}
 
+	// ClickHouse stores infinity dates as NULL
+	infCols := make([]bool, len(cols))
+	if conn.driverType == dbio.TypeDbClickhouse {
+		for i, col := range cols {
+			infCols[i] = col.IsDate() || col.IsDatetime()
+		}
+	}
+
+	var infErr error
 	rowCount := 0
 	for row := range batch.Rows() {
 		for colIdx, col := range cols {
@@ -2333,6 +2356,13 @@ func (conn *ArrowDBConn) batchToRecordReader(batch *iop.Batch, tgtCols iop.Colum
 			var val interface{}
 			if srcCol < len(row) {
 				val = row[srcCol]
+			}
+			if infCols[colIdx] && infErr == nil {
+				tgtCol := iop.Column{Name: col.Name}
+				if onTarget {
+					tgtCol = col
+				}
+				val, infErr = clickhouseInfiniteTimeToNull(val, tgtCol)
 			}
 			if fit := fits[colIdx]; fit != nil {
 				fit.Add(val)
@@ -2342,6 +2372,9 @@ func (conn *ArrowDBConn) batchToRecordReader(batch *iop.Batch, tgtCols iop.Colum
 			iop.AppendToBuilder(builders[colIdx], &col, val)
 		}
 		rowCount++
+	}
+	if infErr != nil {
+		return nil, 0, infErr
 	}
 
 	fields := slices.Clone(schema.Fields())
