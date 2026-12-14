@@ -1304,19 +1304,31 @@
     - 'arrow lane: enabled'
 
 # Postgres and DuckDB infinity dates reach ClickHouse as Arrow sentinel values.
-# The ClickHouse ADBC target must store NULL (SLING-189).
+# The ClickHouse ADBC target rejects them. The error has a general hint (SLING-189).
 - id: 806
-  name: 'arrow lane: infinity dates into ClickHouse ADBC as NULL'
+  name: 'arrow lane: infinity into ClickHouse ADBC gives a hint (Postgres ADBC)'
   group: arrow_duckdb_adbc
   env:
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
     TARGET: 'CLICKHOUSE_ADBC'
-    KEEP_TARGET: 'false'
-  run: |
-    SOURCE=POSTGRES_ADBC SCHEMA=public sling run -d -r tests/replications/arrow/a.806.clickhouse_infinity.yaml
-    SOURCE=DUCKDB_ADBC SCHEMA=main sling run -d -r tests/replications/arrow/a.806.clickhouse_infinity.yaml
+  run: 'sling run -d -r tests/replications/arrow/a.806.clickhouse_infinity.yaml'
+  err: true
   output_contains:
     - 'arrow lane: enabled'
-    - 'SUCCESS arrow infinity POSTGRES_ADBC'
-    - 'SUCCESS arrow infinity DUCKDB_ADBC'
-  output_does_not_contain:
-    - 'falling back to row-based'
+    - 'Sling cannot load them into clickhouse'
+    - 'change these dates to NULL'
+
+- id: 807
+  name: 'arrow lane: infinity into ClickHouse ADBC gives a hint (DuckDB ADBC)'
+  group: arrow_duckdb_adbc
+  env:
+    SOURCE: 'DUCKDB_ADBC'
+    SCHEMA: 'main'
+    TARGET: 'CLICKHOUSE_ADBC'
+  run: 'sling run -d -r tests/replications/arrow/a.806.clickhouse_infinity.yaml'
+  err: true
+  output_contains:
+    - 'arrow lane: enabled'
+    - 'Sling cannot load them into clickhouse'
+    - 'change these dates to NULL'

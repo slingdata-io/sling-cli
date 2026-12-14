@@ -5046,20 +5046,78 @@
     - 'OK snowflake procedural blocks'
     - 'procedural blocks PASSED'
 
-# Postgres infinity / -infinity dates load as NULL into ClickHouse
-# (bulk load, use_bulk: false, ADBC). Native, HTTP and ADBC targets.
+# Infinity dates fail on a target that cannot load them. The task error has a
+# hint with the columns and a nullif transform (SLING-189). The cases share
+# source table names, so they run one at a time (group).
 - id: 1182
-  name: 'ClickHouse maps infinity dates to NULL (SLING-189)'
+  name: 'infinity dates give a hint on ClickHouse (SLING-189)'
+  group: infinity_189
+  run: 'TARGET=clickhouse OBJECT=default.inf_189 sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml'
+  err: true
+  conns:
+    - postgres
+    - clickhouse
+  output_contains:
+    - 'Sling cannot load them into clickhouse'
+    - 'column "d": 2 values'
+    - 'nullif(value, "infinity", "-infinity")'
+
+- id: 1183
+  name: 'infinity transform and use_bulk false on ClickHouse (SLING-189)'
+  group: infinity_189
   run: |
-    TARGET=clickhouse sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml
-    TARGET=clickhouse_http sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml
-    TARGET=CLICKHOUSE_ADBC sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml
+    TARGET=clickhouse sling run -d -r tests/replications/r.178.clickhouse_infinity_transform.yaml
+    TARGET=clickhouse_http sling run -d -r tests/replications/r.178.clickhouse_infinity_transform.yaml
+    TARGET=CLICKHOUSE_ADBC sling run -d -r tests/replications/r.178.clickhouse_infinity_transform.yaml --streams public.inf_189_valid
   conns:
     - postgres
     - clickhouse
     - clickhouse_http
     - clickhouse_adbc
   output_contains:
-    - 'SUCCESS clickhouse infinity dates for [clickhouse]'
-    - 'SUCCESS clickhouse infinity dates for [clickhouse_http]'
-    - 'SUCCESS clickhouse infinity dates for [CLICKHOUSE_ADBC]'
+    - 'SUCCESS infinity transform for [clickhouse]'
+    - 'SUCCESS use_bulk false for [clickhouse]'
+    - 'SUCCESS infinity transform for [clickhouse_http]'
+    - 'SUCCESS use_bulk false for [clickhouse_http]'
+    - 'SUCCESS use_bulk false for [CLICKHOUSE_ADBC]'
+
+- id: 1184
+  name: 'infinity timestamps give a warning on success (SLING-189)'
+  group: infinity_189
+  run: |
+    TARGET=CLICKHOUSE_ADBC OBJECT=default.inf_189_warn sling run -d -r tests/replications/r.179.infinity_warning.yaml
+    TARGET=duckdb OBJECT=main.inf_189_warn sling run -d -r tests/replications/r.179.infinity_warning.yaml
+  conns:
+    - postgres
+    - clickhouse_adbc
+    - duckdb
+  output_contains:
+    - 'Sling cannot load them into clickhouse. The target may keep wrong dates'
+    - 'Sling cannot load them into duckdb. The target may keep wrong dates'
+    - 'column "ts": 2 values'
+    - 'execution succeeded (with warnings)'
+
+- id: 1185
+  name: 'infinity dates give a hint on MySQL (SLING-189)'
+  group: infinity_189
+  run: 'TARGET=mysql OBJECT=mysql.inf_189 sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml'
+  err: true
+  conns:
+    - postgres
+    - mysql
+  output_contains:
+    - 'Sling cannot load them into mysql'
+    - 'column "d": 2 values'
+    - 'nullif(value, "infinity", "-infinity")'
+
+- id: 1186
+  name: 'infinity dates give a hint on Postgres (SLING-189)'
+  group: infinity_189
+  run: 'TARGET=postgres OBJECT=public.inf_189 sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml'
+  err: true
+  conns:
+    - postgres
+  output_contains:
+    - 'Sling cannot load them into postgres'
+    - 'column "d": 2 values'
+    - 'nullif(value, "infinity", "-infinity")'

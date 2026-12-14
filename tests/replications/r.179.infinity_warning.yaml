@@ -1,0 +1,38 @@
+# A target that stores a wrong value for a timestamp infinity does not fail.
+# The run must succeed with a warning that gives the transform (SLING-189).
+source: postgres
+target: '{TARGET}'
+
+env:
+  TARGET: ${TARGET}
+  OBJECT: ${OBJECT}
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.inf_189_warn;
+        CREATE TABLE public.inf_189_warn (id int, ts timestamp);
+        INSERT INTO public.inf_189_warn VALUES
+          (1, 'infinity'),
+          (2, '-infinity'),
+          (3, '2024-01-02 03:04:05');
+
+    - type: query
+      connection: '{target.name}'
+      query: DROP TABLE IF EXISTS {OBJECT}
+
+  end:
+    - type: query
+      connection: '{source.name}'
+      query: DROP TABLE IF EXISTS public.inf_189_warn
+
+    - type: query
+      connection: '{target.name}'
+      query: DROP TABLE IF EXISTS {OBJECT}
+
+streams:
+  public.inf_189_warn:
+    object: '{OBJECT}'
+    mode: full-refresh

@@ -1,0 +1,92 @@
+# The nullif transform loads infinity dates as NULL and the date column stays
+# a date. A load with use_bulk: false keeps all rows (SLING-189).
+# Stream 1 runs for ClickHouse native and HTTP. Stream 2 also runs for ADBC.
+source: postgres
+target: '{TARGET}'
+
+env:
+  TARGET: ${TARGET}
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.inf_189_src;
+        DROP TABLE IF EXISTS public.inf_189_valid;
+        CREATE TABLE public.inf_189_src (id int, d date, ts timestamp);
+        CREATE TABLE public.inf_189_valid (id int, d date, ts timestamp);
+        INSERT INTO public.inf_189_src VALUES
+          (1, 'infinity', 'infinity'),
+          (2, '-infinity', '-infinity'),
+          (3, '2024-01-02', '2024-01-02 03:04:05');
+        INSERT INTO public.inf_189_valid VALUES
+          (1, '2024-01-01', '2024-01-01 01:02:03'),
+          (2, '2024-01-02', '2024-01-02 03:04:05'),
+          (3, '2024-01-03', '2024-01-03 05:06:07');
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        DROP TABLE IF EXISTS default.inf_189_transform;
+        DROP TABLE IF EXISTS default.inf_189_nobulk
+
+  end:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.inf_189_src;
+        DROP TABLE IF EXISTS public.inf_189_valid
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        DROP TABLE IF EXISTS default.inf_189_transform;
+        DROP TABLE IF EXISTS default.inf_189_nobulk
+
+streams:
+  public.inf_189_src:
+    object: default.inf_189_transform
+    mode: full-refresh
+    transforms:
+      - d: 'nullif(value, "infinity", "-infinity")'
+      - ts: 'nullif(value, "infinity", "-infinity")'
+    hooks:
+      post:
+        - type: query
+          connection: '{target.name}'
+          query: |
+            SELECT count() AS n, countIf(d IS NULL) AS d_null, countIf(ts IS NULL) AS ts_null,
+              (SELECT type FROM system.columns WHERE database = 'default' AND table = 'inf_189_transform' AND name = 'd') AS d_type
+            FROM default.inf_189_transform
+          into: result
+
+        - type: check
+          check: int_parse(store.result[0].n) == 3 && int_parse(store.result[0].d_null) == 2 && int_parse(store.result[0].ts_null) == 2
+          failure_message: 'transform load has wrong rows: {store.result[0]}'
+
+        - type: check
+          check: store.result[0].d_type == "Nullable(Date)"
+          failure_message: 'column d must stay a date: {store.result[0]}'
+
+        - type: log
+          message: 'SUCCESS infinity transform for [{target.name}]'
+
+  public.inf_189_valid:
+    object: default.inf_189_nobulk
+    mode: full-refresh
+    target_options:
+      use_bulk: false
+    hooks:
+      post:
+        - type: query
+          connection: '{target.name}'
+          query: SELECT count() AS n FROM default.inf_189_nobulk
+          into: result
+
+        - type: check
+          check: int_parse(store.result[0].n) == 3
+          failure_message: 'use_bulk: false must load 3 rows: {store.result[0]}'
+
+        - type: log
+          message: 'SUCCESS use_bulk false for [{target.name}]'

@@ -844,8 +844,8 @@ func infinityHint(counts map[string]int64, tgtType dbio.Type, errText string) st
 			return ""
 		}
 		return g.F("The source may have infinity date values. Sling cannot load them into %s. "+
-			"This may be the cause of the error. Sling did not find the columns. "+
-			"In the source query, change the dates to NULL or to a date that the target accepts.", tgtType)
+			"This may be the cause of the error. "+
+			"In the source query, change these dates to NULL or to a date that the target accepts.", tgtType)
 	}
 
 	var sb strings.Builder

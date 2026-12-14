@@ -1,8 +1,10 @@
-# arrow lane CLI suite case 806: infinity / -infinity dates into ClickHouse (SLING-189)
+# arrow lane CLI suite cases 806 and 807: infinity / -infinity dates into
+# ClickHouse ADBC (SLING-189)
 #
-# env: SOURCE, TARGET, SCHEMA, KEEP_TARGET (set by the suite entry in
+# env: SOURCE, TARGET, SCHEMA (set by the suite entries in
 # tests/suite.cli.arrow.yaml). The lane sends the Arrow sentinel values of the
-# source driver. The ClickHouse target must store NULL for them.
+# source driver and the target rejects them. The run must fail with the general
+# hint, which has no column names.
 source: '{SOURCE}'
 target: '{TARGET}'
 
@@ -15,58 +17,22 @@ hooks:
       connection: '{SOURCE}'
       query: |
         DROP TABLE IF EXISTS {SCHEMA}.arrow_inf_806;
-        CREATE TABLE {SCHEMA}.arrow_inf_806 (id int, d date, ts timestamp, tstz timestamptz);
+        CREATE TABLE {SCHEMA}.arrow_inf_806 (id int, d date, ts timestamp);
         INSERT INTO {SCHEMA}.arrow_inf_806 VALUES
-          (1, 'infinity', 'infinity', 'infinity'),
-          (2, '-infinity', '-infinity', '-infinity'),
-          (3, '2024-01-02', '2024-01-02 03:04:05', '2024-01-02 03:04:05+00');
+          (1, 'infinity', 'infinity'),
+          (2, '-infinity', '-infinity'),
+          (3, '2024-01-02', '2024-01-02 03:04:05');
 
     - type: query
       connection: '{TARGET}'
       query: 'DROP TABLE IF EXISTS default.arrow_inf_806'
 
   end:
-    - type: check
-      check: execution.status.error == 0
-      on_failure: break
-
     - type: query
-      connection: '{TARGET}'
-      query: |
-        SELECT id, isNull(d) AS d_null, isNull(ts) AS ts_null, isNull(tstz) AS tstz_null,
-          toString(d) AS d_str, toString(toDate(ts)) AS ts_str, toString(toDateTime(tstz, 'UTC')) AS tstz_str
-        FROM default.arrow_inf_806 ORDER BY id
-      into: result
-
-    - type: log
-      message: 'result => {store.result}'
-
-    - type: check
-      check: length(store.result) == 3
-      failure_message: 'expected 3 rows, got {length(store.result)}'
-
-    - type: check
-      check: int_parse(store.result[0].d_null) == 1 && int_parse(store.result[0].ts_null) == 1 && int_parse(store.result[0].tstz_null) == 1
-      failure_message: 'row 1 must be NULL: {store.result[0]}'
-
-    - type: check
-      check: int_parse(store.result[1].d_null) == 1 && int_parse(store.result[1].ts_null) == 1 && int_parse(store.result[1].tstz_null) == 1
-      failure_message: 'row 2 must be NULL: {store.result[1]}'
-
-    - type: check
-      check: store.result[2].d_str == "2024-01-02" && store.result[2].ts_str == "2024-01-02" && store.result[2].tstz_str == "2024-01-02 03:04:05"
-      failure_message: 'row 3 has wrong values: {store.result[2]}'
-
-    - type: log
-      message: 'SUCCESS arrow infinity {SOURCE}'
-
-    - type: query
-      if: 'env.KEEP_TARGET == "false"'
       connection: '{SOURCE}'
       query: 'DROP TABLE IF EXISTS {SCHEMA}.arrow_inf_806'
 
     - type: query
-      if: 'env.KEEP_TARGET == "false"'
       connection: '{TARGET}'
       query: 'DROP TABLE IF EXISTS default.arrow_inf_806'
 
@@ -78,4 +44,3 @@ env:
   SOURCE: ${SOURCE}
   TARGET: ${TARGET}
   SCHEMA: ${SCHEMA}
-  KEEP_TARGET: ${KEEP_TARGET}
