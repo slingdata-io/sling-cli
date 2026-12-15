@@ -5593,7 +5593,7 @@
 # Athena Iceberg merge strategies (update_insert, delete_insert, update) and truncate mode.
 - id: 1192
   name: 'Athena Iceberg upsert: merge strategies and truncate mode'
-  run: 'sling run -d -p tests/pipelines/p.138.athena_iceberg_upsert.yaml'
+  run: 'sling run -d -p tests/pipelines/p.139.athena_iceberg_upsert.yaml'
   conns:
     - postgres
     - athena
@@ -5604,7 +5604,7 @@
 # Athena CDC change_capture and change_capture_soft (one MERGE, rank-first form).
 - id: 1193
   name: 'CDC merge_cdc strategy - Athena target'
-  run: 'sling run -d -p tests/pipelines/cdc/p.43.cdc_merge_athena.yaml'
+  run: 'sling run -d -p tests/pipelines/cdc/p.45.cdc_merge_athena.yaml'
   conns:
     - postgres
     - athena
@@ -5614,9 +5614,9 @@
 # Athena Hive target with a primary key: fail fast, before the temp table and the staging.
 # output_does_not_contain is case-sensitive: the check on 'create table' works only while
 # step 1 (the Hive CTAS) of the pipeline stays in upper case.
-- id: 1163
+- id: 1194
   name: 'Athena Hive target fails fast for incremental with primary key'
-  run: 'sling run -d -p tests/pipelines/p.139.athena_hive_fail_fast.yaml'
+  run: 'sling run -d -p tests/pipelines/p.140.athena_hive_fail_fast.yaml'
   err: true
   conns:
     - postgres
@@ -5629,7 +5629,7 @@
     - 'create table'
 
 # Append into the same Hive table still works (incremental without primary key).
-- id: 1164
+- id: 1195
   name: 'Athena Hive target accepts incremental append'
   after: [1163]
   run: 'sling run -d --src-conn POSTGRES --src-stream "select * from (select 3::bigint as id, ''c''::text as name, timestamp ''2026-01-03 00:00:00'' as updated_at) t where {incremental_where_cond}" --tgt-conn ATHENA --tgt-object sling_test.t6_hive --mode incremental --update-key updated_at'
@@ -5640,7 +5640,7 @@
     - 'execution succeeded'
 
 # Cleanup of the Hive table (its S3 files stay, see SLING-376).
-- id: 1165
+- id: 1196
   name: 'Athena Hive target cleanup'
   after: [1164]
   run: 'sling conns exec ATHENA "drop table if exists sling_test.t6_hive"'
@@ -5648,9 +5648,9 @@
     - athena
 
 # Athena Iceberg DDL: partition transforms, bucket cluster key, smallint, full-refresh over an existing table, add column.
-- id: 1166
+- id: 1197
   name: 'Athena Iceberg DDL: partitions, bucket, full-refresh and add column'
-  run: 'sling run -d -p tests/pipelines/p.140.athena_iceberg_ddl.yaml'
+  run: 'sling run -d -p tests/pipelines/p.141.athena_iceberg_ddl.yaml'
   conns:
     - postgres
     - athena
