@@ -13,12 +13,13 @@
 9. [`sling platform jobs get`](#9-sling-platform-jobs-get)
 10. [`sling platform jobs save`](#10-sling-platform-jobs-save)
 11. [`sling platform jobs delete`](#11-sling-platform-jobs-delete)
-12. [`sling platform executions`](#12-sling-platform-executions)
-13. [`sling platform files`](#13-sling-platform-files)
-14. [`sling platform connections`](#14-sling-platform-connections)
-15. [Job Payload Reference](#15-job-payload-reference)
-16. [Common Workflows](#16-common-workflows)
-17. [Troubleshooting](#17-troubleshooting)
+12. [`sling platform jobs activate` / `deactivate`](#12-sling-platform-jobs-activate--deactivate)
+13. [`sling platform executions`](#13-sling-platform-executions)
+14. [`sling platform files`](#14-sling-platform-files)
+15. [`sling platform connections`](#15-sling-platform-connections)
+16. [Job Payload Reference](#16-job-payload-reference)
+17. [Common Workflows](#17-common-workflows)
+18. [Troubleshooting](#18-troubleshooting)
 
 ---
 
@@ -290,7 +291,24 @@ Uses `POST /project/job/delete` with body `{"job_id": "<id>"}`.
 
 ---
 
-## 12. `sling platform executions`
+## 12. `sling platform jobs activate` / `deactivate`
+
+Turn a job's schedules on or off.
+
+```bash
+sling platform jobs activate job_abc123     # schedules fire again
+sling platform jobs deactivate job_abc123   # pause: schedules stop firing
+```
+
+The positional argument must begin with `job_`. On success, prints `Job <id> is now active` (or `inactive`).
+
+The CLI fetches the job, sets `active`, and saves the full job back (same as `jobs get` then `jobs save`). The save plan limits apply: the Free plan cannot set `active: true`.
+
+Uses `GET /project/job/get` then `POST /project/job/save`.
+
+---
+
+## 13. `sling platform executions`
 
 Manage and inspect executions.
 
@@ -361,7 +379,7 @@ Backed by `POST /execution/replication-tasks` for replication/query/monitor exec
 
 ---
 
-## 13. `sling platform files`
+## 14. `sling platform files`
 
 Manage project files stored on the platform. For bulk push from local disk, prefer `sling platform sync`.
 
@@ -440,7 +458,7 @@ sling platform files rename replications/old.yaml replications/new.yaml
 
 ---
 
-## 14. `sling platform connections`
+## 15. `sling platform connections`
 
 Manage the connections in the project `env.yaml` on the platform. Each subcommand needs a token scope: `list`/`get` need `connections:read`, `test` needs `connections:use`, `save`/`delete` need `connections:write`. The platform masks secret values in all output.
 
@@ -499,7 +517,7 @@ On success: prints `Connection MY_POSTGRES: valid` (with `--agent`: `... valid o
 
 ---
 
-## 15. Job Payload Reference
+## 16. Job Payload Reference
 
 The full `Job` JSON shape accepted by `save` and returned by `get`:
 
@@ -593,7 +611,7 @@ The full `Job` JSON shape accepted by `save` and returned by `get`:
 
 ---
 
-## 16. Common Workflows
+## 17. Common Workflows
 
 ### Bootstrap a new project from scratch
 
@@ -640,7 +658,7 @@ sling platform jobs trigger job_abc123 --wait
 
 ---
 
-## 17. Troubleshooting
+## 18. Troubleshooting
 
 ### "did not provide the SLING_PROJECT_TOKEN environment variable"
 

@@ -428,6 +428,39 @@ Groups a set of steps to be executed together. Useful for looping.
 
 [Group Hook Documentation](https://docs.slingdata.io/concepts/hooks/group)
 
+### `build`
+
+Runs a Sling Build project (SQL models) as a step. `command` takes the `sling build` verbs: `run` (default), `test`, `compile`, `list`.
+
+```yaml
+- type: build
+  id: transform
+  build: models          # project directory (also the working directory)
+  command: run
+  target: MY_WAREHOUSE   # optional
+  select: [stg_orders, fct_orders]  # optional
+  prod: true             # optional: force prod mode
+```
+
+Other keys: `exclude`, `vars`, `env`, `schema`, `full_refresh`, `no_seeds`, `range`, `fail_fast`, `threads`, `recursive`, `test` (alias for `command: test`). The step publishes `state.<id>.ok`, `state.<id>.failed`, `state.<id>.total`, `state.<id>.results` and `state.<id>.command`, also when the build fails.
+
+[Build Documentation](https://docs.slingdata.io/concepts/build)
+
+### `routine`
+
+Runs a named group of steps from a YAML file with a top-level `routines:` map. Sling loads the files from the folder in the `SLING_ROUTINES_DIR` environment variable (required).
+
+```yaml
+- type: routine
+  routine: notify_slack
+  params:
+    channel: "#data-alerts"
+  env:
+    MY_VAR: "value"
+```
+
+[Routine Hook Documentation](https://docs.slingdata.io/concepts/hooks/routine)
+
 ---
 
 ## 5. Variables and Dynamic Configuration
