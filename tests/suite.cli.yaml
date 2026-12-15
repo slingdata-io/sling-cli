@@ -5664,7 +5664,7 @@
   run: |
     rm -rf temp/ducklake_maint
     mkdir -p temp/ducklake_maint
-    LAKE_MAINT='{type: ducklake, catalog_conn_string: "temp/ducklake_maint/meta.sqlite", data_path: "temp/ducklake_maint/data/"}' sling run -d -p tests/pipelines/p.138.ducklake_maintenance.yaml
+    LAKE_MAINT='{type: ducklake, catalog_conn_string: "temp/ducklake_maint/meta.sqlite", data_path: "temp/ducklake_maint/data/"}' sling run -d -p tests/pipelines/p.142.ducklake_maintenance.yaml
   conns:
     - postgres
   output_contains:
@@ -5675,11 +5675,11 @@
 
 # target_options.maintenance on Iceberg (iceberg-go): compaction and snapshot expiry
 # after change-capture cycles keep the rows and cut the files.
-- id: 1162
+- id: 1199
   name: 'iceberg_sql target maintenance compacts files and keeps rows'
   run: |
     sling conns exec ICEBERG_SQL "drop table if exists public.lake_maint_iceberg"
-    sling run -d -p tests/pipelines/p.139.iceberg_maintenance.yaml; rc=$?
+    sling run -d -p tests/pipelines/p.143.iceberg_maintenance.yaml; rc=$?
     sling conns exec ICEBERG_SQL "drop table if exists public.lake_maint_iceberg"
     exit $rc
   env:
@@ -5692,11 +5692,11 @@
   output_does_not_contain:
     - 'lake maintenance of'
 
-- id: 1163
+- id: 1200
   name: 'iceberg_r2 target maintenance compacts files and keeps rows'
   run: |
     sling conns exec ICEBERG_R2 "drop table if exists public.lake_maint_iceberg"
-    sling run -d -p tests/pipelines/p.139.iceberg_maintenance.yaml; rc=$?
+    sling run -d -p tests/pipelines/p.143.iceberg_maintenance.yaml; rc=$?
     sling conns exec ICEBERG_R2 "drop table if exists public.lake_maint_iceberg"
     exit $rc
   env:
@@ -5709,11 +5709,11 @@
   output_does_not_contain:
     - 'lake maintenance of'
 
-- id: 1164
+- id: 1201
   name: 'iceberg_s3 (S3 Tables) target maintenance is skipped'
   run: |
     sling conns exec ICEBERG_S3 "drop table if exists public.lake_maint_iceberg"
-    sling run -d -p tests/pipelines/p.139.iceberg_maintenance.yaml; rc=$?
+    sling run -d -p tests/pipelines/p.143.iceberg_maintenance.yaml; rc=$?
     sling conns exec ICEBERG_S3 "drop table if exists public.lake_maint_iceberg"
     exit $rc
   env:
@@ -5728,12 +5728,12 @@
 
 # DuckLake data inlining default for change-capture with maintenance compact:
 # micro-batches stay inlined until the gate flushes them. Rows and sums stay right.
-- id: 1165
+- id: 1202
   name: 'ducklake change-capture inlines micro-batches and flushes them'
   run: |
     rm -rf temp/ducklake_inline
     mkdir -p temp/ducklake_inline
-    LAKE_INLINE='{type: ducklake, catalog_conn_string: "temp/ducklake_inline/meta.sqlite", data_path: "temp/ducklake_inline/data/"}' sling run -d -p tests/pipelines/p.140.ducklake_inlining.yaml
+    LAKE_INLINE='{type: ducklake, catalog_conn_string: "temp/ducklake_inline/meta.sqlite", data_path: "temp/ducklake_inline/data/"}' sling run -d -p tests/pipelines/p.144.ducklake_inlining.yaml
   conns:
     - postgres
   output_contains:
