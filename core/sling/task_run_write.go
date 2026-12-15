@@ -295,6 +295,22 @@ func (t *TaskExecution) hintLakeMaintenance(tgtConn database.Connection, table d
 	}
 }
 
+// mergeTxChecker is a target that cannot always merge in one transaction
+type mergeTxChecker interface {
+	MergeInTx() bool
+}
+
+// mergeInTx reports whether the final write of the temp table path opens a
+// transaction. A merge by primary key into DuckDB 1.x runs without one.
+func mergeInTx(cfg *Config, tgtConn database.Connection) bool {
+	merge := len(cfg.Source.PrimaryKey()) > 0 &&
+		g.In(cfg.Mode, IncrementalMode, BackfillMode, ChangeCaptureMode)
+	if checker, ok := tgtConn.Self().(mergeTxChecker); ok && merge {
+		return checker.MergeInTx()
+	}
+	return true
+}
+
 // WriteToDb writes to a target DB
 // create temp table
 // load into temp table
@@ -617,9 +633,13 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 
 	// need to contain the final write in a transcation after data is loaded
 	txOptions = determineTxOptions(cfg, tgtConn.GetType())
-	if err := tgtConn.BeginContext(df.Context.Ctx, &txOptions); err != nil {
-		err = g.Error(err, "could not open transaction to write to final table")
-		return 0, err
+	if mergeInTx(cfg, tgtConn) {
+		if err := tgtConn.BeginContext(df.Context.Ctx, &txOptions); err != nil {
+			err = g.Error(err, "could not open transaction to write to final table")
+			return 0, err
+		}
+	} else {
+		g.Debug("merging into %s without a transaction (DuckDB 1.x)", targetTable.FullName())
 	}
 
 	defer tgtConn.Rollback() // rollback in case of error

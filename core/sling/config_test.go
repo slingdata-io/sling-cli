@@ -626,6 +626,49 @@ func TestDuckDirectLoad(t *testing.T) {
 	assert.True(t, cfg.duckDirectLoad(duckConn))
 }
 
+// TestMergeInTx checks that a merge by primary key into DuckDB 1.x runs
+// without the sidecar transaction (SLING-816).
+func TestMergeInTx(t *testing.T) {
+	t.Setenv("DUCKDB_VERSION", "")
+	dir := t.TempDir()
+	newConn := func(url string, props ...string) database.Connection {
+		conn, err := database.NewConn(url, props...)
+		assert.NoError(t, err)
+		return conn
+	}
+	conns := map[string]database.Connection{
+		"duckdb 1.x":   newConn("duckdb://"+filepath.Join(dir, "a.duckdb"), "duckdb_version=1.5.5"),
+		"duckdb 2.x":   newConn("duckdb://"+filepath.Join(dir, "b.duckdb"), "duckdb_version=2.0.1"),
+		"ducklake 1.x": newConn("ducklake://", "catalog_conn_string="+filepath.Join(dir, "m.ducklake"), "duckdb_version=1.5.5"),
+		"postgres":     newConn("postgres://u:p@localhost:5432/db"),
+	}
+
+	cases := []struct {
+		conn string
+		mode Mode
+		pk   bool
+		inTx bool
+	}{
+		{"duckdb 1.x", IncrementalMode, true, false},
+		{"duckdb 1.x", BackfillMode, true, false},
+		{"duckdb 1.x", ChangeCaptureMode, true, false},
+		{"duckdb 1.x", IncrementalMode, false, true},
+		{"duckdb 1.x", FullRefreshMode, false, true},
+		{"duckdb 2.x", IncrementalMode, true, true},
+		{"ducklake 1.x", IncrementalMode, true, true},
+		{"postgres", IncrementalMode, true, true},
+	}
+	for _, c := range cases {
+		t.Run(g.F("%s/%s/pk=%t", c.conn, c.mode, c.pk), func(t *testing.T) {
+			cfg := &Config{Mode: c.mode}
+			if c.pk {
+				cfg.Source.PrimaryKeyI = []string{"id"}
+			}
+			assert.Equal(t, c.inTx, mergeInTx(cfg, conns[c.conn]))
+		})
+	}
+}
+
 func TestNeedsRowLevelDML(t *testing.T) {
 	strategy := func(s database.MergeStrategy) *database.MergeStrategy { return &s }
 

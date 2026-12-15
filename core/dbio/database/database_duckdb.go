@@ -350,6 +350,16 @@ func (conn *DuckDbConn) sidecarTx() bool {
 	return !conn.useADBC() && !conn.isQuack() && conn.GetType() != dbio.TypeDbLanceDB
 }
 
+// MergeInTx reports whether a merge can run in one sidecar transaction.
+// DuckDB 1.x rejects the reinsert of a deleted key in the same transaction
+// when the table has a unique index that it loaded from disk.
+func (conn *DuckDbConn) MergeInTx() bool {
+	if !conn.sidecarTx() {
+		return true
+	}
+	return !strings.HasPrefix(conn.duck.ResolveVersion(conn.duck.GetProp("duckdb_version")), "1.")
+}
+
 // BeginContext opens a transaction in the sidecar session. The options are
 // ignored: DuckDB has one isolation level. When the session already has an
 // open transaction (a shared session), the statements run in it.

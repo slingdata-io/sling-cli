@@ -316,6 +316,11 @@ func (conn *DuckLakeConn) describeView(view Table) (iop.Columns, error) {
 	return iop.DuckDbDescribeColumns(data), nil
 }
 
+// MergeInTx is always true: DuckLake tables have no unique indexes.
+func (conn *DuckLakeConn) MergeInTx() bool {
+	return true
+}
+
 // TableExists uses the columns query of SubmitTemplate in an open
 // transaction, so that it sees a table that the transaction dropped or made.
 func (conn *DuckLakeConn) TableExists(table Table) (exists bool, err error) {
