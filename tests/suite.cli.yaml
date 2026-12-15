@@ -5775,3 +5775,50 @@
     - 'CDC iceberg snapshot test PASSED'
   output_does_not_contain:
     - 'already completed'
+
+# SLING-822: a new source column is added to the Iceberg table. Merge and append
+# write it, and add_new_columns: false warns and skips it.
+- id: 1205
+  name: 'iceberg_sql merge and append write a new source column'
+  run: |
+    for t in merge append; do sling conns exec ICEBERG_SQL "drop table if exists public.iceberg_newcol_$t"; done
+    sling run -d -p tests/pipelines/p.145.iceberg_new_column.yaml; rc=$?
+    for t in merge append; do sling conns exec ICEBERG_SQL "drop table if exists public.iceberg_newcol_$t"; done
+    exit $rc
+  env:
+    TARGET: ICEBERG_SQL
+  conns:
+    - postgres
+  output_contains:
+    - 'adding new column: notes'
+    - 'are not in Iceberg table'
+    - 'SUCCESS: iceberg new column'
+
+- id: 1206
+  name: 'CDC add column, MySQL to iceberg_sql'
+  group: cdc_iceberg_add_column
+  run: |
+    sling conns exec ICEBERG_SQL "drop table if exists public.cdc_addcol"
+    sling run -d -p tests/pipelines/cdc/p.47.cdc_iceberg_add_column.yaml; rc=$?
+    sling conns exec ICEBERG_SQL "drop table if exists public.cdc_addcol"
+    exit $rc
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice_col
+    STATE_SCHEMA: sling_state_cdc_ice_col
+    TARGET: ICEBERG_SQL
+    SCHEMA: public
+  output_contains:
+    - 'adding new column: notes'
+    - 'CDC iceberg add column test PASSED'
+
+- id: 1207
+  name: 'CDC add column, MySQL to DuckDB'
+  group: cdc_iceberg_add_column,duckdb
+  run: 'sling run -d -p tests/pipelines/cdc/p.47.cdc_iceberg_add_column.yaml'
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice_col_duck
+    STATE_SCHEMA: sling_state_cdc_ice_col_duck
+    TARGET: DUCKDB
+    SCHEMA: main
+  output_contains:
+    - 'CDC iceberg add column test PASSED'

@@ -7742,6 +7742,118 @@ func TestIcebergArrowWriteSchemaUsesTableTypes(t *testing.T) {
 	assert.True(t, sc.Equal(conn.icebergArrowSchema(cols)))
 }
 
+func TestIcebergMissingColumns(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+	)
+
+	cols := iop.NewColumnsFromFields("id", "NAME", "notes", "_sling_synced_at")
+	assert.Equal(t, []string{"notes", "_sling_synced_at"}, icebergMissingColumns(schema, cols).Names())
+	assert.Empty(t, icebergMissingColumns(schema, cols[:2]))
+	assert.Nil(t, icebergMissingColumns(nil, cols))
+}
+
+func TestIcebergColumnsInSchemaDropped(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+	)
+
+	kept, dropped := conn.columnsInSchema(iop.NewColumnsFromFields("id", "name", "notes"), schema)
+	assert.Equal(t, []string{"id", "name"}, kept.Names())
+	assert.Equal(t, []string{"notes"}, dropped)
+
+	// no matching column: keep all, as before
+	kept, dropped = conn.columnsInSchema(iop.NewColumnsFromFields("a", "b"), schema)
+	assert.Equal(t, []string{"a", "b"}, kept.Names())
+	assert.Nil(t, dropped)
+
+	kept, dropped = conn.columnsInSchema(iop.NewColumnsFromFields("a"), nil)
+	assert.Equal(t, []string{"a"}, kept.Names())
+	assert.Nil(t, dropped)
+}
+
+func TestIcebergAddMissingColumns(t *testing.T) {
+	conn, _ := newFakeGlueIcebergConn(t)
+	conn.SetProp("connected", "true")
+	tbl := Table{Schema: "db", Name: "addcol"}
+
+	cols := icebergGlueTestColumns()[:2]
+	require.NoError(t, conn.CreateTable(tbl.FullName(), cols, ""))
+
+	newCols := append(iop.Columns{}, cols...)
+	newCols = append(newCols, iop.Column{Name: "notes", Type: iop.StringType})
+	newCols = append(newCols, iop.Column{Name: "priority", Type: iop.IntegerType, Constraint: &iop.ColumnConstraint{Expression: "not null"}})
+
+	ok, err := conn.AddMissingColumns(tbl, newCols)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	loaded, err := conn.Catalog.LoadTable(context.Background(), icetable.Identifier{"db", "addcol"})
+	require.NoError(t, err)
+	schema := loaded.Schema()
+	require.Equal(t, 4, len(schema.Fields()))
+
+	notes, found := schema.FindFieldByName("notes")
+	require.True(t, found)
+	assert.Equal(t, iceberg.PrimitiveTypes.String, notes.Type)
+	assert.False(t, notes.Required)
+
+	priority, found := schema.FindFieldByName("priority")
+	require.True(t, found)
+	assert.Equal(t, iceberg.PrimitiveTypes.Int32, priority.Type)
+	assert.False(t, priority.Required)
+	assert.Greater(t, priority.ID, notes.ID)
+
+	idField, _ := schema.FindFieldByName("id")
+	assert.Equal(t, []int{idField.ID}, schema.IdentifierFieldIDs)
+
+	// a second call changes nothing
+	schemaID := schema.ID
+	ok, err = conn.AddMissingColumns(tbl, newCols)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	loaded, err = conn.Catalog.LoadTable(context.Background(), icetable.Identifier{"db", "addcol"})
+	require.NoError(t, err)
+	assert.Equal(t, schemaID, loaded.Schema().ID)
+}
+
+func TestIcebergMergeWritesNewColumn(t *testing.T) {
+	conn, _ := newFakeGlueIcebergConn(t)
+	conn.SetProp("connected", "true")
+	tbl := Table{Schema: "db", Name: "newcol"}
+	opts := IcebergMergeOptions{PKFields: []string{"id"}}
+
+	cols := icebergGlueTestColumns()[:2]
+	require.NoError(t, conn.CreateTable(tbl.FullName(), cols, ""))
+	_, err := conn.MergeStream(tbl.FullName(), icebergGlueTestStream(cols,
+		[]any{int64(1), "a"}, []any{int64(2), "b"}), opts)
+	require.NoError(t, err)
+
+	newCols := append(iop.Columns{}, cols...)
+	newCols = append(newCols, iop.Column{Name: "notes", Type: iop.StringType})
+	ok, err := conn.AddMissingColumns(tbl, newCols)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	_, err = conn.MergeStream(tbl.FullName(), icebergGlueTestStream(newCols,
+		[]any{int64(2), "b", "note-2"}, []any{int64(3), "c", "note-3"}), opts)
+	require.NoError(t, err)
+
+	data := icebergReadAll(t, conn, "db", "newcol")
+	require.Equal(t, []string{"id", "name", "notes"}, data.Columns.Names())
+	notes := map[int64]any{}
+	for _, row := range data.Rows {
+		notes[cast.ToInt64(row[0])] = row[2]
+	}
+	require.Len(t, notes, 3)
+	assert.Nil(t, notes[1])
+	assert.Equal(t, "note-2", notes[2])
+	assert.Equal(t, "note-3", notes[3])
+}
+
 func TestIcebergReadManifestListWithoutFormatVersion(t *testing.T) {
 	snapID := int64(100)
 	dataMf := iceberg.NewManifestFile(2, "s3://b/data.avro", 1000, 0, snapID).

@@ -2220,6 +2220,8 @@ type icebergMerge struct {
 	staged     int // batches staged in the transaction
 	eqFiles    int
 	dataFiles  int
+
+	droppedWarned map[string]struct{}
 }
 
 func (conn *IcebergConn) newIcebergMerge(tableFName string, opts IcebergMergeOptions) (*icebergMerge, error) {
@@ -2305,6 +2307,20 @@ func (m *icebergMerge) splits(ds *iop.Datastream) iter.Seq2[icebergMergeSplit, e
 	}
 }
 
+// warnDropped warns once for each stream column that the table does not have.
+func (m *icebergMerge) warnDropped(dropped []string) {
+	for _, name := range dropped {
+		if _, done := m.droppedWarned[name]; done {
+			continue
+		}
+		if m.droppedWarned == nil {
+			m.droppedWarned = map[string]struct{}{}
+		}
+		m.droppedWarned[name] = struct{}{}
+		g.Warn("column %s of the stream is not in Iceberg table %s. Sling does not write its values.", name, m.tableFName)
+	}
+}
+
 // apply stages one batch. The go engine adds one RowDelta snapshot to the
 // transaction. The DuckDB engine commits the batch at once.
 func (m *icebergMerge) apply(split icebergMergeSplit) error {
@@ -2342,7 +2358,8 @@ func (m *icebergMerge) apply(split icebergMergeSplit) error {
 
 	var dataFiles []iceberg.DataFile
 	if len(split.Upserts) > 0 {
-		upCols := conn.columnsInSchema(split.Columns, m.tbl.Schema())
+		upCols, dropped := conn.columnsInSchema(split.Columns, m.tbl.Schema())
+		m.warnDropped(dropped)
 		upArrow, err := conn.arrowWriteSchema(upCols, m.tbl.Schema())
 		if err != nil {
 			return err
@@ -2524,6 +2541,62 @@ func icebergIdentifierPaths(schema *iceberg.Schema, pkFields []string) (paths []
 	return paths, ""
 }
 
+// icebergMissingColumns returns the columns that have no field in the schema.
+func icebergMissingColumns(schema *iceberg.Schema, cols iop.Columns) (missing iop.Columns) {
+	if schema == nil {
+		return nil
+	}
+	for _, col := range cols {
+		if _, ok := schema.FindFieldByNameCaseInsensitive(col.Name); !ok {
+			missing = append(missing, col)
+		}
+	}
+	return missing
+}
+
+// MissingColumns returns the columns of cols that the Iceberg table does not have.
+func (conn *IcebergConn) MissingColumns(t Table, cols iop.Columns) (missing iop.Columns, err error) {
+	tbl, err := conn.Catalog.LoadTable(conn.Context().Ctx, table.Identifier{t.Schema, t.Name})
+	if err != nil {
+		return nil, g.Error(err, "could not load table: %s", t.FullName())
+	}
+	return icebergMissingColumns(tbl.Schema(), cols), nil
+}
+
+// AddMissingColumns adds the columns that the table does not have, as optional
+// columns, in one catalog commit. Old rows have no value for them.
+func (conn *IcebergConn) AddMissingColumns(t Table, newCols iop.Columns) (ok bool, err error) {
+	tbl, err := conn.Catalog.LoadTable(conn.Context().Ctx, table.Identifier{t.Schema, t.Name})
+	if err != nil {
+		return false, g.Error(err, "could not obtain table columns for adding %s", g.Marshal(newCols.Names()))
+	}
+
+	missing := icebergMissingColumns(tbl.Schema(), newCols)
+	if len(missing) == 0 {
+		return false, nil
+	}
+
+	tx := tbl.NewTransaction()
+	update := tx.UpdateSchema(false, false)
+	for _, col := range missing {
+		iceType := conn.iopTypeToIcebergPrimitiveType(col)
+		g.Debug("adding new column: %s", col.Name)
+		conn.LogSQL(g.F("alter table %s add column %s %s", t.FullName(), col.Name, iceType))
+		update.AddColumn([]string{col.Name}, iceType, "", false, nil)
+	}
+	if err = update.Commit(); err != nil {
+		return false, g.Error(err, "could not add columns %s to table %s", g.Marshal(missing.Names()), t.FullName())
+	}
+
+	if conn.restTransport != nil {
+		conn.restTransport.takeFailure()
+	}
+	if _, err = tx.Commit(conn.Context().Ctx); err != nil {
+		return false, conn.restError(err, "could not commit Iceberg schema change of %s", t.FullName())
+	}
+	return true, nil
+}
+
 // ensureIdentifierFields sets the identifier fields on a best-effort basis.
 // The merge needs only the PK field ids, so a failure never fails the run.
 func (conn *IcebergConn) ensureIdentifierFields(tbl *table.Table, pkFields []string) *table.Table {
@@ -2612,23 +2685,25 @@ func (conn *IcebergConn) pkArrowSchema(iceSchema *iceberg.Schema, pkFields []str
 	return arrowSc, nil
 }
 
-// columnsInSchema keeps source columns that exist on the Iceberg table.
-// Extra source fields (e.g. json_data on an upsert CSV) are dropped so
-// WriteRecords schema-compat does not fail.
-func (conn *IcebergConn) columnsInSchema(columns iop.Columns, iceSchema *iceberg.Schema) iop.Columns {
+// columnsInSchema keeps source columns that exist on the Iceberg table and
+// returns the names of the others. Extra source fields (e.g. json_data on an
+// upsert CSV) are dropped so WriteRecords schema-compat does not fail.
+func (conn *IcebergConn) columnsInSchema(columns iop.Columns, iceSchema *iceberg.Schema) (kept iop.Columns, dropped []string) {
 	if iceSchema == nil {
-		return columns
+		return columns, nil
 	}
-	out := make(iop.Columns, 0, len(columns))
+	kept = make(iop.Columns, 0, len(columns))
 	for _, col := range columns {
 		if _, ok := iceSchema.FindFieldByNameCaseInsensitive(col.Name); ok {
-			out = append(out, col)
+			kept = append(kept, col)
+		} else {
+			dropped = append(dropped, col.Name)
 		}
 	}
-	if len(out) == 0 {
-		return columns
+	if len(kept) == 0 {
+		return columns, nil
 	}
-	return out
+	return kept, dropped
 }
 
 // arrowWriteSchema builds the arrow schema to write columns into a table.

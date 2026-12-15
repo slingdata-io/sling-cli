@@ -1,0 +1,131 @@
+# CDC with new source columns after the snapshot (SLING-822).
+#   - ADD COLUMN notes in the middle of the table, and ADD COLUMN priority NOT NULL DEFAULT 0.
+#   - Then insert, update and delete rows. The target gets the new columns and their values.
+# Needs MYSQL_GTID (binlog on) and SLING_STATE=POSTGRES/<STATE_SCHEMA>.
+# Run with TARGET=ICEBERG_SQL SCHEMA=public, or TARGET=DUCKDB SCHEMA=main.
+# Drop public.cdc_addcol before and after on Iceberg with `sling conns exec`.
+
+env:
+  TARGET: ${TARGET}
+  SCHEMA: ${SCHEMA}
+  STATE_SCHEMA: ${STATE_SCHEMA}
+
+steps:
+  - id: setup
+    connection: MYSQL_GTID
+    query: |
+      DROP TABLE IF EXISTS test_db.cdc_addcol;
+      CREATE TABLE test_db.cdc_addcol (id INT PRIMARY KEY, name VARCHAR(20));
+      INSERT INTO test_db.cdc_addcol VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+  - connection: DUCKDB
+    query: DROP TABLE IF EXISTS main.cdc_addcol_check
+    if: env.TARGET != "DUCKDB"
+
+  - connection: '{env.TARGET}'
+    query: DROP TABLE IF EXISTS {env.SCHEMA}.cdc_addcol
+    if: env.TARGET == "DUCKDB"
+
+  - connection: POSTGRES
+    query: DROP TABLE IF EXISTS {env.STATE_SCHEMA}._sling_state
+
+  - id: snapshot
+    type: replication
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        change_capture_options:
+          run_max_duration: 15s
+      streams:
+        test_db.cdc_addcol:
+
+  # new columns, then changes that use them
+  - connection: MYSQL_GTID
+    query: |
+      ALTER TABLE test_db.cdc_addcol ADD COLUMN notes TEXT AFTER id;
+      ALTER TABLE test_db.cdc_addcol ADD COLUMN priority INT NOT NULL DEFAULT 0;
+      INSERT INTO test_db.cdc_addcol (id, name, notes, priority) VALUES (4, 'd', 'note-4', 4);
+      UPDATE test_db.cdc_addcol SET notes = 'note-2', priority = 5 WHERE id = 2;
+      DELETE FROM test_db.cdc_addcol WHERE id = 3;
+
+  - id: changes
+    type: replication
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        change_capture_options:
+          run_max_duration: 15s
+      streams:
+        test_db.cdc_addcol:
+
+  # read the iceberg table back through Sling: DuckDB cannot attach a SQL catalog
+  - id: readback
+    if: env.TARGET != "DUCKDB"
+    type: replication
+    replication:
+      source: '{env.TARGET}'
+      target: DUCKDB
+      defaults:
+        mode: full-refresh
+      streams:
+        '{env.SCHEMA}.cdc_addcol':
+          object: main.cdc_addcol_check
+
+  - id: actual_iceberg
+    if: env.TARGET != "DUCKDB"
+    connection: DUCKDB
+    query: |
+      select
+        count(*) as cnt,
+        count(distinct id) as ids,
+        count(*) filter (where id = 1 and notes is null) as n1,
+        count(*) filter (where id = 2 and notes = 'note-2' and priority = 5) as n2,
+        count(*) filter (where id = 3) as n3,
+        count(*) filter (where id = 4 and notes = 'note-4' and priority = 4 and name = 'd') as n4
+      from main.cdc_addcol_check
+    into: actual
+
+  - id: actual_direct
+    if: env.TARGET == "DUCKDB"
+    connection: DUCKDB
+    query: |
+      select
+        count(*) as cnt,
+        count(distinct id) as ids,
+        count(*) filter (where id = 1 and notes is null) as n1,
+        count(*) filter (where id = 2 and notes = 'note-2' and priority = 5) as n2,
+        count(*) filter (where id = 3) as n3,
+        count(*) filter (where id = 4 and notes = 'note-4' and priority = 4 and name = 'd') as n4
+      from main.cdc_addcol
+    into: actual
+
+  - type: log
+    message: 'cdc add column => {store.actual}'
+
+  - type: check
+    check: int_parse(store.actual[0].cnt) == 3 && int_parse(store.actual[0].ids) == 3 && int_parse(store.actual[0].n3) == 0
+    failure_message: 'cdc_addcol: expected rows 1, 2 and 4, got {store.actual[0]}'
+
+  - type: check
+    check: int_parse(store.actual[0].n1) == 1 && int_parse(store.actual[0].n2) == 1 && int_parse(store.actual[0].n4) == 1
+    failure_message: 'cdc_addcol: wrong values in the new columns, got {store.actual[0]}'
+
+  - type: log
+    message: 'CDC iceberg add column test PASSED'
+
+  - connection: MYSQL_GTID
+    query: DROP TABLE IF EXISTS test_db.cdc_addcol
+
+  - connection: DUCKDB
+    query: DROP TABLE IF EXISTS main.cdc_addcol_check
+    if: env.TARGET != "DUCKDB"
+
+  - connection: '{env.TARGET}'
+    query: DROP TABLE IF EXISTS {env.SCHEMA}.cdc_addcol
+    if: env.TARGET == "DUCKDB"

@@ -986,8 +986,24 @@ func (t *TaskExecution) writeToIcebergMerge(cfg *Config, df *iop.Dataflow, tgtCo
 		return 0, g.Error(err, "could not set keys for "+targetTable.FullName())
 	}
 
-	if _, err := createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
+	created, err := createTable(t, tgtConn, targetTable, sampleData, false)
+	if err != nil {
 		return 0, err
+	}
+
+	if !created {
+		if addNew := cfg.Target.Options.AddNewColumns; addNew != nil && *addNew {
+			if _, err := icebergConn.AddMissingColumns(targetTable, sampleData.Columns); err != nil {
+				return 0, g.Error(err, "could not add missing columns")
+			}
+		} else if missing, err := icebergConn.MissingColumns(targetTable, sampleData.Columns); err != nil {
+			g.Debug("could not check missing columns: %s", err.Error())
+		} else if len(missing) > 0 {
+			g.Warn(
+				"source columns %s are not in Iceberg table %s. Sling does not write them, because target_options.add_new_columns is false.",
+				strings.Join(missing.Names(), ", "), targetTable.FullName(),
+			)
+		}
 	}
 
 	df.Columns = sampleData.Columns
