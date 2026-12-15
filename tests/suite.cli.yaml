@@ -5738,7 +5738,7 @@
     - postgres
   output_contains:
     - 'lake maintenance: main.lake_inline compacted'
-    - 'flushed 3000 rows'
+    - 'flushed 7500 rows' # DuckLake 1.1 inlines 1500 rows a cycle, 5 cycles a flush
     - 'SUCCESS: ducklake inlined micro-batches flushed'
   output_does_not_contain:
     - 'lake maintenance of'

@@ -496,7 +496,14 @@ func (conn *DuckLakeConn) LakeFileCount(table Table) (int, error) {
 		if strings.Contains(name, `"`) {
 			continue
 		}
-		data, err := conn.Self().Query(conn.lakeSQL("lake_inlined_commits", table, 0, "inlined_table", name) + noDebugKey)
+		// DuckLake 1.1 adds the _ducklake_ prefix to the snapshot columns of inlined data
+		var data iop.Dataset
+		for _, prefix := range []string{"_ducklake_", ""} {
+			data, err = conn.Self().Query(conn.lakeSQL("lake_inlined_commits", table, 0, "inlined_table", name, "col_prefix", prefix) + noDebugKey)
+			if err == nil {
+				break
+			}
+		}
 		if err != nil {
 			g.Debug("could not count inlined data of %s: %s", table.FullName(), err)
 			continue

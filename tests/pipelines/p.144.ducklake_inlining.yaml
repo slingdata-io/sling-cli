@@ -75,10 +75,11 @@ steps:
             (select count(*) from {env.TABLE}) as cnt
         into: cycle_files
 
-      # cycle 1 inlines its rows: only the delete file of the batch lands on disk
+      # cycle 1 inlines its rows: at most the delete file of the batch lands on disk
+      # (DuckLake 1.0 writes it, DuckLake 1.1 inlines the deletes too)
       - type: check
         if: int_parse(loop.value) == 1
-        check: int_parse(store.cycle_files[0].parquet) == int_parse(store.base_disk[0].files) + 1
+        check: int_parse(store.cycle_files[0].parquet) <= int_parse(store.base_disk[0].files) + 1
         message: "cycle 1 wrote data files: {store.base_disk[0].files} -> {store.cycle_files[0].parquet}"
 
       - type: log
