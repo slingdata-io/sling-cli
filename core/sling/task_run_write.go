@@ -647,7 +647,7 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 	setStage("5 - prepare-final")
 
 	// Prepare final table operations
-	if err = prepareFinal(t, cfg, tgtConn, targetTable, df); err != nil {
+	if err = prepareFinal(t, cfg, tgtConn, targetTable, df, false); err != nil {
 		err = g.Error(err, "error preparing final table")
 		return 0, err
 	}
@@ -785,8 +785,9 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 	duckTx := cfg.duckSidecarTarget(tgtConn)
 
 	// Create final table
+	createdNow := false
 	if !duckTx {
-		if _, err := createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
+		if createdNow, err = createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
 			return 0, err
 		}
 	}
@@ -804,7 +805,7 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 	defer tgtConn.Rollback()
 
 	// Prepare final table operations & handlers
-	if err = prepareFinal(t, cfg, tgtConn, targetTable, df); err != nil {
+	if err = prepareFinal(t, cfg, tgtConn, targetTable, df, createdNow); err != nil {
 		err = g.Error(err, "error preparing final table")
 		return 0, err
 	}
@@ -1367,11 +1368,13 @@ func prepareFinal(
 	tgtConn database.Connection,
 	targetTable database.Table,
 	df *iop.Dataflow,
+	createdNow bool,
 ) error {
 
 	// Handle Full Refresh Mode: Drop the target table if it exists
 	// Don't drop if full refreshing with range, will already have been dropped
-	if cfg.Mode == FullRefreshMode && !t.Config.IsFullRefreshWithChunking() {
+	// Don't drop a table that this run just made (a drop can be denied)
+	if cfg.Mode == FullRefreshMode && !createdNow && !t.Config.IsFullRefreshWithChunking() {
 		if err := tgtConn.DropTable(targetTable.FullName()); err != nil {
 			return g.Error(err, "could not drop table "+targetTable.FullName())
 		}

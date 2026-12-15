@@ -5742,3 +5742,36 @@
     - 'SUCCESS: ducklake inlined micro-batches flushed'
   output_does_not_contain:
     - 'lake maintenance of'
+
+# CDC initial snapshot: a failed first chunk runs again on the next run, a failed snapshot
+# does not stop the other streams of the group, and an empty source table loads.
+- id: 1203
+  name: 'CDC snapshot resume and empty table, MySQL to iceberg_sql'
+  group: cdc_iceberg_snapshot
+  run: |
+    for t in one multi str empty; do sling conns exec ICEBERG_SQL "drop table if exists public.cdc_snap_$t"; done
+    sling run -d -p tests/pipelines/cdc/p.46.cdc_iceberg_snapshot.yaml; rc=$?
+    for t in one multi str empty; do sling conns exec ICEBERG_SQL "drop table if exists public.cdc_snap_$t"; done
+    exit $rc
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice
+    TARGET: ICEBERG_SQL
+    SCHEMA: public
+  output_contains:
+    - 'CDC iceberg snapshot test PASSED'
+  output_does_not_contain:
+    - 'already completed'
+    - 'no current snapshot found'
+
+- id: 1204
+  name: 'CDC snapshot resume and empty table, MySQL to DuckDB'
+  group: cdc_iceberg_snapshot,duckdb
+  run: 'sling run -d -p tests/pipelines/cdc/p.46.cdc_iceberg_snapshot.yaml'
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice_duck
+    TARGET: DUCKDB
+    SCHEMA: main
+  output_contains:
+    - 'CDC iceberg snapshot test PASSED'
+  output_does_not_contain:
+    - 'already completed'

@@ -39,6 +39,7 @@ hooks:
         select count(*) as cnt, count(distinct id) as did,
                count(*) filter (where id = 1) as id1,
                count(*) filter (where id = 6) as id6,
+               count(*) filter (where id = 4) as id4,
                count(*) filter (where id = 3 and name = 'Carol Again') as id3,
                count(*) filter (where id = 2 and name = 'Bob Updated') as id2
         from iceberg_catalog.public.iceberg_fr_cdc
@@ -59,6 +60,10 @@ hooks:
       check: int_parse(store.counts[0].id3) == 1 && int_parse(store.counts[0].id2) == 1
       message: 'id=3 should be deleted then inserted once and id=2 should be updated, got {store.counts[0]}'
 
+    - type: check
+      check: int_parse(store.counts[0].id4) == 1
+      message: 'id=4 was in the seed and is replayed as an insert, it must stay one row, got {store.counts[0]}'
+
 streams:
   seed:
     sql: select id, name, amount, updated_at from public.iceberg_fr_cdc_src
@@ -74,6 +79,7 @@ streams:
         UNION ALL SELECT 3, 'Carol', 300, now(), 'D', 4
         UNION ALL SELECT 3, 'Carol Again', 300, now(), 'I', 5
         UNION ALL SELECT 6, 'Frank', 600, now(), 'I', 6
+        UNION ALL SELECT 4, 'Dave', 400, now(), 'I', 7
       ) e
       where {incremental_where_cond}
     object: public.iceberg_fr_cdc

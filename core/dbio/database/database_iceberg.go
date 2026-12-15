@@ -777,14 +777,15 @@ func (conn *IcebergConn) GetDataFiles(t Table) (dataFiles []iceberg.DataFile, er
 		return nil, g.Error(err, "could not load existing table: %s", t.FullName())
 	}
 
+	// no snapshot means no data files
+	currSnapshot := tbl.CurrentSnapshot()
+	if currSnapshot == nil {
+		return nil, nil
+	}
+
 	fs, err := tbl.FS(conn.Context().Ctx)
 	if err != nil {
 		return nil, g.Error(err, "could not load table FS => %s", t.FullName())
-	}
-
-	currSnapshot := tbl.CurrentSnapshot()
-	if currSnapshot == nil {
-		return nil, g.Error("no current snapshot found")
 	}
 
 	// Check each data file's statistics
@@ -1230,7 +1231,8 @@ func (conn *IcebergConn) formatVersion() (int, error) {
 	return 0, g.Error("format_version must be 2 or 3, got %q", value)
 }
 
-// GetCount returns -1 to skip validation
+// GetCount returns the sum of the data-file row counts of the current snapshot.
+// It returns 0 when the table has no snapshot. Deletes are not subtracted.
 func (conn *IcebergConn) GetCount(tableFName string) (count int64, err error) {
 
 	t, err := ParseTableName(tableFName, conn.Type)

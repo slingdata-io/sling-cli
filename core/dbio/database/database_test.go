@@ -43,6 +43,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
+	icecatalog "github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
 	iceio "github.com/apache/iceberg-go/io"
 	icetable "github.com/apache/iceberg-go/table"
@@ -7471,4 +7472,42 @@ func TestIcebergMaintenanceExpiryKeepsRefs(t *testing.T) {
 
 	// the age is set on the copy only: the original table keeps its properties
 	assert.Empty(t, tbl.Properties()[icetable.MaxSnapshotAgeMsKey])
+}
+
+// icebergStubCatalog serves one loaded table; the other methods are not used.
+type icebergStubCatalog struct {
+	icecatalog.Catalog
+	tbl *icetable.Table
+}
+
+func (c *icebergStubCatalog) LoadTable(context.Context, icetable.Identifier) (*icetable.Table, error) {
+	return c.tbl, nil
+}
+
+func TestIcebergEmptyTableNoSnapshot(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	meta, err := icetable.NewMetadata(schema, iceberg.UnpartitionedSpec, icetable.UnsortedSortOrder,
+		"file:///tmp/sling-empty-test", iceberg.Properties{icetable.PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	fsF := func(ctx context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	tbl := icetable.New(icetable.Identifier{"main", "orders"}, meta, "file:///tmp/sling-empty-test/metadata/v1.json", fsF, nil)
+	require.Nil(t, tbl.CurrentSnapshot())
+
+	conn := newTestIcebergConn(t)
+	conn.Catalog = &icebergStubCatalog{tbl: tbl}
+	conn.SetProp("connected", "true")
+	table := Table{Schema: "main", Name: "orders"}
+
+	files, err := conn.GetDataFiles(table)
+	require.NoError(t, err)
+	assert.Empty(t, files)
+
+	count, err := conn.GetCount(table.FullName())
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), count)
+
+	value, _, err := conn.GetMaxValue(table, "id")
+	require.NoError(t, err)
+	assert.Nil(t, value)
 }
