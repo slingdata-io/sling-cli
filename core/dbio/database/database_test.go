@@ -54,6 +54,7 @@ import (
 	zerobus "github.com/databricks/zerobus-sdk/go"
 	"github.com/dustin/go-humanize"
 	"github.com/flarco/g"
+	"github.com/linkedin/goavro/v2"
 	"github.com/rs/zerolog"
 	"github.com/samber/lo"
 	go_ora "github.com/sijms/go-ora/v2"
@@ -7510,4 +7511,268 @@ func TestIcebergEmptyTableNoSnapshot(t *testing.T) {
 	value, _, err := conn.GetMaxValue(table, "id")
 	require.NoError(t, err)
 	assert.Nil(t, value)
+}
+
+// fakeGlueServer answers the AWS Glue JSON 1.1 API from memory.
+type fakeGlueServer struct {
+	mu      sync.Mutex
+	dbs     map[string]map[string]any
+	tables  map[string]map[string]any // "db.name" -> table input
+	version int
+}
+
+func (f *fakeGlueServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	op := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), "AWSGlue.")
+	body, _ := io.ReadAll(r.Body)
+	in := map[string]any{}
+	_ = json.Unmarshal(body, &in)
+
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	fail := func(errType string) {
+		w.Header().Set("X-Amzn-ErrorType", errType)
+		w.WriteHeader(http.StatusBadRequest)
+		reply(map[string]any{"__type": errType, "Message": errType})
+	}
+	key := func(db, name any) string { return cast.ToString(db) + "." + cast.ToString(name) }
+
+	switch op {
+	case "GetDatabase":
+		db, ok := f.dbs[cast.ToString(in["Name"])]
+		if !ok {
+			fail("EntityNotFoundException")
+			return
+		}
+		reply(map[string]any{"Database": db})
+	case "CreateDatabase":
+		input, _ := in["DatabaseInput"].(map[string]any)
+		f.dbs[cast.ToString(input["Name"])] = input
+		reply(map[string]any{})
+	case "CreateTable", "UpdateTable":
+		input, _ := in["TableInput"].(map[string]any)
+		f.version++
+		input["DatabaseName"] = in["DatabaseName"]
+		input["VersionId"] = strconv.Itoa(f.version)
+		input["CreateTime"] = float64(time.Now().Unix())
+		f.tables[key(in["DatabaseName"], input["Name"])] = input
+		reply(map[string]any{})
+	case "GetTable":
+		tbl, ok := f.tables[key(in["DatabaseName"], in["Name"])]
+		if !ok {
+			fail("EntityNotFoundException")
+			return
+		}
+		reply(map[string]any{"Table": tbl})
+	case "GetTables":
+		list := []any{}
+		for k, tbl := range f.tables {
+			if strings.HasPrefix(k, cast.ToString(in["DatabaseName"])+".") {
+				list = append(list, tbl)
+			}
+		}
+		reply(map[string]any{"TableList": list})
+	case "DeleteTable":
+		delete(f.tables, key(in["DatabaseName"], in["Name"]))
+		reply(map[string]any{})
+	default:
+		fail("InvalidInputException")
+	}
+}
+
+func (f *fakeGlueServer) setTableParam(db, name, key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	params, _ := f.tables[db+"."+name]["Parameters"].(map[string]any)
+	params[key] = value
+}
+
+func (f *fakeGlueServer) tableParam(db, name, key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	params, _ := f.tables[db+"."+name]["Parameters"].(map[string]any)
+	return cast.ToString(params[key])
+}
+
+// newFakeGlueIcebergConn connects an Iceberg Glue connection to a fake Glue server.
+func newFakeGlueIcebergConn(t *testing.T) (*IcebergConn, *fakeGlueServer) {
+	t.Helper()
+	fake := &fakeGlueServer{dbs: map[string]map[string]any{}, tables: map[string]map[string]any{}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ENDPOINT_URL_GLUE", srv.URL)
+
+	c, err := NewConn("iceberg://",
+		"catalog_type=glue",
+		"glue_warehouse=file://"+t.TempDir(),
+		"s3_region=us-east-1",
+		"s3_access_key_id=key",
+		"s3_secret_access_key=secret",
+	)
+	require.NoError(t, err)
+	require.NoError(t, c.Connect())
+	t.Cleanup(func() { c.Close() })
+	return c.(*IcebergConn), fake
+}
+
+func icebergGlueTestColumns() iop.Columns {
+	cols := iop.NewColumnsFromFields("id", "name", "amount")
+	cols[0].Type = iop.BigIntType
+	cols[0].SetMetadata(iop.ColMetaIsPrimaryKey.String(), "true")
+	cols[1].Type = iop.StringType
+	cols[2].Type = iop.DecimalType
+	cols[2].DbPrecision, cols[2].DbScale = 24, 6
+	return cols
+}
+
+func icebergGlueTestStream(cols iop.Columns, rows ...[]any) *iop.Datastream {
+	data := iop.NewDataset(cols)
+	data.Rows = rows
+	return data.Stream()
+}
+
+func icebergReadAll(t *testing.T, conn *IcebergConn, schema, name string) iop.Dataset {
+	t.Helper()
+	ds, err := conn.StreamRowsContext(context.Background(), "select * from "+schema+"."+name,
+		map[string]any{"table_schema": schema, "table_name": name})
+	require.NoError(t, err)
+	data, err := ds.Collect(0)
+	require.NoError(t, err)
+	return data
+}
+
+func TestIcebergGlueLowercaseTableType(t *testing.T) {
+	conn, fake := newFakeGlueIcebergConn(t)
+	cols := icebergGlueTestColumns()
+
+	require.NoError(t, conn.CreateTable("db.t", cols, ""))
+	_, err := conn.BulkImportStream("db.t", icebergGlueTestStream(cols,
+		[]any{int64(1), "a", "1.5"}, []any{int64(2), "b", "2.5"}, []any{int64(3), "c", "3.5"}))
+	require.NoError(t, err)
+	assert.Equal(t, "ICEBERG", fake.tableParam("db", "t", "table_type"))
+
+	// DuckDB writes the marker in lowercase
+	fake.setTableParam("db", "t", "table_type", "iceberg")
+
+	exists, err := conn.TableExists(Table{Schema: "db", Name: "t"})
+	require.NoError(t, err)
+	assert.True(t, exists)
+
+	got, err := conn.GetColumns("db.t")
+	require.NoError(t, err)
+	assert.Len(t, got, 3)
+
+	_, err = conn.MergeStream("db.t", icebergGlueTestStream(cols,
+		[]any{int64(2), "b2", "20.5"}, []any{int64(4), "d", "4.5"}),
+		IcebergMergeOptions{PKFields: []string{"id"}})
+	require.NoError(t, err)
+	assert.Equal(t, "ICEBERG", fake.tableParam("db", "t", "table_type"))
+
+	data := icebergReadAll(t, conn, "db", "t")
+	names := map[int64]string{}
+	for _, row := range data.Rows {
+		names[cast.ToInt64(row[0])] = cast.ToString(row[1])
+	}
+	assert.Equal(t, map[int64]string{1: "a", 2: "b2", 3: "c", 4: "d"}, names)
+}
+
+func TestIcebergBulkImportDecimalWider(t *testing.T) {
+	conn, _ := newFakeGlueIcebergConn(t)
+
+	// the table column is wider (24,6) than the stream column (4,2)
+	cols := iop.NewColumnsFromFields("id", "amount")
+	cols[0].Type = iop.BigIntType
+	cols[1].Type = iop.DecimalType
+	cols[1].DbPrecision, cols[1].DbScale = 24, 6
+	require.NoError(t, conn.CreateTable("db.d", cols, ""))
+
+	streamCols := iop.NewColumnsFromFields("id", "amount")
+	streamCols[0].Type = iop.BigIntType
+	streamCols[1].Type = iop.DecimalType
+	streamCols[1].DbPrecision, streamCols[1].DbScale = 4, 2
+	_, err := conn.BulkImportStream("db.d", icebergGlueTestStream(streamCols,
+		[]any{int64(1), "3.5"}, []any{int64(2), "20.25"}))
+	require.NoError(t, err)
+
+	data := icebergReadAll(t, conn, "db", "d")
+	require.Len(t, data.Rows, 2)
+}
+
+func TestIcebergArrowWriteSchemaUsesTableTypes(t *testing.T) {
+	conn := newTestIcebergConn(t)
+
+	cols := iop.NewColumnsFromFields("amount", "id", "extra")
+	cols[0].Type = iop.DecimalType
+	cols[0].DbPrecision, cols[0].DbScale = 3, 1
+	cols[1].Type = iop.BigIntType
+	cols[1].SetMetadata(iop.ColMetaIsPrimaryKey.String(), "true")
+	cols[2].Type = iop.StringType
+
+	iceSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "amount", Type: iceberg.DecimalTypeOf(24, 6)},
+	)
+
+	sc, err := conn.arrowWriteSchema(cols, iceSchema)
+	require.NoError(t, err)
+	require.Equal(t, 3, sc.NumFields())
+
+	fieldID := func(f arrow.Field) string {
+		v, _ := f.Metadata.GetValue(icetable.ArrowParquetFieldIDKey)
+		return v
+	}
+	assert.Equal(t, "amount", sc.Field(0).Name)
+	assert.True(t, arrow.TypeEqual(&arrow.Decimal128Type{Precision: 24, Scale: 6}, sc.Field(0).Type))
+	assert.Equal(t, "2", fieldID(sc.Field(0)))
+
+	assert.Equal(t, "id", sc.Field(1).Name)
+	assert.Equal(t, arrow.INT64, sc.Field(1).Type.ID())
+	assert.False(t, sc.Field(1).Nullable)
+	assert.Equal(t, "1", fieldID(sc.Field(1)))
+
+	assert.Equal(t, "extra", sc.Field(2).Name)
+	assert.Equal(t, conn.icebergArrowSchema(cols).Field(2).Type, sc.Field(2).Type)
+	assert.Empty(t, fieldID(sc.Field(2)))
+
+	// no table schema: the stream schema
+	sc, err = conn.arrowWriteSchema(cols, nil)
+	require.NoError(t, err)
+	assert.True(t, sc.Equal(conn.icebergArrowSchema(cols)))
+}
+
+func TestIcebergReadManifestListWithoutFormatVersion(t *testing.T) {
+	snapID := int64(100)
+	dataMf := iceberg.NewManifestFile(2, "s3://b/data.avro", 1000, 0, snapID).
+		SequenceNum(1, 1).Content(iceberg.ManifestContentData).AddedFiles(1).AddedRows(3).Build()
+	delMf := iceberg.NewManifestFile(2, "s3://b/delete.avro", 500, 0, snapID).
+		SequenceNum(2, 2).Content(iceberg.ManifestContentDeletes).AddedFiles(1).AddedRows(1).Build()
+
+	var v2 bytes.Buffer
+	seq := int64(2)
+	require.NoError(t, iceberg.WriteManifestList(2, &v2, snapID, nil, &seq, 0, []iceberg.ManifestFile{dataMf, delMf}))
+
+	// copy the file without the format-version key: the DuckDB form
+	rd, err := goavro.NewOCFReader(bytes.NewReader(v2.Bytes()))
+	require.NoError(t, err)
+	var records []any
+	for rd.Scan() {
+		rec, err := rd.Read()
+		require.NoError(t, err)
+		records = append(records, rec)
+	}
+	require.NoError(t, rd.Err())
+
+	var duck bytes.Buffer
+	wr, err := goavro.NewOCFWriter(goavro.OCFConfig{W: &duck, Schema: rd.Codec().Schema()})
+	require.NoError(t, err)
+	require.NoError(t, wr.Append(records))
+
+	got, err := iceberg.ReadManifestList(bytes.NewReader(duck.Bytes()))
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, iceberg.ManifestContentData, got[0].ManifestContent())
+	assert.Equal(t, iceberg.ManifestContentDeletes, got[1].ManifestContent())
+	assert.Equal(t, int64(2), got[1].SequenceNum())
 }

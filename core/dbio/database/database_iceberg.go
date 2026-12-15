@@ -455,7 +455,10 @@ func (conn *IcebergConn) connectGlue() error {
 
 	// Create Glue catalog with AWS config
 	opts := []glue.Option{glue.WithAwsConfig(awsCfg), glue.WithAwsProperties(props)}
-	cat := glue.NewCatalog(opts...)
+	cat, err := glue.NewCatalog(opts...)
+	if err != nil {
+		return g.Error(err, "could not create Glue catalog")
+	}
 	conn.Catalog = cat
 
 	// Set AWS config in connection context for table operations
@@ -1455,7 +1458,10 @@ func (conn *IcebergConn) BulkImportStream(tableFName string, ds *iop.Datastream)
 	// Process batches from the datastream
 	for batch := range ds.BatchChan {
 		// Create Arrow schema from batch columns (in case they changed)
-		arrowSchema := conn.icebergArrowSchema(batch.Columns)
+		arrowSchema, err := conn.arrowWriteSchema(batch.Columns, tbl.Schema())
+		if err != nil {
+			return count, err
+		}
 
 		// Create memory allocator
 		alloc := memory.NewGoAllocator()
@@ -2337,7 +2343,10 @@ func (m *icebergMerge) apply(split icebergMergeSplit) error {
 	var dataFiles []iceberg.DataFile
 	if len(split.Upserts) > 0 {
 		upCols := conn.columnsInSchema(split.Columns, m.tbl.Schema())
-		upArrow := conn.annotateArrowFieldIDs(conn.icebergArrowSchema(upCols), m.tbl.Schema())
+		upArrow, err := conn.arrowWriteSchema(upCols, m.tbl.Schema())
+		if err != nil {
+			return err
+		}
 		upRecords, err := conn.rowsToArrowRecords(split.Columns, split.Upserts, upArrow)
 		if err != nil {
 			return g.Error(err, "could not build upsert records")
@@ -2620,6 +2629,33 @@ func (conn *IcebergConn) columnsInSchema(columns iop.Columns, iceSchema *iceberg
 		return columns
 	}
 	return out
+}
+
+// arrowWriteSchema builds the arrow schema to write columns into a table.
+// A column on the table takes its type, nullability and field ID from the
+// table, because iceberg-go checks the arrow schema against the table schema.
+// Other columns keep the stream type.
+func (conn *IcebergConn) arrowWriteSchema(columns iop.Columns, iceSchema *iceberg.Schema) (*arrow.Schema, error) {
+	streamSchema := conn.icebergArrowSchema(columns)
+	if iceSchema == nil {
+		return streamSchema, nil
+	}
+
+	fields := streamSchema.Fields()
+	for i, col := range columns {
+		iceField, ok := iceSchema.FindFieldByNameCaseInsensitive(col.Name)
+		if !ok {
+			continue
+		}
+		oneField := iceberg.NewSchema(0, iceField)
+		arrowSc, err := table.SchemaToArrowSchema(oneField, nil, true, false)
+		if err != nil {
+			return nil, g.Error(err, "could not convert column %s to Arrow", col.Name)
+		}
+		fields[i] = arrowSc.Field(0)
+	}
+
+	return conn.annotateArrowFieldIDs(arrow.NewSchema(fields, nil), iceSchema), nil
 }
 
 func (conn *IcebergConn) annotateArrowFieldIDs(arrowSchema *arrow.Schema, iceSchema *iceberg.Schema) *arrow.Schema {

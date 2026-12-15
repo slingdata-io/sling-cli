@@ -2530,7 +2530,7 @@ func TestDuckDbArrowsSchema(t *testing.T) {
 		{"c_uuid", "UUID", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "utf8", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"},
 		{"c_blob", "BLOB", `'\xAA\xBB'::blob`, "binary", "qrs="},
 		{"c_date", "DATE", "'1969-07-20'", "date32", "1969-07-20"},
-		{"c_ts", "TIMESTAMP", "'2026-09-25 10:11:12.123456'", "timestamp[us]", "2026-09-25T10:11:12.123456Z"},
+		{"c_ts", "TIMESTAMP", "'2026-09-25 10:11:12.123456'", "timestamp[us]", "2026-09-25T10:11:12.123456"},
 		{"c_tstz", "TIMESTAMPTZ", "'2026-09-25 10:11:12.5+02:00'", "timestamp[us, tz=UTC]", "2026-09-25T08:11:12.5Z"},
 		{"c_time", "TIME", "'23:59:59.123456'", "time64[us]", "23:59:59.123456"},
 		{"c_interval", "INTERVAL", "interval '1 month 2 days 03:04:05'", "utf8", "1 month 2 days 03:04:05"},
