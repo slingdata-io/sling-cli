@@ -726,8 +726,17 @@ func (a *AuthenticatorOAuth2) LoadToken() (*oauth2.Token, error) {
 	// set default expiry, token renew needs it
 	tok := &oauth2.Token{Expiry: time.Now().Add(-1 * time.Hour)}
 
+	// the platform writes expiry as Unix seconds, oauth2.Token reads RFC 3339
+	secrets := make(map[string]any, len(a.conn.State.Secrets))
+	for k, v := range a.conn.State.Secrets {
+		secrets[k] = v
+	}
+	if sec, err := cast.ToInt64E(secrets["expiry"]); err == nil && sec > 0 {
+		secrets["expiry"] = time.Unix(sec, 0)
+	}
+
 	// attempt to load from secrets first, then from file
-	err := g.Unmarshal(g.Marshal(a.conn.State.Secrets), tok)
+	err := g.Unmarshal(g.Marshal(secrets), tok)
 	if err == nil && tok.AccessToken != "" {
 		return tok, nil
 	}
