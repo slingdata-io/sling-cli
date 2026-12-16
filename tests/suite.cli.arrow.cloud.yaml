@@ -18,6 +18,7 @@
   name: 'arrow lane: staged Parquet on Databricks'
   group: arrow
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'DATABRICKS'
     SCHEMA: 'public'
@@ -35,6 +36,7 @@
   name: 'arrow lane: staged Parquet on Redshift'
   group: arrow
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'REDSHIFT'
     SCHEMA: 'public'
@@ -52,6 +54,7 @@
   name: 'arrow lane declines: Snowflake NUMBER scale 0 source'
   group: arrow
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'SNOWFLAKE'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'

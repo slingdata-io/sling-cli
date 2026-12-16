@@ -3712,6 +3712,8 @@
 
 - id: 833
   name: 'insert_concurrency: postgres → clickhouse native, ADBC row path and arrow lane'
+  env:
+    SLING_ARROW_LANE: 'true'
   # Needs a ClickHouse with system.columns.numeric_precision (CLICKHOUSE_MINI).
   # The pipeline exits 1 by design: its failure cases end in a failed task.
   run: |
