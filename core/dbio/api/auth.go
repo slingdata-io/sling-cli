@@ -448,11 +448,12 @@ func (a *AuthenticatorOAuth2) Authenticate(ctx context.Context, state *APIStateA
 	}()
 
 	// load refresh token if found
+	var refreshErr error
 	storedTok, err := a.LoadToken()
 	if err == nil {
 		ts := oauth2.ReuseTokenSource(storedTok, conf.TokenSource(ctx, storedTok))
-		newTok, err := ts.Token()
-		if err == nil {
+		newTok, tokErr := ts.Token()
+		if tokErr == nil {
 			state.Token = newTok.AccessToken
 			state.Headers = map[string]string{"Authorization": g.F("Bearer %s", newTok.AccessToken)}
 			if newTok.RefreshToken != storedTok.RefreshToken {
@@ -461,12 +462,16 @@ func (a *AuthenticatorOAuth2) Authenticate(ctx context.Context, state *APIStateA
 			g.Debug("Used refreshed token from storage")
 			return nil
 		}
-		g.Warn("Stored refresh token invalid, falling back to authentication")
+		refreshErr = tokErr
+		g.Warn("Stored refresh token invalid, falling back to authentication: %s", refreshErr)
 	}
 
 	// if agent/runner mode and not client_credentials, use frontend to auth.
 	// client_credentials doesn't need browser
 	if env.IsRunnerMode && a.Flow != OAuthFlowClientCredentials {
+		if storedTok != nil && refreshErr != nil {
+			return g.Error(refreshErr, "Stored refresh token is invalid. Need to re-authenticate. Please use the 'Connections' panel in the Platform UI.")
+		}
 		if storedTok != nil {
 			return g.Error("Stored refresh token is invalid. Need to re-authenticate. Please use the 'Connections' panel in the Platform UI.")
 		}

@@ -641,3 +641,30 @@ func CleanConnData(data map[string]any, line string) string {
 	}
 	return line
 }
+
+// OAuthApps holds the OAuth app secrets, keyed by connector name.
+type OAuthApps map[string]map[string]any
+
+// For returns the app of a spec name. It tries the exact name (no case), then
+// the name without a "-dev" suffix. A URL spec has no app.
+func (a OAuthApps) For(spec string) (app map[string]any, ok bool) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || strings.Contains(spec, "/") {
+		return nil, false
+	}
+	find := func(name string) (map[string]any, bool) {
+		for key, app := range a {
+			if strings.EqualFold(key, name) {
+				return app, true
+			}
+		}
+		return nil, false
+	}
+	if app, ok = find(spec); ok {
+		return app, true
+	}
+	if base, found := strings.CutSuffix(strings.ToLower(spec), "-dev"); found && base != "" {
+		return find(base)
+	}
+	return nil, false
+}

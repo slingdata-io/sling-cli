@@ -1204,6 +1204,99 @@ connections:
 	_ = loc
 }
 
+func TestEnvFileEditorGetSkipsEnvKeys(t *testing.T) {
+	path := editTestPath(t, []byte(`connections:
+  PG_PROD:
+    type: postgres
+    password: ${PG_PROD_PASSWORD}
+env:
+  PG_PROD_PASSWORD: secret
+`))
+	e, err := LoadEnvEditor(path)
+	require.NoError(t, err)
+	_, loc, found := e.Get("PG_PROD")
+	require.True(t, found)
+	assert.Empty(t, loc.Missing)
+}
+
+func TestEnvFileEditorEnv(t *testing.T) {
+	path := editTestPath(t, []byte(`connections:
+  PG_PROD:
+    type: postgres
+env:
+  A: one
+  B: ${A}
+`))
+	e, err := LoadEnvEditor(path)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"A": "one", "B": "${A}"}, e.Env())
+
+	path = editTestPath(t, []byte("variables:\n  V: legacy\n"))
+	e, err = LoadEnvEditor(path)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"V": "legacy"}, e.Env())
+}
+
+func TestLookupConnectionSkipsEnvBlockRefs(t *testing.T) {
+	body := `connections:
+  PG:
+    type: postgres
+    host: ${A}
+    user: ${B}
+    password: ${C}
+    database: ${E}
+    port: ${F}
+env:
+  A: plain
+  C: ${D}
+  E: ""
+variables:
+  F: legacy
+`
+	loc, err := LookupConnectionBody(body, "PG", "env.yaml")
+	require.NoError(t, err)
+	got := map[string]int{}
+	for _, m := range loc.Missing {
+		got[m.Var] = m.Line
+	}
+	assert.Equal(t, map[string]int{"B": 5, "C": 6, "E": 7, "F": 8}, got)
+
+	// no env block: the legacy variables block counts
+	body = `connections:
+  PG:
+    type: postgres
+    port: ${F}
+variables:
+  F: legacy
+`
+	loc, err = LookupConnectionBody(body, "PG", "env.yaml")
+	require.NoError(t, err)
+	assert.Empty(t, loc.Missing)
+}
+
+func TestOAuthAppsFor(t *testing.T) {
+	apps := OAuthApps{
+		"gmail":       {"client_id": "g"},
+		"hubspot":     {"client_id": "h"},
+		"hubspot-dev": {"client_id": "hd"},
+	}
+	for spec, want := range map[string]string{
+		"gmail":       "g",
+		"GMAIL":       "g",
+		"gmail-dev":   "g",
+		"hubspot-dev": "hd",
+		"hubspot":     "h",
+	} {
+		app, ok := apps.For(spec)
+		require.True(t, ok, spec)
+		assert.Equal(t, want, app["client_id"], spec)
+	}
+	for _, spec := range []string{"", "stripe-dev", "https://example.com/gmail.yaml"} {
+		_, ok := apps.For(spec)
+		assert.False(t, ok, spec)
+	}
+}
+
 func TestWriteRefusesInvalidEnvFile(t *testing.T) {
 	cases := map[string]string{
 		"tab":        "connections:\n  PG1:\n\t host: h\n    type: postgres\n",

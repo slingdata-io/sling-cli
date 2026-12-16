@@ -854,3 +854,29 @@ shop:
 		t.Error("failed dbt outputs should have a load error")
 	}
 }
+
+func TestInjectOAuthSecretsDevSpec(t *testing.T) {
+	prev := env.GetOAuthMap
+	env.GetOAuthMap = func() map[string]map[string]any {
+		return map[string]map[string]any{"gmail": {"client_id": "x"}}
+	}
+	defer func() { env.GetOAuthMap = prev }()
+
+	newEntry := func(secrets map[string]any) ConnEntries {
+		conn, err := NewConnectionFromMap(g.M("name", "GM", "type", "api", "data", g.M("type", "api", "spec", "gmail-dev", "secrets", secrets)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ConnEntries{{Name: "GM", Connection: conn}}
+	}
+
+	out := injectOAuthSecrets(newEntry(map[string]any{}))
+	if got := cast.ToStringMap(out[0].Connection.Data["secrets"])["client_id"]; got != "x" {
+		t.Errorf("client_id = %v, want x", got)
+	}
+
+	out = injectOAuthSecrets(newEntry(map[string]any{"client_id": "own"}))
+	if got := cast.ToStringMap(out[0].Connection.Data["secrets"])["client_id"]; got != "own" {
+		t.Errorf("client_id = %v, want own", got)
+	}
+}

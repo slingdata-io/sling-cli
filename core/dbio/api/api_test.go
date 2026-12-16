@@ -27,6 +27,7 @@ import (
 
 	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
+	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -439,6 +440,50 @@ func TestOAuth2StoredTokenExpiry(t *testing.T) {
 			assert.Equal(t, "token-abc", ac.State.Auth.Token)
 		})
 	}
+}
+
+// The runner error names the provider cause, for example invalid_client.
+func TestOAuth2RefreshErrorCause(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":"invalid_client"}`))
+	}))
+	defer srv.Close()
+
+	prev := env.IsRunnerMode
+	env.IsRunnerMode = true
+	defer func() { env.IsRunnerMode = prev }()
+
+	ac := &APIConnection{
+		Context: g.NewContext(context.Background()),
+		State: &APIState{
+			Env:   make(map[string]string),
+			State: make(map[string]any),
+			Secrets: map[string]any{
+				"access_token":  "token-abc",
+				"refresh_token": "refresh-abc",
+			},
+		},
+		Spec: Spec{Authentication: Authentication{
+			"type":               AuthTypeOAuth2,
+			"flow":               OAuthFlowAuthorizationCode,
+			"client_id":          `{coalesce(secrets.client_id, "")}`,
+			"client_secret":      `{coalesce(secrets.client_secret, "")}`,
+			"authentication_url": srv.URL + "/token",
+		}},
+		evaluator: iop.NewEvaluator(g.ArrStr("env", "state", "secrets", "auth", "response", "request", "sync")),
+	}
+
+	authenticator, err := ac.MakeAuthenticator()
+	require.NoError(t, err)
+	authOAuth := authenticator.(*AuthenticatorOAuth2)
+	authOAuth.conn = ac
+
+	err = authOAuth.Authenticate(ac.Context.Ctx, &ac.State.Auth)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Stored refresh token is invalid")
+	assert.Contains(t, err.Error(), "invalid_client")
 }
 
 func TestOAuth2AuthorizationURLField(t *testing.T) {

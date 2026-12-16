@@ -164,13 +164,34 @@ func (e *EnvFileEditor) Get(name string) (props map[string]any, loc ConnLocation
 		return nil, loc, false
 	}
 	loc.Line = keyNode.Line
-	collectMissingRefs(valNode, "", &loc.Missing)
+	collectMissingRefs(valNode, "", definedEnvKeys(e.root), &loc.Missing)
 	props = map[string]any{}
 	if err := valNode.Decode(&props); err != nil || valNode.Kind == yaml.ScalarNode {
 		// a URL-string entry (`PG: postgres://...`) has one prop: the url
 		props = map[string]any{"url": valNode.Value}
 	}
 	return props, loc, true
+}
+
+// Env returns the raw `env:` values (`variables:` when `env:` is empty), with
+// no ${VAR} expansion. A value that does not decode is skipped.
+func (e *EnvFileEditor) Env() map[string]any {
+	out := map[string]any{}
+	block := mappingRoot(mappingChild(e.root, "env"))
+	if block == nil || len(block.Content) == 0 {
+		block = mappingRoot(mappingChild(e.root, "variables"))
+	}
+	if block == nil {
+		return out
+	}
+	for i := 0; i < len(block.Content)-1; i += 2 {
+		var v any
+		if err := block.Content[i+1].Decode(&v); err != nil {
+			continue
+		}
+		out[block.Content[i].Value] = v
+	}
+	return out
 }
 
 // Set creates or updates one connection entry. A new entry goes after the

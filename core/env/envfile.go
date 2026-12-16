@@ -795,7 +795,7 @@ type ConnLocation struct {
 	Missing    []MissingRef `json:"missing"`
 }
 
-// MissingRef is one ${VAR} field that still needs a value (or an env var).
+// MissingRef is one ${VAR} field that the env file does not set.
 type MissingRef struct {
 	Key  string `json:"key"`
 	Var  string `json:"var"`
@@ -842,7 +842,7 @@ func lookupConnectionInRoot(root *yaml.Node, name, path string) (ConnLocation, e
 		return loc, g.Error("connection %s not found in %s", name, path)
 	}
 	loc.Line = keyNode.Line
-	collectMissingRefs(valNode, "", &loc.Missing)
+	collectMissingRefs(valNode, "", definedEnvKeys(root), &loc.Missing)
 	return loc, nil
 }
 
@@ -1227,13 +1227,37 @@ func mappingRoot(n *yaml.Node) *yaml.Node {
 	return n
 }
 
-func collectMissingRefs(n *yaml.Node, prefix string, out *[]MissingRef) {
+// definedEnvKeys returns the keys of `env:` (`variables:` when `env:` is
+// empty) that hold a plain non-empty scalar. A whole ${VAR} value is no plain value.
+func definedEnvKeys(root *yaml.Node) map[string]struct{} {
+	defined := map[string]struct{}{}
+	block := mappingRoot(mappingChild(root, "env"))
+	if block == nil || len(block.Content) == 0 {
+		block = mappingRoot(mappingChild(root, "variables"))
+	}
+	if block == nil {
+		return defined
+	}
+	for i := 0; i < len(block.Content)-1; i += 2 {
+		v := block.Content[i+1]
+		if v.Kind != yaml.ScalarNode || v.Tag == "!!null" || v.Value == "" || IsEnvVarRef(v.Value) {
+			continue
+		}
+		defined[block.Content[i].Value] = struct{}{}
+	}
+	return defined
+}
+
+func collectMissingRefs(n *yaml.Node, prefix string, defined map[string]struct{}, out *[]MissingRef) {
 	if n == nil {
 		return
 	}
 	switch n.Kind {
 	case yaml.ScalarNode:
 		if !IsEnvVarRef(n.Value) {
+			return
+		}
+		if _, ok := defined[EnvVarRefName(n.Value)]; ok {
 			return
 		}
 		*out = append(*out, MissingRef{
@@ -1248,11 +1272,11 @@ func collectMissingRefs(n *yaml.Node, prefix string, out *[]MissingRef) {
 			if prefix != "" {
 				path = prefix + "." + k
 			}
-			collectMissingRefs(n.Content[i+1], path, out)
+			collectMissingRefs(n.Content[i+1], path, defined, out)
 		}
 	case yaml.SequenceNode:
 		for _, child := range n.Content {
-			collectMissingRefs(child, prefix, out)
+			collectMissingRefs(child, prefix, defined, out)
 		}
 	}
 }

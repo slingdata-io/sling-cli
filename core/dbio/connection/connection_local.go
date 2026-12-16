@@ -374,8 +374,8 @@ func injectOAuthSecrets(connArr ConnEntries) ConnEntries {
 	oauthMap := env.GetOAuthMap()
 	for i, entry := range connArr {
 		secrets := cast.ToStringMap(connArr[i].Connection.Data["secrets"])
-		specConnector := strings.ToLower(entry.Connection.DataS(true)["spec"])
-		if connData, ok := oauthMap[specConnector]; ok {
+		specConnector := entry.Connection.DataS(true)["spec"]
+		if connData, ok := env.OAuthApps(oauthMap).For(specConnector); ok {
 			for k, v := range connData {
 				if _, ok := secrets[k]; !ok {
 					secrets[k] = v // write if not exist
