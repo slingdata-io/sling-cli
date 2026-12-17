@@ -337,6 +337,9 @@ func (xls *Excel) GetDatasetFromRange(sheet, cellRange string) (data Dataset, er
 	RangeEndCol := regexAlpha.ReplaceAllString(rangeArr[1], "")
 	colStart := xls.TitleToNumber(RangeStartCol)
 	colEnd := xls.TitleToNumber(RangeEndCol)
+	if colStart > colEnd {
+		return data, g.Error("column range %s:%s is reversed", RangeStartCol, RangeEndCol)
+	}
 	rowStart := cast.ToInt(regexNum.ReplaceAllString(rangeArr[0], "")) - 1
 	rowEnd := cast.ToInt(regexNum.ReplaceAllString(rangeArr[1], "")) - 1
 
