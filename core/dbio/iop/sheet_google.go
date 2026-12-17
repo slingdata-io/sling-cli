@@ -180,8 +180,11 @@ func (ggs *GoogleSheet) getRawRows(sheet *sheets.Sheet) [][]string {
 
 // GetDataset returns a dataset of the sheet
 func (ggs *GoogleSheet) GetDataset(shtName string) (data Dataset, err error) {
-	if parts := strings.Split(shtName, "!"); len(parts) == 2 {
-		return ggs.GetDatasetFromRange(parts[0], parts[1])
+	// "!" separates the range, but is also valid in a sheet name
+	if i := strings.LastIndex(shtName, "!"); i >= 0 {
+		if _, exists := ggs.sheetObjects[shtName]; !exists {
+			return ggs.GetDatasetFromRange(shtName[:i], shtName[i+1:])
+		}
 	} else if shtName == "" {
 		shtName = ggs.Sheets[0]
 	}

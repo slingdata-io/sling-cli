@@ -77,3 +77,32 @@ func TestGoogleSheetWriteSheet(t *testing.T) {
 		})
 	}
 }
+
+func TestGoogleSheetGetDatasetNameWithBang(t *testing.T) {
+	grid := &sheets.GridData{RowData: []*sheets.RowData{
+		{Values: []*sheets.CellData{{FormattedValue: "a"}}},
+		{Values: []*sheets.CellData{{FormattedValue: "1"}}},
+	}}
+	sheet := &GoogleSheet{
+		sheetObjects: map[string]*sheets.Sheet{"Q1!Sales": {Data: []*sheets.GridData{grid}}},
+		Sheets:       []string{"Q1!Sales"},
+	}
+
+	data, err := sheet.GetDataset("Q1!Sales") // nil srv: would panic if treated as a range
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 2)
+
+	// a real range suffix after an existing sheet name still works as a range
+	var gotPath string
+	client := &http.Client{Transport: sheetTestTransport(func(req *http.Request) (*http.Response, error) {
+		gotPath = req.URL.Path
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"values":[["a"],["1"]]}`))}, nil
+	})}
+	service, err := sheets.NewService(context.Background(), option.WithHTTPClient(client))
+	require.NoError(t, err)
+	sheet.srv, sheet.SpreadsheetID = service, "test"
+	sheet.sheetObjects["People"] = &sheets.Sheet{}
+	_, err = sheet.GetDataset("People!A1:B2")
+	require.NoError(t, err)
+	require.Equal(t, "/v4/spreadsheets/test/values/People!A1:B2", gotPath)
+}
