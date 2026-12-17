@@ -658,6 +658,9 @@ func (conn *BigTableConn) InsertBatchStream(table string, ds *iop.Datastream) (c
 	}
 
 	batchSize := cast.ToInt(conn.GetTemplateValue("variable.batch_values"))
+	if limit := ds.Sp.Config.BatchLimit; limit > 0 && (batchSize <= 0 || limit < int64(batchSize)) {
+		batchSize = int(limit)
+	}
 	batchRows := [][]interface{}{}
 	g.Trace("batchRows")
 	for row := range ds.Rows() {

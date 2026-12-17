@@ -722,7 +722,10 @@ func (conn *D1Conn) BulkImportStream(tableFName string, ds *iop.Datastream) (cou
 func (conn *D1Conn) InsertBatchStream(tableFName string, ds *iop.Datastream) (count uint64, err error) {
 
 	var columns iop.Columns
-	batchSize := cast.ToInt(conn.GetTemplateValue("variable.batch_values")) / len(ds.Columns)
+	batchSize := cast.ToInt64(conn.GetTemplateValue("variable.batch_values")) / int64(len(ds.Columns))
+	if limit := ds.Sp.Config.BatchLimit; limit > 0 && (batchSize <= 0 || limit < batchSize) {
+		batchSize = limit
+	}
 
 	// default 50 concurrent requests
 	concurrency := 50
@@ -797,7 +800,7 @@ func (conn *D1Conn) InsertBatchStream(tableFName string, ds *iop.Datastream) (co
 		for row := range batch.Rows() {
 			batchRows = append(batchRows, row)
 			count++
-			if len(batchRows) == batchSize {
+			if int64(len(batchRows)) == batchSize {
 				insertContext.Wg.Write.Add()
 				select {
 				case <-insertContext.Ctx.Done():
