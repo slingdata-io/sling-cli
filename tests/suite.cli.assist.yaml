@@ -375,3 +375,55 @@
     grep -q 'sling skills sling-replications' "$H/.agents/skills/sling/SKILL.md"
     test -f "$H/.agents/skills/my-own-skill/SKILL.md"
     rm -rf "$H"
+
+- id: 23
+  name: 'sling skills --setup writes the pointer skill'
+  group: assist
+  run: |
+    H=$(mktemp -d)
+    mkdir -p "$H/.claude/skills/sling" "$H/.claude/skills/other"
+    echo old > "$H/.claude/skills/sling/CONNECTIONS.md"
+    echo mine > "$H/.claude/skills/other/SKILL.md"
+    HOME="$H" SLING_HOME_DIR="$H/.sling" sling skills --setup "$H/.claude/skills"
+    test -f "$H/.claude/skills/sling/SKILL.md"
+    test ! -e "$H/.claude/skills/sling/CONNECTIONS.md"
+    test ! -e "$H/.claude/skills/sling-api-specs"
+    test -f "$H/.claude/skills/other/SKILL.md"
+    grep -q 'sling skills sling-replications' "$H/.claude/skills/sling/SKILL.md"
+    test "$(head -1 "$H/.claude/skills/sling/SKILL.md")" = "---"
+    rm -rf "$H"
+  output_contains:
+    - 'sling/SKILL.md'
+
+- id: 24
+  name: 'sling skills --export writes a full skills directory'
+  group: assist
+  run: |
+    H=$(mktemp -d)
+    HOME="$H" SLING_HOME_DIR="$H/.sling" sling skills --export "$H/skills"
+    test -f "$H/skills/sling/SKILL.md"
+    test -f "$H/skills/sling/CONNECTIONS.md"
+    test -f "$H/skills/sling-api-specs/PAGINATION.md"
+    test -f "$H/skills/sling-replications/CDC.md"
+    test -f "$H/skills/sling-pipelines/STEPS.md"
+    test -f "$H/skills/sling-build/STRUCTURE.md"
+    test -f "$H/skills/sling-platform/MONITORS.md"
+    test -f "$H/skills/sling-python/SKILL.md"
+    test ! -e "$H/skills/agent-browser"
+    grep -q 'MCP Tools Reference' "$H/skills/sling/SKILL.md"
+    grep -q '# Connection Management' "$H/skills/sling/CONNECTIONS.md"
+    ! grep -q '# Skill:' "$H/skills/sling/SKILL.md"
+    rm -rf "$H"
+  output_contains:
+    - 'Exported 7 skills to'
+
+- id: 25
+  name: 'sling skills --export and --setup are exclusive'
+  group: assist
+  err: true
+  run: |
+    H=$(mktemp -d)
+    HOME="$H" SLING_HOME_DIR="$H/.sling" sling skills --export "$H/a" --setup "$H/b"
+    rm -rf "$H"
+  output_contains:
+    - 'not both'

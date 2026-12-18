@@ -2,6 +2,8 @@ package assist
 
 import (
 	"io/fs"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -249,6 +251,139 @@ func TestSkillRenderCLIMapOnlyWhenMCP(t *testing.T) {
 	}
 	if !strings.Contains(sl, "## Without the Sling MCP server") {
 		t.Error("sling must have the CLI table")
+	}
+}
+
+func TestSkillCatalogExport(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "alpha", "STALE.md")
+	if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(other), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	names, err := testCatalog().Export(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(names, ",") != "alpha,beta" {
+		t.Fatalf("names = %v", names)
+	}
+	for _, rel := range []string{"alpha/SKILL.md", "alpha/GUIDE.md", "alpha/BASICS.md", "alpha/notes.txt", "beta/SKILL.md"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("missing %s: %v", rel, err)
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "alpha", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(got), "---\nname: alpha\n") {
+		t.Errorf("exported SKILL.md must be raw embedded text, got %q", got[:min(len(got), 40)])
+	}
+	if strings.Contains(string(got), "# Skill:") {
+		t.Error("exported SKILL.md must not have the sling skills render header")
+	}
+	for _, rel := range []string{"alpha/STALE.md", "hidden/SKILL.md", "stray-file-at-root"} {
+		if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Errorf("%s should not exist", rel)
+		}
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("unrelated skill dir was touched: %v", err)
+	}
+}
+
+func TestSkillExportLinksResolve(t *testing.T) {
+	dir := t.TempDir()
+	c := NewSkillCatalog()
+	if _, err := c.Export(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	skills, err := c.Skills()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range skills {
+		main := filepath.Join(dir, s.Name, skillMainFile)
+		if _, err := os.Stat(main); err != nil {
+			t.Fatalf("%s: %v", main, err)
+		}
+	}
+
+	linkRe := regexp.MustCompile(`\]\(([^)\s]+\.md)(?:#[^)]*)?\)`)
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() || !strings.HasSuffix(p, ".md") {
+			return werr
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		for _, m := range linkRe.FindAllStringSubmatch(string(data), -1) {
+			link := m[1]
+			if strings.Contains(link, "://") {
+				continue
+			}
+			target := filepath.Join(filepath.Dir(p), filepath.FromSlash(link))
+			if _, err := os.Stat(target); err != nil {
+				t.Errorf("%s links to missing %s", p, link)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWritePointerSkill(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, "sling", "CONNECTIONS.md")
+	if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(other), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other, []byte("mine"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPath, err := WritePointerSkill(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(dir, "sling", "SKILL.md")
+	if gotPath != wantPath {
+		t.Fatalf("path = %q, want %q", gotPath, wantPath)
+	}
+	data, err := os.ReadFile(wantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != string(SlingSkillStub) {
+		t.Fatal("pointer skill does not match SlingSkillStub")
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Error("stale file under sling/ was not removed")
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("unrelated skill dir was touched: %v", err)
 	}
 }
 

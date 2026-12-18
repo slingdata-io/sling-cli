@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -222,6 +223,74 @@ func (c *SkillCatalog) Render(ref string) (string, error) {
 	b.WriteString("---\n")
 	b.Write(raw)
 	return b.String(), nil
+}
+
+// Export writes every catalog skill to dir as <dir>/<skill>/SKILL.md plus its
+// reference files, preserving relative links between files. dir is a harness
+// skills folder (for example ~/.claude/skills). Files under an exported skill
+// directory that are no longer in the embedded skill are removed.
+func (c *SkillCatalog) Export(dir string) ([]string, error) {
+	dir = expandSkillDir(dir)
+	if dir == "" {
+		return nil, g.Error("export directory is required")
+	}
+
+	skills, err := c.Skills()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(skills))
+	for _, s := range skills {
+		files := map[string][]byte{}
+		err := fs.WalkDir(c.fsys, s.Name, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil || d.IsDir() {
+				return werr
+			}
+			data, err := fs.ReadFile(c.fsys, p)
+			if err != nil {
+				return g.Error(err, "could not read %s", p)
+			}
+			files[p] = data
+			return nil
+		})
+		if err != nil {
+			return nil, g.Error(err, "could not export skill %q", s.Name)
+		}
+		if _, err := syncSkillFiles(dir, s.Name, files); err != nil {
+			return nil, err
+		}
+		names = append(names, s.Name)
+	}
+	return names, nil
+}
+
+// WritePointerSkill writes the sling/SKILL.md pointer skill into dir (a
+// harness skills folder such as ~/.claude/skills). The pointer tells the agent
+// to load the full skill text with `sling skills`. Stale files in dir/sling
+// are removed.
+func WritePointerSkill(dir string) (string, error) {
+	dir = expandSkillDir(dir)
+	if dir == "" {
+		return "", g.Error("skills directory is required")
+	}
+	files := map[string][]byte{"sling/SKILL.md": SlingSkillStub}
+	if _, err := syncSkillFiles(dir, "sling", files); err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "sling", skillMainFile), nil
+}
+
+// expandSkillDir expands a leading ~ so quoted paths work as well as shell-expanded ones.
+func expandSkillDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	switch {
+	case dir == "~":
+		return userHome()
+	case strings.HasPrefix(dir, "~/"), strings.HasPrefix(dir, `~\`):
+		return filepath.Join(userHome(), dir[2:])
+	default:
+		return dir
+	}
 }
 
 // crossTopicLinkRe finds a link to a file of another topic, such as ](../sling/PROJECT.md).

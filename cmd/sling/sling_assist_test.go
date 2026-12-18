@@ -197,6 +197,13 @@ func TestSkillsCommandRegistered(t *testing.T) {
 	if len(cliSkills.PosFlags) != 1 || cliSkills.PosFlags[0].Name != "refs..." {
 		t.Fatalf("want one PosFlag refs..., got %+v", cliSkills.PosFlags)
 	}
+	flags := map[string]bool{}
+	for _, f := range cliSkills.Flags {
+		flags[f.Name] = true
+	}
+	if !flags["export"] || !flags["setup"] {
+		t.Fatalf("missing --export or --setup on sling skills: %+v", cliSkills.Flags)
+	}
 	if !cliSkills.ExecuteWithoutFlags {
 		t.Fatal("ExecuteWithoutFlags must be true")
 	}
