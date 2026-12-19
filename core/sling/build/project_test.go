@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/slingdata-io/sling-cli/core/dbio"
+	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/slingdata-io/sling-cli/core/sling"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2235,4 +2236,21 @@ defaults:
 	assert.Equal(t, "id", orders.Config.UniqueKey)
 	assert.Equal(t, "updated_at", orders.Config.UpdateKey)
 	assert.Equal(t, "delete+insert", orders.Config.MergeStrategy)
+}
+
+func TestExpandConfigVarsEnvHostIsolated(t *testing.T) {
+	env.SetHostIsolated(true, "test")
+	t.Cleanup(func() { env.SetHostIsolated(false, "") })
+	t.Setenv("ZZ_BUILD_HOST", "host-val")
+
+	out, unresolved := ExpandConfigVarsEnv("a=${ZZ_BUILD_HOST} b=${JOB_VAR}", map[string]string{"JOB_VAR": "job-val"})
+	assert.Equal(t, "a=${ZZ_BUILD_HOST} b=job-val", out)
+	assert.Equal(t, []string{"ZZ_BUILD_HOST"}, unresolved)
+
+	out, _ = expandConfigVars("a=${ZZ_BUILD_HOST}")
+	assert.Equal(t, "a=${ZZ_BUILD_HOST}", out)
+
+	env.SetHostIsolated(false, "")
+	out, _ = expandConfigVars("a=${ZZ_BUILD_HOST}")
+	assert.Equal(t, "a=host-val", out)
 }

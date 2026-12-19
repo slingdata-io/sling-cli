@@ -11,6 +11,7 @@ import (
 
 	"github.com/flarco/g"
 	"github.com/samber/lo"
+	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/slingdata-io/sling-cli/core/sling"
 	"github.com/spf13/cast"
 	"gopkg.in/yaml.v3"
@@ -729,14 +730,22 @@ func ExpandConfigVarsEnv(text string, extra map[string]string) (string, []string
 				return v, true
 			}
 		}
-		return os.LookupEnv(name)
+		return lookupProcessEnv(name)
 	})
+}
+
+// lookupProcessEnv reads the process env. A host-isolated process has none to give.
+func lookupProcessEnv(name string) (string, bool) {
+	if env.HostIsolated() {
+		return "", false
+	}
+	return os.LookupEnv(name)
 }
 
 // expandConfigVars expands ${VAR} and ${VAR:-fallback} in sling_build.yml text.
 // Unset or empty variables without a fallback stay literal and are listed in unresolved.
 func expandConfigVars(text string) (string, []string) {
-	return expandConfigVarsLookup(text, os.LookupEnv)
+	return expandConfigVarsLookup(text, lookupProcessEnv)
 }
 
 func expandConfigVarsLookup(text string, lookup func(string) (string, bool)) (out string, unresolved []string) {

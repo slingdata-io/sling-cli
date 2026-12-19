@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -423,7 +424,7 @@ func loadEnvFile(body, path string) (ef EnvFile, err error) {
 	}
 
 	for k, v := range ef.Env {
-		if !loadedEnvVars.isReal(k, base) {
+		if !HostIsolated() && !loadedEnvVars.isReal(k, base) {
 			// non-scalar values (e.g. SLING_ASSIST) are read from ef.Env, not os.Getenv
 			switch v.(type) {
 			case map[string]any, map[any]any, []any:
@@ -469,7 +470,11 @@ func MergeDeclaredEnv(declared map[string]any) map[string]any {
 }
 
 // interpEnvMap is the same substitution map loadEnvFile uses for g.Rmd.
+// A host-isolated process has no host variables to give.
 func interpEnvMap(path string) map[string]any {
+	if HostIsolated() {
+		return map[string]any{}
+	}
 	envMap := processEnv()
 	if path != "" {
 		if _, ok := envMap["SLING_HOME_DIR"]; !ok {
@@ -1512,10 +1517,43 @@ func (c *secretResolverCache) loadHome() {
 	}
 }
 
+var hostIsolated atomic.Bool
+
+// SetHostIsolated makes this process read the structure of a configuration
+// only. On: env values stay literal (no ${VAR} from the process, no secret
+// resolution, no export to the process env) and all secret backends are
+// denied. Call it once at process start.
+func SetHostIsolated(on bool, reason string) {
+	hostIsolated.Store(on)
+	if on {
+		secrets.SetPolicy(secrets.Policy{DenyAll: true, Reason: reason})
+		return
+	}
+	secrets.SetPolicy(secrets.Policy{})
+}
+
+// HostIsolated is true after SetHostIsolated(true, ...).
+func HostIsolated() bool { return hostIsolated.Load() }
+
+// ExpandConfigEnv expands ${VAR} in the string values of an env: block with
+// the process env. A host-isolated process keeps the values literal.
+func ExpandConfigEnv(envMap map[string]any) map[string]any {
+	if HostIsolated() {
+		return envMap
+	}
+	for k, v := range envMap {
+		if vs, ok := v.(string); ok {
+			envMap[k] = os.ExpandEnv(vs)
+		}
+	}
+	return envMap
+}
+
 // ResolveSecretEnv returns envMap with its secret references resolved. It is
-// for the env: block of a replication or pipeline.
+// for the env: block of a replication or pipeline. A host-isolated process
+// returns the literal values.
 func ResolveSecretEnv(ctx context.Context, envMap map[string]any) (map[string]any, error) {
-	if !secrets.HasRef(envMap) {
+	if HostIsolated() || !secrets.HasRef(envMap) {
 		return envMap, nil
 	}
 	r, err := SecretResolver()

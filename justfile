@@ -59,7 +59,7 @@ test-core:
     set -e
     echo "TESTING core sling functionality"
     (cd core/sling && go test -v -run 'TestTransformMsUUID')
-    (cd core/sling && go test -v -run 'TestReplication')
+    (cd core/sling && go test -v -run 'TestReplication|TestPipelineLoad')
     (cd core/sling && go test -v -run 'TestColumnCasing')
     (cd core/sling && go test -run 'TestCheck')
     (cd core/sling && go test -v -run 'TestArrowLane|TestCompactText|TestCreateTableIfNotExists|TestCreateSchemaIfNotExists|TestProcessWildcardsSchemaless|TestDatasetToCompact|TestErrorHelper|TestInfinityHint|TestExpandSelectColumns|TestGetFormatMapAPISourceStreamTable|TestFormatTargetObjectNameSchemaless|TestFormatMapKeepsConfig|TestFormatMapConcurrentStreamID|TestMarkdownLines|TestPrepareLegacySQLHooks|TestStateSetConcurrentTasks|TestStateSetConcurrentStatusWrites|TestTaskStatusSnapshot|TestTaskDfConcurrentAccess|TestIsFullRefreshCDC|TestValidateFileTargetLimits|TestValidateIncrementalFileTarget|TestCheckIncrementalFileUpdateKey|TestUnmarshalTaskEnv|TestContinuous|TestCDCGroupRunnerSnapshotStreams|TestCDCSnapshotResume|TestCDCGroupRunnerSnapshotIsolation|TestPrepareFinalKeepsNewTable|TestCDCStreamUnitCopy|TestCDCGroupRunnerKillHook|TestCDCGroupRunnerTaskContexts|TestCDCWriteContextCancel|TestCDCStateCommitFails|TestCDCGroupRunnerTruncate|TestCDCCycleCaughtUp|TestCDCTruncateSQL|TestTaskSetDfKeepsDataflow|TestReadFromDBMissingUpdateKey|TestPythonRequirement|TestPythonSettings|TestPythonPolicy|TestDuckDirectLoad|TestCDCWriteCached|TestCDCWarmTarget|TestNeedsRowLevelDML|TestLakeMaintenance|TestLakeMaintainer')

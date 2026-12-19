@@ -1,12 +1,14 @@
 package env
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/flarco/g"
+	"github.com/slingdata-io/sling-cli/core/secrets"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1615,4 +1617,41 @@ func TestChildEnv(t *testing.T) {
 
 	SetFrozenPythonSettingsForTest("")
 	assert.NotContains(t, ChildEnv(nil), "SLING_PYTHON_SETTINGS")
+}
+
+func TestResolveSecretEnvHostIsolated(t *testing.T) {
+	SetHostIsolated(true, "test")
+	t.Cleanup(func() { SetHostIsolated(false, "") })
+
+	secretFile := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(secretFile, []byte("top-secret"), 0600))
+
+	got, err := ResolveSecretEnv(context.Background(), map[string]any{"K": "ref+file://" + secretFile})
+	require.NoError(t, err)
+	assert.Equal(t, "ref+file://"+secretFile, got["K"])
+
+	got = ExpandConfigEnv(map[string]any{"H": "${HOME}"})
+	assert.Equal(t, "${HOME}", got["H"])
+	assert.True(t, secrets.CurrentPolicy().DenyAll)
+
+	SetHostIsolated(false, "")
+	assert.False(t, secrets.CurrentPolicy().DenyAll)
+	t.Setenv("ZZ_EXPAND_TEST", "val")
+	got = ExpandConfigEnv(map[string]any{"H": "${ZZ_EXPAND_TEST}"})
+	assert.Equal(t, "val", got["H"])
+}
+
+func TestLoadSlingEnvFileBodyHostIsolated(t *testing.T) {
+	SetHostIsolated(true, "test")
+	t.Cleanup(func() {
+		SetHostIsolated(false, "")
+		os.Unsetenv("ZZ_TEST_ISOLATED")
+	})
+
+	ef, err := LoadSlingEnvFileBody("env:\n  ZZ_TEST_ISOLATED: x\n  Q: ${HOME}\n")
+	require.NoError(t, err)
+	_, set := os.LookupEnv("ZZ_TEST_ISOLATED")
+	assert.False(t, set)
+	assert.Equal(t, "${HOME}", ef.Env["Q"])
+	assert.Equal(t, "x", ef.Env["ZZ_TEST_ISOLATED"])
 }
