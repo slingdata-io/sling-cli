@@ -89,7 +89,7 @@ func ParseConfig(raw map[string]map[string]any) (Config, error) {
 		}
 		kind, ok := lookupKind(typ)
 		if !ok {
-			if rerr := removedBackendErr(typ, ""); rerr != nil {
+			if rerr := invalidBackendErr(typ, ""); rerr != nil {
 				return nil, fmt.Errorf("secret provider %q: %w", name, rerr)
 			}
 			return nil, fmt.Errorf("secret provider %q has unknown type %q. Known types: %s", name, typ, strings.Join(Kinds(), ", "))

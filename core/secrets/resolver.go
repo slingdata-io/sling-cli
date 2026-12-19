@@ -656,14 +656,14 @@ func HasRef(v any) bool {
 	return found
 }
 
-// Refs returns the references in v, deeply. A reference of a removed backend
+// Refs returns the references in v, deeply. A reference of an invalid backend
 // stays in the list, so a guard still sees it. Other references that do not
 // parse are left out.
 func Refs(v any) (refs []Ref) {
 	walkStrings(v, func(s string) {
 		for _, raw := range refsIn(s) {
 			ref, err := ParseRef(raw)
-			if err == nil || errors.Is(err, ErrRemovedBackend) {
+			if err == nil || errors.Is(err, ErrInvalidBackend) {
 				refs = append(refs, ref)
 			}
 		}
@@ -671,12 +671,12 @@ func Refs(v any) (refs []Ref) {
 	return refs
 }
 
-// CheckRemovedRefs returns the first removed-backend error for the
+// CheckInvalidRefs returns the first invalid-backend error for the
 // references in v, deeply. It returns nil when there is none.
-func CheckRemovedRefs(v any) (err error) {
+func CheckInvalidRefs(v any) (err error) {
 	walkStrings(v, func(s string) {
 		for _, raw := range refsIn(s) {
-			if _, perr := ParseRef(raw); err == nil && errors.Is(perr, ErrRemovedBackend) {
+			if _, perr := ParseRef(raw); err == nil && errors.Is(perr, ErrInvalidBackend) {
 				err = perr
 			}
 		}

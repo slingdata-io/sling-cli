@@ -74,7 +74,7 @@ func LoadPipelineConfig(content string, overlay ...map[string]string) (pipeline 
 		return
 	}
 
-	if err = secrets.CheckRemovedRefs(m); err != nil {
+	if err = secrets.CheckInvalidRefs(m); err != nil {
 		return
 	}
 

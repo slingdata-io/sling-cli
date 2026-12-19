@@ -321,12 +321,12 @@ func TestFileProvider(t *testing.T) {
 	assert.Equal(t, "file-pass", v)
 }
 
-func TestResolverExecRemoved(t *testing.T) {
+func TestResolverExecInvalid(t *testing.T) {
 	r := NewResolver(Options{})
 	_, err := r.Resolve(context.Background(), "ref+exec://echo?arg=x")
 	require.Error(t, err)
-	assert.ErrorIs(t, err, ErrRemovedBackend)
-	assert.ErrorContains(t, err, `"exec" secret backend was removed`)
+	assert.ErrorIs(t, err, ErrInvalidBackend)
+	assert.ErrorContains(t, err, `"exec" is not a valid secret backend`)
 	assert.NotContains(t, err.Error(), "not installed")
 	assert.NotContains(t, Kinds(), "exec")
 }
@@ -370,8 +370,8 @@ func TestParseConfig(t *testing.T) {
 	_, err = ParseConfig(map[string]map[string]any{"x": {"type": "nope"}})
 	assert.ErrorContains(t, err, `unknown type "nope"`)
 	_, err = ParseConfig(map[string]map[string]any{"x": {"type": "exec"}})
-	assert.ErrorIs(t, err, ErrRemovedBackend)
-	assert.ErrorContains(t, err, `secret provider "x": the "exec" secret backend was removed`)
+	assert.ErrorIs(t, err, ErrInvalidBackend)
+	assert.ErrorContains(t, err, `secret provider "x": "exec" is not a valid secret backend`)
 	_, err = ParseConfig(map[string]map[string]any{"x": {"type": "fake", "token": "op://a/b/c"}})
 	assert.ErrorContains(t, err, "cannot be a secret reference")
 

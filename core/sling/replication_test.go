@@ -1543,11 +1543,11 @@ connections:
 
 func TestPipelineLoadRefusesExecRef(t *testing.T) {
 	_, err := LoadPipelineConfig("env:\n  K: ref+exec://id\nsteps: []\n")
-	assert.ErrorIs(t, err, secrets.ErrRemovedBackend)
-	assert.Contains(t, err.Error(), `"exec" secret backend was removed`)
+	assert.ErrorIs(t, err, secrets.ErrInvalidBackend)
+	assert.Contains(t, err.Error(), `"exec" is not a valid secret backend`)
 
 	_, err = LoadPipelineConfig("steps:\n  - type: log\n    message: '{secret(\"ref+exec://id\")}'\n")
-	assert.ErrorIs(t, err, secrets.ErrRemovedBackend)
+	assert.ErrorIs(t, err, secrets.ErrInvalidBackend)
 }
 
 func TestPipelineLoadHostIsolated(t *testing.T) {
@@ -1566,5 +1566,5 @@ func TestPipelineLoadHostIsolated(t *testing.T) {
 
 func TestReplicationLoadRefusesExecRef(t *testing.T) {
 	_, err := LoadReplicationConfig("source: A\ntarget: B\nenv:\n  K: ref+exec://id\nstreams: {}\n")
-	assert.ErrorContains(t, err, `"exec" secret backend was removed`)
+	assert.ErrorContains(t, err, `"exec" is not a valid secret backend`)
 }

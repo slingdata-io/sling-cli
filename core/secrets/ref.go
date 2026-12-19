@@ -41,30 +41,30 @@ func nativeKind(s string) string {
 	return ""
 }
 
-// ErrRemovedBackend wraps the error for a secret backend that Sling removed.
-var ErrRemovedBackend = errors.New("removed secret backend")
+// ErrInvalidBackend wraps the error for a secret backend that is not valid.
+var ErrInvalidBackend = errors.New("invalid secret backend")
 
-// removedKinds maps a removed backend to its hint.
-var removedKinds = map[string]string{
+// invalidKinds maps an invalid backend to its hint.
+var invalidKinds = map[string]string{
 	"exec": "Sling does not run a command to read a secret. Use a secret manager, for example ref+awssecrets:// or op://, or ref+file://.",
 }
 
-// removedError is the error for a removed backend. It matches ErrRemovedBackend.
-type removedError struct{ msg string }
+// invalidError is the error for an invalid backend. It matches ErrInvalidBackend.
+type invalidError struct{ msg string }
 
-func (e removedError) Error() string        { return e.msg }
-func (e removedError) Is(target error) bool { return target == ErrRemovedBackend }
+func (e invalidError) Error() string        { return e.msg }
+func (e invalidError) Is(target error) bool { return target == ErrInvalidBackend }
 
-// removedBackendErr returns the error for a removed kind, else nil.
-func removedBackendErr(kind, raw string) error {
-	hint, ok := removedKinds[strings.ToLower(strings.TrimSpace(kind))]
+// invalidBackendErr returns the error for an invalid kind, else nil.
+func invalidBackendErr(kind, raw string) error {
+	hint, ok := invalidKinds[strings.ToLower(strings.TrimSpace(kind))]
 	if !ok {
 		return nil
 	}
 	if raw == "" {
-		return removedError{fmt.Sprintf("the %q secret backend was removed. %s", kind, hint)}
+		return invalidError{fmt.Sprintf("%q is not a valid secret backend. %s", kind, hint)}
 	}
-	return removedError{fmt.Sprintf("the %q secret backend was removed (reference %q). %s", kind, raw, hint)}
+	return invalidError{fmt.Sprintf("%q is not a valid secret backend (reference %q). %s", kind, raw, hint)}
 }
 
 var kindRe = regexp.MustCompile(`^[a-z0-9_]+$`)
@@ -135,11 +135,11 @@ func ParseRef(s string) (ref Ref, err error) {
 
 	kind, ok := lookupKind(scheme)
 	if !ok {
-		rerr := removedBackendErr(scheme, raw)
+		rerr := invalidBackendErr(scheme, raw)
 		if rerr == nil {
 			return ref, fmt.Errorf("unknown secret backend %q in reference %q", scheme, raw)
 		}
-		// keep parsing, so the Ref has its path, then report the removed kind
+		// keep parsing, so the Ref has its path, then report the invalid kind
 		ref.Kind = strings.ToLower(strings.TrimSpace(scheme))
 		defer func() { err = rerr }()
 	} else {

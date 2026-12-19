@@ -1935,7 +1935,7 @@ func UnmarshalReplication(replicYAML string) (config ReplicationConfig, err erro
 		return
 	}
 
-	if err = secrets.CheckRemovedRefs(m); err != nil {
+	if err = secrets.CheckInvalidRefs(m); err != nil {
 		return
 	}
 
