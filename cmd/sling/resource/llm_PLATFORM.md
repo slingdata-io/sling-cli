@@ -493,7 +493,7 @@ sling platform connections save -f connections.yaml        # file has a `connect
 - With a name and a `connections:` file, only that entry is saved. Without a name, the file must have a `connections:` map.
 - By default the properties merge into the stored entry. `--replace` replaces the stored entry.
 - A value of `********` keeps the stored value, so `get -o yaml` output can be saved back unchanged.
-- A literal value in a secret field (e.g. `password`) is refused before the request: use `${VAR}` or a `ref+...` value. `--allow-literal` sends it; the platform moves it to the `env:` block and puts a `${VAR}` reference in the connection. `ref+file` and `ref+sling://env` are refused.
+- A literal value in a secret field (e.g. `password`) is refused before the request: use `${VAR}` or a `ref+...` value. `--allow-literal` sends it; the platform moves it to the `env:` block and puts a `${VAR}` reference in the connection.
 - `-o json` prints the platform response (a list for a `connections:` file with no name).
 
 ### `connections delete <name>`
