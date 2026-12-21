@@ -1,0 +1,84 @@
+# DuckDB-family targets load full-refresh, truncate, snapshot and append
+# streams directly into the final table in one transaction, without a temp
+# table (SLING-779). The suite case runs it twice for each target
+# (DIRECT_RUN=1, then 2), with the target name in place of DUCK_DIRECT. Before each run it fills main.direct_src
+# (1000 rows, run = DIRECT_RUN) and main.direct_src_empty (1000 rows in run 1,
+# none in run 2) in DUCK_DIRECT_SRC. An empty full-refresh keeps the rows of run 1.
+# A DuckLake full-refresh makes one snapshot.
+source: DUCK_DIRECT_SRC
+target: DUCK_DIRECT
+
+defaults:
+  sql: select * from main.direct_src
+
+hooks:
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        select
+          (select count(*) from main.direct_load_fr) as fr,
+          (select count(*) from main.direct_load_tr) as tr,
+          (select count(*) from main.direct_load_snap) as snap,
+          (select count(*) from main.direct_load_inc) as inc,
+          (select count(*) from main.direct_load_empty) as empty
+      into: result
+
+    - type: check
+      check: >
+        int_parse(store.result[0].fr) == 1000 && int_parse(store.result[0].tr) == 1000 &&
+        int_parse(store.result[0].snap) == 1000 * int_parse(env.DIRECT_RUN) &&
+        int_parse(store.result[0].inc) == 1000 * int_parse(env.DIRECT_RUN) &&
+        int_parse(store.result[0].empty) == 1000
+      failure_message: 'run {env.DIRECT_RUN}: wrong row counts {store.result}'
+
+    - type: log
+      message: 'SUCCESS: {target.name} direct load run {env.DIRECT_RUN}'
+
+streams:
+  direct_load_fr:
+    object: main.direct_load_fr
+    mode: full-refresh
+    hooks:
+      pre:
+        - type: query
+          if: target.type == "ducklake"
+          connection: '{target.name}'
+          query: select count(*) as n from ducklake_snapshots('ducklake')
+          into: snap_before
+      post:
+        - type: query
+          if: target.type == "ducklake"
+          connection: '{target.name}'
+          query: select count(*) as n from ducklake_snapshots('ducklake')
+          into: snap_after
+        - type: check
+          if: target.type == "ducklake"
+          check: int_parse(store.snap_after[0].n) == int_parse(store.snap_before[0].n) + 1
+          failure_message: 'expected one snapshot for the full-refresh, got {store.snap_before} -> {store.snap_after}'
+        - type: log
+          if: target.type == "ducklake"
+          message: 'SUCCESS: one ducklake snapshot for the full-refresh'
+
+  direct_load_tr:
+    object: main.direct_load_tr
+    mode: truncate
+
+  direct_load_snap:
+    object: main.direct_load_snap
+    mode: snapshot
+
+  direct_load_inc:
+    sql: select * from main.direct_src where {incremental_where_cond}
+    object: main.direct_load_inc
+    mode: incremental
+    update_key: run
+
+  direct_load_empty:
+    sql: select * from main.direct_src_empty
+    object: main.direct_load_empty
+    mode: full-refresh

@@ -15,6 +15,20 @@ core:
   insert_option: ""
   modify_column: 'alter {column} type {type}'
   select_stream_scanner: select {fields} from {stream_scanner} {where}
+
+  # Maintenance (table functions). Placeholders: {catalog}, {schema}, {table}, {seconds}.
+  # A low delete_threshold lets rewrite fold files that have deletes, which merge skips.
+  lake_file_count: select count(*) + count(delete_file) as file_count from ducklake_list_files('{catalog}', '{table}', schema => '{schema}')
+  # inlined data tables of the live table (one row per schema version)
+  lake_inlined_tables: select table_name from __ducklake_metadata_{catalog}.ducklake_inlined_data_tables where table_id in (select ti.table_id from ducklake_table_info('{catalog}') ti join __ducklake_metadata_{catalog}.ducklake_schema s on s.schema_id = ti.schema_id and s.end_snapshot is null where s.schema_name = '{schema}' and ti.table_name = '{table}')
+  # live inlined commits (one per micro-batch) in an inlined data table. Placeholder: {inlined_table}.
+  lake_inlined_commits: select count(distinct {col_prefix}begin_snapshot) from __ducklake_metadata_{catalog}."{inlined_table}" where {col_prefix}end_snapshot is null
+  lake_flush_inlined: select * from ducklake_flush_inlined_data('{catalog}', schema_name => '{schema}', table_name => '{table}')
+  lake_rewrite_files: select * from ducklake_rewrite_data_files('{catalog}', '{table}', schema => '{schema}', delete_threshold => 0.0)
+  lake_merge_files: select * from ducklake_merge_adjacent_files('{catalog}', '{table}', schema => '{schema}')
+  lake_expire_snapshots: select * from ducklake_expire_snapshots('{catalog}', older_than => now() - to_seconds({seconds}))
+  lake_cleanup_files: select * from ducklake_cleanup_old_files('{catalog}', older_than => now() - to_seconds({seconds}))
+  lake_cleanup_files_all: select * from ducklake_cleanup_old_files('{catalog}', cleanup_all => true)
   
   # Not implemented Error: Complex update plans are not yet supported for updates in DuckLake
   # update_where_not_exist: |
@@ -162,6 +176,15 @@ metadata:
       and table_name = '{table}'
     order by ordinal_position
 
+  # in an open transaction (the metadata tables show committed changes only)
+  columns_tx: |
+    select column_name, data_type, coalesce(numeric_precision, character_maximum_length) as precision, numeric_scale as scale
+    from information_schema.columns
+    where table_catalog = current_database()
+      and table_schema = '{schema}'
+      and table_name = '{table}'
+    order by ordinal_position
+
   primary_keys: |
     select '{table}.key' as pk_name,
            constraint_index as position,
@@ -240,34 +263,6 @@ metadata:
   
   ddl_view: |
     PRAGMA table_info('{schema}.{table}')
-
-# DuckLake-specific functions
-ducklake:
-  # Snapshot management functions
-  list_snapshots: |
-    SELECT * FROM __ducklake_metadata_ducklake.ducklake_snapshots('{table}')
-  
-  table_info: |
-    SELECT * FROM __ducklake_metadata_ducklake.ducklake_table_info('{table}')
-  
-  table_insertions: |
-    SELECT * FROM __ducklake_metadata_ducklake.ducklake_table_insertions('{table}', {snapshot_id})
-  
-  table_deletions: |
-    SELECT * FROM __ducklake_metadata_ducklake.ducklake_table_deletions('{table}', {snapshot_id})
-  
-  table_changes: |
-    SELECT * FROM __ducklake_metadata_ducklake.ducklake_table_changes('{table}', {from_snapshot}, {to_snapshot})
-  
-  # Maintenance functions
-  cleanup_old_files: |
-    SELECT ducklake_cleanup_old_files('{table}')
-  
-  expire_snapshots: |
-    SELECT ducklake_expire_snapshots('{table}', {snapshot_ids})
-  
-  merge_adjacent_files: |
-    SELECT ducklake_merge_adjacent_files('{table}')
 
 analysis:
   # Inherited from DuckDB

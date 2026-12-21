@@ -1015,16 +1015,9 @@ func containsSemicolon(sql string) bool {
 		case '"':
 			inDoubleQuote = true
 		case '$':
-			// Start of dollar quote: $tag$ or $$
-			j := i + 1
-			for j < len(sql) && ((sql[j] >= 'a' && sql[j] <= 'z') ||
-				(sql[j] >= 'A' && sql[j] <= 'Z') ||
-				(sql[j] >= '0' && sql[j] <= '9') || sql[j] == '_') {
-				j++
-			}
-			if j < len(sql) && sql[j] == '$' {
-				dollarTag = sql[i : j+1]
-				i = j
+			if tag := database.DollarQuoteTag(sql, i); tag != "" {
+				dollarTag = tag
+				i += len(tag) - 1
 			}
 		case '-':
 			if i+1 < len(sql) && sql[i+1] == '-' {

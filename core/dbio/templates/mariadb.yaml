@@ -120,7 +120,9 @@ metadata:
         when data_type = 'tinyint' and column_type like '%unsigned%' then 'unsigned tinyint'
         when data_type = 'tinyint' then column_type
         else data_type
-      end as data_type
+      end as data_type,
+      case when extra like '%VIRTUAL GENERATED%' or extra like '%STORED GENERATED%' or extra like '%PERSISTENT GENERATED%'
+        then 'true' else 'false' end as is_generated
     from information_schema.columns
     where table_schema = '{schema}'
       and table_name = '{table}'

@@ -1,0 +1,257 @@
+# CDC initial snapshot: resume after a failed first chunk, and an empty source table.
+#   - A failed first chunk (no rows written) must run again on the next run, not count as done.
+#   - A failed snapshot of one stream must not stop the other streams of the group.
+#   - An empty source table loads 0 rows, and later inserts merge into the target.
+# Needs MYSQL_GTID (binlog on) and SLING_STATE=POSTGRES/sling_state_cdc_ice.
+# Run with TARGET=ICEBERG_SQL SCHEMA=public, or TARGET=DUCKDB SCHEMA=main.
+# A DuckDB target is dropped here. Drop the Iceberg tables with `sling conns exec` before and after.
+
+env:
+  TARGET: ${TARGET}
+  SCHEMA: ${SCHEMA}
+
+steps:
+  - id: setup
+    connection: MYSQL_GTID
+    query: |
+      DROP TABLE IF EXISTS test_db.cdc_snap_one;
+      CREATE TABLE test_db.cdc_snap_one (id INT PRIMARY KEY, note VARCHAR(20));
+      INSERT INTO test_db.cdc_snap_one VALUES (1, 'a'), (2, 'b'), (3, 'c');
+      DROP TABLE IF EXISTS test_db.cdc_snap_multi;
+      CREATE TABLE test_db.cdc_snap_multi (id INT PRIMARY KEY, note VARCHAR(20));
+      INSERT INTO test_db.cdc_snap_multi VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');
+      DROP TABLE IF EXISTS test_db.cdc_snap_str;
+      CREATE TABLE test_db.cdc_snap_str (id VARCHAR(20) PRIMARY KEY, note VARCHAR(20));
+      INSERT INTO test_db.cdc_snap_str VALUES ('k1', 'a'), ('k2', 'b'), ('k3', 'c'), ('k4', 'd'), ('k5', 'e');
+      DROP TABLE IF EXISTS test_db.cdc_snap_empty;
+      CREATE TABLE test_db.cdc_snap_empty (id INT PRIMARY KEY, note VARCHAR(20));
+
+  - type: group
+    if: env.TARGET == "DUCKDB"
+    loop: [one, multi, str, empty]
+    steps:
+      - connection: '{env.TARGET}'
+        query: DROP TABLE IF EXISTS {env.SCHEMA}.cdc_snap_{loop.value}
+
+  - connection: DUCKDB
+    query: |
+      DROP TABLE IF EXISTS main.cdc_snap_one_check;
+      DROP TABLE IF EXISTS main.cdc_snap_multi_check;
+      DROP TABLE IF EXISTS main.cdc_snap_str_check;
+      DROP TABLE IF EXISTS main.cdc_snap_empty_check;
+    if: env.TARGET != "DUCKDB"
+
+  - connection: POSTGRES
+    query: DROP TABLE IF EXISTS sling_state_cdc_ice._sling_state
+
+  # failing runs: the pre_merge hook fails on chunk 1, before any row is written
+  - id: fail_one
+    type: replication
+    on_failure: warn
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        hooks:
+          pre_merge:
+            - type: query
+              connection: MYSQL_GTID
+              query: SELECT * FROM test_db.sling_818_missing_table
+      streams:
+        test_db.cdc_snap_one:
+          change_capture_options:
+            snapshot_chunk_size: 100
+            run_max_duration: 15s
+
+  - id: fail_multi
+    type: replication
+    on_failure: warn
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        hooks:
+          pre_merge:
+            - type: query
+              connection: MYSQL_GTID
+              query: SELECT * FROM test_db.sling_818_missing_table
+      streams:
+        test_db.cdc_snap_multi:
+          change_capture_options:
+            snapshot_chunk_size: 2
+            run_max_duration: 15s
+
+  - id: fail_str
+    type: replication
+    on_failure: warn
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        hooks:
+          pre_merge:
+            - type: query
+              connection: MYSQL_GTID
+              query: SELECT * FROM test_db.sling_818_missing_table
+      streams:
+        test_db.cdc_snap_str:
+          change_capture_options:
+            snapshot_chunk_size: 2
+            run_max_duration: 15s
+
+  # one stream fails its snapshot again: the other stream of the group still loads
+  - id: isolated
+    type: replication
+    on_failure: warn
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        change_capture_options:
+          snapshot_chunk_size: 100
+          run_max_duration: 15s
+      streams:
+        test_db.cdc_snap_one:
+        test_db.cdc_snap_multi:
+          change_capture_options:
+            snapshot_chunk_size: 2
+            run_max_duration: 15s
+          hooks:
+            pre_merge:
+              - type: query
+                connection: MYSQL_GTID
+                query: SELECT * FROM test_db.sling_818_missing_table
+
+  # resume run: all four streams in one group, no failing hook
+  - id: resume
+    type: replication
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        change_capture_options:
+          snapshot_chunk_size: 2
+          run_max_duration: 15s
+      streams:
+        test_db.cdc_snap_one:
+        test_db.cdc_snap_multi:
+        test_db.cdc_snap_str:
+        test_db.cdc_snap_empty:
+
+  # changes after the snapshots: one row for multi, two rows for the empty table
+  - connection: MYSQL_GTID
+    query: |
+      INSERT INTO test_db.cdc_snap_multi VALUES (6, 'f');
+      INSERT INTO test_db.cdc_snap_empty VALUES (1, 'a'), (2, 'b');
+
+  - id: changes
+    type: replication
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        change_capture_options:
+          snapshot_chunk_size: 2
+          run_max_duration: 15s
+      streams:
+        test_db.cdc_snap_one:
+        test_db.cdc_snap_multi:
+        test_db.cdc_snap_str:
+        test_db.cdc_snap_empty:
+
+  # read the iceberg tables back through Sling: DuckDB cannot attach a SQL catalog
+  - id: readback
+    if: env.TARGET != "DUCKDB"
+    type: replication
+    replication:
+      source: '{env.TARGET}'
+      target: DUCKDB
+      defaults:
+        mode: full-refresh
+      streams:
+        '{env.SCHEMA}.cdc_snap_one':
+          object: main.cdc_snap_one_check
+        '{env.SCHEMA}.cdc_snap_multi':
+          object: main.cdc_snap_multi_check
+        '{env.SCHEMA}.cdc_snap_str':
+          object: main.cdc_snap_str_check
+        '{env.SCHEMA}.cdc_snap_empty':
+          object: main.cdc_snap_empty_check
+
+  - id: counts_iceberg
+    if: env.TARGET != "DUCKDB"
+    connection: DUCKDB
+    query: |
+      select
+        (select count(*) from main.cdc_snap_one_check) as one_cnt,
+        (select count(distinct id) from main.cdc_snap_one_check) as one_ids,
+        (select count(*) from main.cdc_snap_multi_check) as multi_cnt,
+        (select count(distinct id) from main.cdc_snap_multi_check) as multi_ids,
+        (select count(*) from main.cdc_snap_str_check) as str_cnt,
+        (select count(distinct id) from main.cdc_snap_str_check) as str_ids,
+        (select count(*) from main.cdc_snap_empty_check) as empty_cnt,
+        (select count(distinct id) from main.cdc_snap_empty_check) as empty_ids
+    into: counts
+
+  - id: counts_direct
+    if: env.TARGET == "DUCKDB"
+    connection: DUCKDB
+    query: |
+      select
+        (select count(*) from main.cdc_snap_one) as one_cnt,
+        (select count(distinct id) from main.cdc_snap_one) as one_ids,
+        (select count(*) from main.cdc_snap_multi) as multi_cnt,
+        (select count(distinct id) from main.cdc_snap_multi) as multi_ids,
+        (select count(*) from main.cdc_snap_str) as str_cnt,
+        (select count(distinct id) from main.cdc_snap_str) as str_ids,
+        (select count(*) from main.cdc_snap_empty) as empty_cnt,
+        (select count(distinct id) from main.cdc_snap_empty) as empty_ids
+    into: counts
+
+  - type: log
+    message: 'cdc snapshot counts => {store.counts}'
+
+  - type: check
+    check: int_parse(store.counts[0].one_cnt) == 3 && int_parse(store.counts[0].one_ids) == 3
+    failure_message: 'cdc_snap_one: expected 3 rows, got {store.counts[0]}'
+
+  - type: check
+    check: int_parse(store.counts[0].multi_cnt) == 6 && int_parse(store.counts[0].multi_ids) == 6
+    failure_message: 'cdc_snap_multi: expected 6 rows, got {store.counts[0]}'
+
+  - type: check
+    check: int_parse(store.counts[0].str_cnt) == 5 && int_parse(store.counts[0].str_ids) == 5
+    failure_message: 'cdc_snap_str: expected 5 rows, got {store.counts[0]}'
+
+  - type: check
+    check: int_parse(store.counts[0].empty_cnt) == 2 && int_parse(store.counts[0].empty_ids) == 2
+    failure_message: 'cdc_snap_empty: expected 2 rows, got {store.counts[0]}'
+
+  - type: log
+    message: 'CDC iceberg snapshot test PASSED'
+
+  - connection: MYSQL_GTID
+    query: |
+      DROP TABLE IF EXISTS test_db.cdc_snap_one;
+      DROP TABLE IF EXISTS test_db.cdc_snap_multi;
+      DROP TABLE IF EXISTS test_db.cdc_snap_str;
+      DROP TABLE IF EXISTS test_db.cdc_snap_empty;
+
+  - type: group
+    if: env.TARGET == "DUCKDB"
+    loop: [one, multi, str, empty]
+    steps:
+      - connection: '{env.TARGET}'
+        query: DROP TABLE IF EXISTS {env.SCHEMA}.cdc_snap_{loop.value}

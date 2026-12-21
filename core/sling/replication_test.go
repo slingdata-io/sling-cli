@@ -13,6 +13,8 @@ import (
 	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/slingdata-io/sling-cli/core/dbio/connection"
+	"github.com/slingdata-io/sling-cli/core/env"
+	"github.com/slingdata-io/sling-cli/core/secrets"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 )
@@ -1537,4 +1539,32 @@ connections:
 	rd = newConfig("PG_SCHEMALESS_TEST", "main.t")
 	assert.NoError(t, rd.ProcessWildcards())
 	assert.Equal(t, []string{"main.t"}, rd.streamsOrdered)
+}
+
+func TestPipelineLoadRefusesExecRef(t *testing.T) {
+	_, err := LoadPipelineConfig("env:\n  K: ref+exec://id\nsteps: []\n")
+	assert.ErrorIs(t, err, secrets.ErrInvalidBackend)
+	assert.Contains(t, err.Error(), `"exec" is not a valid secret backend`)
+
+	_, err = LoadPipelineConfig("steps:\n  - type: log\n    message: '{secret(\"ref+exec://id\")}'\n")
+	assert.ErrorIs(t, err, secrets.ErrInvalidBackend)
+}
+
+func TestPipelineLoadHostIsolated(t *testing.T) {
+	env.SetHostIsolated(true, "test")
+	t.Cleanup(func() { env.SetHostIsolated(false, "") })
+
+	secretFile := filepath.Join(t.TempDir(), "secret.txt")
+	assert.NoError(t, os.WriteFile(secretFile, []byte("top-secret"), 0600))
+
+	p, err := LoadPipelineConfig("env:\n  A: ${HOME}\n  T: ref+file://" + secretFile + "\nsteps: []\n")
+	if assert.NoError(t, err) {
+		assert.Equal(t, "${HOME}", p.Env["A"])
+		assert.Equal(t, "ref+file://"+secretFile, p.Env["T"])
+	}
+}
+
+func TestReplicationLoadRefusesExecRef(t *testing.T) {
+	_, err := LoadReplicationConfig("source: A\ntarget: B\nenv:\n  K: ref+exec://id\nstreams: {}\n")
+	assert.ErrorContains(t, err, `"exec" is not a valid secret backend`)
 }

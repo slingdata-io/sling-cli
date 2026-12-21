@@ -3,6 +3,7 @@ package database
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -32,7 +33,8 @@ type MySQLConn struct {
 	isCloudSQL         bool
 	localInfileEnabled bool
 	cloudSQLCleanup    func()
-	tlsRegistered      bool // a tls config is registered under sling_conn_id
+	tlsRegistered      bool   // a tls config is registered under sling_conn_id
+	dsn                string // the last DSN from GetURL, used to open the db
 }
 
 // Init initiates the object
@@ -147,7 +149,49 @@ func (conn *MySQLConn) GetURL(newURL ...string) string {
 		return connURL
 	}
 
+	conn.dsn = u.DSN
 	return u.DSN
+}
+
+// skipQueryCache reopens the db so that each session has query_cache_type=0.
+// The MySQL 5.7 query cache returns a result in the protocol format of the
+// client that cached it (MySQL bug #83346). A client that negotiated a
+// different CLIENT_DEPRECATE_EOF value then panics or gets zero rows.
+func (conn *MySQLConn) skipQueryCache() error {
+	var cacheType string
+	var cacheSize int64
+	err := conn.db.QueryRow("select @@query_cache_type, @@query_cache_size").Scan(&cacheType, &cacheSize)
+	if err != nil || cacheSize == 0 || strings.EqualFold(cacheType, "OFF") || cacheType == "0" {
+		return nil // MySQL 8+ has no query cache
+	}
+	if usePool {
+		g.Debug("query cache is on and USE_POOL is set, sessions keep the query cache")
+		return nil
+	}
+
+	cfg, err := mysql.ParseDSN(conn.dsn)
+	if err != nil {
+		return g.Error(err, "could not parse MySQL DSN")
+	}
+	if cfg.Params == nil {
+		cfg.Params = map[string]string{}
+	}
+	cfg.Params["query_cache_type"] = "0"
+
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		return g.Error(err, "could not make MySQL connector")
+	}
+	db := sqlx.NewDb(sql.OpenDB(connector), "mysql")
+	if err = db.PingContext(conn.Context().Ctx); err != nil {
+		db.Close()
+		return g.Error(err, "could not connect with query_cache_type=0")
+	}
+
+	conn.db.Close()
+	conn.db = db
+	g.Debug("query cache is on, set query_cache_type=0 for sling sessions")
+	return nil
 }
 
 func (conn *MySQLConn) Connect(timeOut ...int) (err error) {
@@ -174,6 +218,10 @@ func (conn *MySQLConn) Connect(timeOut ...int) (err error) {
 
 	err = conn.BaseConn.Connect(timeOut...)
 	if err != nil {
+		return err
+	}
+
+	if err = conn.skipQueryCache(); err != nil {
 		return err
 	}
 

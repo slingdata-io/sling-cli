@@ -131,8 +131,7 @@ core:
       SELECT * FROM (
         SELECT src.*, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY "_SLING_CDC_SEQ" DESC) as _rn
         FROM {src_table} src
-        WHERE "_SLING_SYNCED_OP" != 'D'
-      ) sub WHERE _rn = 1
+      ) sub WHERE _rn = 1 AND "_SLING_SYNCED_OP" != 'D'
     ) src
     ON ({src_tgt_pk_equal})
     WHEN MATCHED THEN UPDATE SET {set_fields}
@@ -154,8 +153,7 @@ core:
       SELECT * FROM (
         SELECT src.*, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY "_SLING_CDC_SEQ" DESC) as _rn
         FROM {src_table} src
-        WHERE "_SLING_SYNCED_OP" != 'D'
-      ) sub WHERE _rn = 1
+      ) sub WHERE _rn = 1 AND "_SLING_SYNCED_OP" != 'D'
     ) src
     ON ({src_tgt_pk_equal})
     WHEN MATCHED THEN UPDATE SET {set_fields}
@@ -194,11 +192,14 @@ metadata:
     order by owner, view_name
 
   columns: |
-    select column_name, data_type, coalesce(data_precision, data_length) as precision, data_scale as scale, data_length as maximum_length
-    from sys.all_tab_columns
-    where owner = '{schema}'
-      and table_name = '{table}'
-    order by column_id
+    select c.column_name, c.data_type, coalesce(c.data_precision, c.data_length) as precision, c.data_scale as scale, c.data_length as maximum_length,
+      case when tc.virtual_column = 'YES' then 'true' else 'false' end as is_generated
+    from sys.all_tab_columns c
+    left join sys.all_tab_cols tc
+      on tc.owner = c.owner and tc.table_name = c.table_name and tc.column_name = c.column_name
+    where c.owner = '{schema}'
+      and c.table_name = '{table}'
+    order by c.column_id
 
   # since joining in above in 'columns` slows things down
   columns_synonym: |
@@ -207,11 +208,14 @@ metadata:
       col.data_type,
       coalesce(col.data_precision, col.data_length) as precision,
       col.data_scale as scale,
-      col.data_length as maximum_length
+      col.data_length as maximum_length,
+      case when tc.virtual_column = 'YES' then 'true' else 'false' end as is_generated
     from sys.all_tab_columns col
     inner join sys.all_synonyms syn
       on syn.table_owner = col.owner
       and syn.table_name = col.table_name
+    left join sys.all_tab_cols tc
+      on tc.owner = col.owner and tc.table_name = col.table_name and tc.column_name = col.column_name
     where syn.owner = '{schema}' and syn.synonym_name = '{table}'
     order by col.column_id
 

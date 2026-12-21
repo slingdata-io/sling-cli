@@ -1,0 +1,138 @@
+# `sling auth` (SLING-762). No case needs a server or a terminal. Each case
+# uses its own SLING_HOME_DIR and clears the tokens and the agent variables.
+
+- id: 1
+  name: 'sling auth --help lists the sub-commands'
+  run: sling auth --help
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+  output_contains:
+    - login
+    - status
+    - logout
+
+- id: 2
+  name: 'sling auth login with no person and an agent prints the two commands'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    SLING_HOME_DIR="$DIR/.sling" sling auth login < /dev/null
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: '1'
+  output_contains:
+    - 'sling auth login --email <email>'
+    - 'Agent: ask the user'
+
+- id: 3
+  name: 'sling auth login --email fails fast with no server'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    SLING_HOME_DIR="$DIR/.sling" sling auth login --email a@b.co
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CONTROL_SERVER_HOST: 'https://127.0.0.1:1'
+  output_contains:
+    - 'could not reach the Sling Platform'
+
+- id: 4
+  name: 'sling auth status with no tokens exits 0'
+  run: |
+    DIR=$(mktemp -d)
+    SLING_HOME_DIR="$DIR/.sling" sling auth status
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: ''
+    AI_AGENT: ''
+    OPENCODE: ''
+    OPENCODE_SESSION: ''
+  output_contains:
+    - 'sling auth login'
+
+- id: 5
+  name: 'sling auth logout --force removes only the tokens'
+  run: |
+    DIR=$(mktemp -d)
+    mkdir -p "$DIR/.sling"
+    printf 'env:\n  SLING_CLI_TOKEN: aaa\n  OTHER: x\n  SLING_PROJECT_TOKEN: bbb\n' > "$DIR/.sling/env.yaml"
+    SLING_HOME_DIR="$DIR/.sling" sling auth logout --force
+    grep -q SLING_CLI_TOKEN "$DIR/.sling/env.yaml" && { echo 'FAIL: SLING_CLI_TOKEN stays'; exit 1; }
+    grep -q SLING_PROJECT_TOKEN "$DIR/.sling/env.yaml" && { echo 'FAIL: SLING_PROJECT_TOKEN stays'; exit 1; }
+    grep -q 'OTHER: x' "$DIR/.sling/env.yaml" || { echo 'FAIL: OTHER was removed'; exit 1; }
+    echo 'SUCCESS: tokens removed'
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: ''
+    AI_AGENT: ''
+    OPENCODE: ''
+    OPENCODE_SESSION: ''
+  output_contains:
+    - 'SUCCESS: tokens removed'
+    - 'Your account and trial stay active'
+
+- id: 6
+  name: 'sling auth logout with no person and no --force fails'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    mkdir -p "$DIR/.sling"
+    printf 'env:\n  SLING_CLI_TOKEN: aaa\n' > "$DIR/.sling/env.yaml"
+    set +e
+    SLING_HOME_DIR="$DIR/.sling" sling auth logout < /dev/null
+    code=$?
+    set -e
+    grep -q 'SLING_CLI_TOKEN: aaa' "$DIR/.sling/env.yaml" || { echo 'FAIL: env.yaml was changed'; exit 1; }
+    exit $code
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: ''
+    AI_AGENT: ''
+    OPENCODE: ''
+    OPENCODE_SESSION: ''
+  output_contains:
+    - '--force'
+  output_does_not_contain:
+    - 'FAIL'
+
+- id: 7
+  name: 'sling run with a Pro gate, no token and an agent prints the two commands'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    printf 'steps:\n  - type: log\n    message: hello\n' > "$DIR/pipeline.yaml"
+    SLING_HOME_DIR="$DIR/.sling" sling run -p "$DIR/pipeline.yaml" < /dev/null
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: '1'
+  output_contains:
+    - 'sling auth login --email <email>'
+    - '--trial cli'
+    - 'Agent: ask the user'
+
+- id: 8
+  name: 'sling run --no-input with a Pro gate prints the two commands, no agent line'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    printf 'steps:\n  - type: log\n    message: hello\n' > "$DIR/pipeline.yaml"
+    SLING_HOME_DIR="$DIR/.sling" sling run --no-input -p "$DIR/pipeline.yaml" < /dev/null
+  env:
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    CLAUDECODE: ''
+    AI_AGENT: ''
+    OPENCODE: ''
+    OPENCODE_SESSION: ''
+  output_contains:
+    - 'sling auth login --email <email>'
+    - '--trial cli'
+  output_does_not_contain:
+    - 'Agent:'

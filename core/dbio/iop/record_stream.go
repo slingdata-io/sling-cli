@@ -1,12 +1,15 @@
 package iop
 
 import (
+	"context"
+	"io"
 	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/flarco/g"
 )
@@ -801,6 +804,143 @@ func sameNames(a, b Columns) bool {
 		}
 	}
 	return true
+}
+
+// NewArrowReaderChnl writes the records as Arrow IPC streams, one part for
+// each bound of sc (FileMaxRows, FileMaxBytes). A record that does not fit in
+// the part goes in zero-copy slices, because a source can give one record for
+// a whole file. The producer writes part N+1 while the consumer reads part N.
+// A write error fails the stream and closes the pipe with it.
+func (rs *RecordStream) NewArrowReaderChnl(sc StreamConfig) (readerChn chan *BatchReader) {
+	readerChn = make(chan *BatchReader, 1)
+	ctx := rs.root().ctx.Ctx
+
+	go func() {
+		defer close(readerChn)
+
+		var (
+			mu      sync.Mutex
+			pipeW   *io.PipeWriter
+			writer  *ipc.Writer
+			br      *BatchReader
+			written int64
+		)
+
+		// a consumer that stops reading must not block the writer
+		stop := context.AfterFunc(ctx, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if pipeW != nil {
+				pipeW.CloseWithError(context.Cause(ctx))
+			}
+		})
+		defer stop()
+
+		fail := func(err error) {
+			rs.Fail(err)
+			mu.Lock()
+			defer mu.Unlock()
+			if pipeW != nil {
+				pipeW.CloseWithError(err)
+			}
+		}
+
+		newPart := func() bool {
+			pipeR, pw := io.Pipe()
+			mu.Lock()
+			pipeW = pw
+			mu.Unlock()
+			if ctx.Err() != nil {
+				pw.CloseWithError(context.Cause(ctx))
+			}
+
+			written = 0
+			br = &BatchReader{Columns: rs.Columns, Reader: pipeR}
+			select {
+			case readerChn <- br:
+			case <-ctx.Done():
+				return false
+			}
+			writer = ipc.NewWriter(&countWriter{w: pw, n: &written}, ipc.WithSchema(rs.Schema))
+			return true
+		}
+
+		closePart := func() error {
+			if writer == nil {
+				return nil
+			}
+			err := writer.Close()
+			writer = nil
+			if err != nil {
+				return g.Error(err, "could not close arrow stream writer")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return pipeW.Close()
+		}
+
+		for {
+			rec, ok := rs.Next()
+			if !ok {
+				break
+			}
+			rows := rec.NumRows()
+			rowBytes := max(TotalRecordSize(rec)/max(rows, 1), 1)
+			for offset := int64(0); offset < rows || rows == 0; {
+				if writer == nil && !newPart() {
+					rec.Release()
+					return
+				}
+
+				// the rows that fit in the rest of the part, at least one
+				n := rows - offset
+				if sc.FileMaxRows > 0 {
+					n = min(n, max(sc.FileMaxRows-br.Counter, 1))
+				}
+				if sc.FileMaxBytes > 0 {
+					n = min(n, max((sc.FileMaxBytes-written)/rowBytes, 1))
+				}
+
+				part := rec
+				if n < rows {
+					part = rec.NewSlice(offset, offset+n)
+				}
+				err := writer.Write(part)
+				if n < rows {
+					part.Release()
+				}
+				br.Counter += n
+				offset += n
+				if err != nil {
+					rec.Release()
+					fail(g.Error(err, "could not write arrow record"))
+					return
+				}
+
+				if (sc.FileMaxRows > 0 && br.Counter >= sc.FileMaxRows) || (sc.FileMaxBytes > 0 && written >= sc.FileMaxBytes) {
+					if err = closePart(); err != nil {
+						rec.Release()
+						fail(err)
+						return
+					}
+				}
+				if rows == 0 {
+					break
+				}
+			}
+			rec.Release()
+		}
+
+		if err := rs.Err(); err != nil {
+			fail(err)
+			return
+		}
+		if err := closePart(); err != nil {
+			fail(err)
+		}
+	}()
+
+	return readerChn
 }
 
 // Drain releases every record still queued or peeked, and keeps draining

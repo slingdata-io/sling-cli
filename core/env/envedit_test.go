@@ -403,3 +403,62 @@ func TestEnvFileEditorSecretProviders(t *testing.T) {
 	assert.Equal(t, in+"secret_providers: {}\n", string(b))
 	assert.ErrorContains(t, e.DeleteProvider("nope"), "did not find secret provider `nope`")
 }
+
+func TestEnvFileEditorUnsetEnv(t *testing.T) {
+	unset := func(t *testing.T, body string, keys ...string) (removed []string, got string, unchanged bool) {
+		t.Helper()
+		path := editTestPath(t, []byte(body))
+		e, err := LoadEnvEditor(path)
+		require.NoError(t, err)
+		removed, err = e.UnsetEnv(keys...)
+		require.NoError(t, err)
+		out, _ := e.Bytes()
+		require.NoError(t, e.Save(""))
+		disk, _ := os.ReadFile(path)
+		assert.Equal(t, string(out), string(disk))
+		return removed, string(disk), string(disk) == body
+	}
+
+	t.Run("one key", func(t *testing.T) {
+		body := "# top\nconnections:\n  PG: # db\n    type: postgres\n\nenv:\n  # token\n  SLING_CLI_TOKEN: abc\n  SLING_THREADS: 4 # keep\n  SLING_PROJECT_TOKEN: def\n"
+		removed, got, _ := unset(t, body, "SLING_CLI_TOKEN")
+		assert.Equal(t, []string{"SLING_CLI_TOKEN"}, removed)
+		assert.Equal(t, "# top\nconnections:\n  PG: # db\n    type: postgres\n\nenv:\n  SLING_THREADS: 4 # keep\n  SLING_PROJECT_TOKEN: def\n", got)
+	})
+
+	t.Run("last key", func(t *testing.T) {
+		removed, got, _ := unset(t, "connections:\n  PG:\n    type: postgres\nenv:\n  SLING_CLI_TOKEN: abc\n", "SLING_CLI_TOKEN")
+		assert.Equal(t, []string{"SLING_CLI_TOKEN"}, removed)
+		assert.Equal(t, "connections:\n  PG:\n    type: postgres\nenv: {}\n", got)
+	})
+
+	t.Run("two keys", func(t *testing.T) {
+		removed, got, _ := unset(t, "env:\n  SLING_CLI_TOKEN: abc\n  OTHER: x\n  SLING_PROJECT_TOKEN: def\n", "SLING_CLI_TOKEN", "SLING_PROJECT_TOKEN")
+		assert.Equal(t, []string{"SLING_CLI_TOKEN", "SLING_PROJECT_TOKEN"}, removed)
+		assert.Equal(t, "env:\n  OTHER: x\n", got)
+	})
+
+	t.Run("missing key", func(t *testing.T) {
+		removed, _, unchanged := unset(t, "env:\n  OTHER: x\n", "SLING_CLI_TOKEN")
+		assert.Empty(t, removed)
+		assert.True(t, unchanged)
+	})
+
+	t.Run("no env block", func(t *testing.T) {
+		removed, _, unchanged := unset(t, "connections:\n  PG:\n    type: postgres\n", "SLING_CLI_TOKEN")
+		assert.Empty(t, removed)
+		assert.True(t, unchanged)
+	})
+
+	t.Run("legacy variables block", func(t *testing.T) {
+		removed, got, _ := unset(t, "variables:\n  SLING_CLI_TOKEN: abc\n  OTHER: x\n", "SLING_CLI_TOKEN")
+		assert.Equal(t, []string{"SLING_CLI_TOKEN"}, removed)
+		assert.Equal(t, "variables:\n  OTHER: x\n", got)
+	})
+
+	t.Run("other case stays", func(t *testing.T) {
+		removed, _, unchanged := unset(t, "env:\n  sling_cli_token: abc\n", "SLING_CLI_TOKEN")
+		assert.Empty(t, removed)
+		assert.True(t, unchanged)
+	})
+}

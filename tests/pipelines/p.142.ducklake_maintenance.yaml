@@ -1,0 +1,156 @@
+# DuckLake target_options.maintenance: 8 change-capture cycles pile up small files,
+# then one cycle with maintenance on compacts them, expires the snapshots and deletes
+# the unreferenced files. Rows and sums must stay right.
+# Run with LAKE_MAINT='{type: ducklake, catalog_conn_string: "temp/ducklake_maint/meta.sqlite", data_path: "temp/ducklake_maint/data/"}'
+# on a clean temp/ducklake_maint folder.
+
+env:
+  TABLE: main.lake_maint
+  GLOB: temp/ducklake_maint/data/**/*.parquet
+
+steps:
+  - id: base
+    replication:
+      source: postgres
+      target: LAKE_MAINT
+      defaults:
+        mode: full-refresh
+      streams:
+        base_rows:
+          sql: select i as id, 'base' as name, i as amount, now() as _sling_synced_at from generate_series(1, 10000) i
+          object: '{env.TABLE}'
+
+  # cycle k: 100 updates, 50 deletes, 50 inserts
+  - type: group
+    id: cycles
+    loop: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - replication:
+          source: postgres
+          target: LAKE_MAINT
+          defaults:
+            mode: incremental
+            primary_key: id
+          streams:
+            events:
+              object: '{env.TABLE}'
+              target_options:
+                merge_strategy: change_capture
+              sql: |
+                with p as (select {loop.value}::int as k)
+                select e.id, e.name, e.amount, e.op as _sling_synced_op, e.seq::bigint as _sling_cdc_seq, now() as _sling_synced_at
+                from p, lateral (
+                  select i as id, 'upd' as name, i + 1000 as amount, 'U' as op, p.k * 1000 + (i - (p.k - 1) * 100) as seq
+                  from generate_series((p.k - 1) * 100 + 1, p.k * 100) i
+                  union all
+                  select i, 'tmp', 0, 'D', p.k * 1000 + 400 + (i - 5000 - (p.k - 1) * 50)
+                  from generate_series(5000 + (p.k - 1) * 50 + 1, 5000 + p.k * 50) i
+                  union all
+                  select i, 'new', i, 'I', p.k * 1000 + 600 + (i - 20000 - (p.k - 1) * 50)
+                  from generate_series(20000 + (p.k - 1) * 50 + 1, 20000 + p.k * 50) i
+                ) e
+
+  - id: before_files
+    connection: LAKE_MAINT
+    query: select count(*) + count(delete_file) as files from ducklake_list_files('ducklake', 'lake_maint', schema => 'main')
+    into: before_files
+
+  - id: before_disk
+    connection: LAKE_MAINT
+    query: select count(*) as files from glob('{env.GLOB}')
+    into: before_disk
+
+  - type: log
+    message: "before maintenance: catalog files={store.before_files[0].files}, parquet files on disk={store.before_disk[0].files}"
+
+  - type: check
+    check: int_parse(store.before_files[0].files) >= 8
+    message: "expected at least 8 files before maintenance, got {store.before_files[0].files}"
+
+  - type: command
+    command: [sleep, "2"]
+
+  # cycle 9 with maintenance on
+  - replication:
+      source: postgres
+      target: LAKE_MAINT
+      defaults:
+        mode: incremental
+        primary_key: id
+      streams:
+        events:
+          object: '{env.TABLE}'
+          target_options:
+            merge_strategy: change_capture
+            maintenance: {compact: true, min_files: 4, expire_snapshots: 1s, cleanup_files: 0s}
+          sql: |
+            with p as (select 9 as k)
+            select e.id, e.name, e.amount, e.op as _sling_synced_op, e.seq::bigint as _sling_cdc_seq, now() as _sling_synced_at
+            from p, lateral (
+              select i as id, 'upd' as name, i + 1000 as amount, 'U' as op, p.k * 1000 + (i - (p.k - 1) * 100) as seq
+              from generate_series((p.k - 1) * 100 + 1, p.k * 100) i
+              union all
+              select i, 'tmp', 0, 'D', p.k * 1000 + 400 + (i - 5000 - (p.k - 1) * 50)
+              from generate_series(5000 + (p.k - 1) * 50 + 1, 5000 + p.k * 50) i
+              union all
+              select i, 'new', i, 'I', p.k * 1000 + 600 + (i - 20000 - (p.k - 1) * 50)
+              from generate_series(20000 + (p.k - 1) * 50 + 1, 20000 + p.k * 50) i
+            ) e
+
+  - id: after_files
+    connection: LAKE_MAINT
+    query: select count(*) + count(delete_file) as files from ducklake_list_files('ducklake', 'lake_maint', schema => 'main')
+    into: after_files
+
+  - id: after_disk
+    connection: LAKE_MAINT
+    query: select count(*) as files from glob('{env.GLOB}')
+    into: after_disk
+
+  - type: log
+    message: "after maintenance: catalog files={store.after_files[0].files}, parquet files on disk={store.after_disk[0].files}"
+
+  - type: check
+    check: int_parse(store.after_files[0].files) <= 2
+    message: "expected at most 2 catalog files after maintenance, got {store.after_files[0].files}"
+
+  - type: check
+    check: int_parse(store.after_disk[0].files) < int_parse(store.before_disk[0].files)
+    message: "parquet files on disk did not drop: {store.before_disk[0].files} -> {store.after_disk[0].files}"
+
+  # the files that this compaction made obsolete stay until the next expiry: the
+  # snapshots of the live cycle are younger than expire_snapshots
+  - type: check
+    check: int_parse(store.after_disk[0].files) <= 5
+    message: "too many parquet files on disk after maintenance: {store.after_disk[0].files}"
+
+  # expected values from the events: 10000 rows, 900 updated, 450 deleted, 450 inserted
+  - id: expected
+    connection: postgres
+    query: |
+      select
+        (select sum(i) from generate_series(1, 10000) i)
+        + 900 * 1000
+        - (select sum(i) from generate_series(5001, 5450) i)
+        + (select sum(i) from generate_series(20001, 20450) i) as sum_amount
+    into: expected
+
+  - id: actual
+    connection: LAKE_MAINT
+    query: select count(*) as cnt, sum(amount) as sum_amount, count(*) filter (where id between 5001 and 5450) as deleted_present from {env.TABLE}
+    into: actual
+
+  - type: check
+    check: int_parse(store.actual[0].cnt) == 10000
+    message: "expected 10000 rows, got {store.actual[0].cnt}"
+
+  - type: check
+    check: int_parse(store.actual[0].sum_amount) == int_parse(store.expected[0].sum_amount)
+    message: "sum(amount) {store.actual[0].sum_amount} != expected {store.expected[0].sum_amount}"
+
+  - type: check
+    check: int_parse(store.actual[0].deleted_present) == 0
+    message: "deleted keys are still present"
+
+  - type: log
+    message: "SUCCESS: ducklake maintenance kept rows and cut files"

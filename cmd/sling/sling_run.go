@@ -39,6 +39,10 @@ var (
 	lookupReplication = func(id string) (r sling.ReplicationConfig, e error) { return }
 
 	runReplication func(string, *sling.Config, ...string) error = replicationRun
+
+	// the private build sets these (sling_auth..go)
+	armProPrompt = func() {}
+	proErrorHint = func() string { return "" }
 )
 
 func processRun(c *g.CliSC) (ok bool, err error) {
@@ -225,6 +229,10 @@ func processRun(c *g.CliSC) (ok bool, err error) {
 			c.Vals[k] = strings.Split(cast.ToString(v), ",")
 		case "examples":
 			showExamples = cast.ToBool(v)
+		case "no-input":
+			if cast.ToBool(v) {
+				os.Setenv("SLING_NO_INPUT", "true")
+			}
 		case "home-dir":
 			if homeDir := cast.ToString(v); homeDir != "" {
 				os.Setenv("SLING_HOME_DIR", homeDir)
@@ -309,6 +317,10 @@ func processRun(c *g.CliSC) (ok bool, err error) {
 			"SLING_RUN_MODE",
 			lo.Ternary(pipelineCfgPath != "", "pipeline", "replication"),
 		)
+	}
+
+	if !env.IsThreadChild {
+		armProPrompt()
 	}
 
 runReplication:
@@ -470,6 +482,10 @@ func runTask(cfg *sling.Config, replication *sling.ReplicationConfig) (err error
 			taskMap["target_md5"] = task.Config.TgtConnMD5()
 			taskMap["target_type"] = task.Config.TgtConn.Type
 			taskMap["stream_id"] = task.Config.StreamID()
+
+			if task.Config.SrcConn.Type.IsAPI() {
+				taskMap["source_spec"] = connection.APISpecName(cast.ToString(task.Config.SrcConn.Data["spec"]))
+			}
 		}
 
 		if projectID != "" {

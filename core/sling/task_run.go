@@ -163,6 +163,14 @@ func (t *TaskExecution) Execute() error {
 				}
 			}
 		}
+
+		// warn infinity dates that the target cannot keep
+		if t.Err == nil {
+			if hint := t.infinityHint(); hint != "" {
+				g.Warn("%s", hint)
+				newStatus = ExecStatusWarning
+			}
+		}
 	}()
 
 	select {
@@ -217,6 +225,12 @@ func (t *TaskExecution) Execute() error {
 		}
 	}
 
+	if t.Err != nil && newStatus != ExecStatusTerminated {
+		if hint := t.infinityHint(); hint != "" {
+			t.setErr(appendErrHint(t.Err, hint))
+		}
+	}
+
 	now2 := time.Now()
 	t.setEndTime(now2)
 
@@ -238,6 +252,17 @@ func (t *TaskExecution) Execute() error {
 	t.setStatus(newStatus)
 
 	return t.Err
+}
+
+// appendErrHint adds the hint to the root text of the error. Error(),
+// Debug() and ErrMsgSimple() of the result all show it.
+func appendErrHint(err error, hint string) error {
+	if E, ok := err.(*g.ErrType); ok {
+		cp := *E
+		cp.Err = E.Err + "\n\n" + hint
+		return &cp
+	}
+	return g.Error(err.Error() + "\n\n" + hint)
 }
 
 // isTimeoutDeadlinePassed reports whether SLING_TIMEOUT was configured and has elapsed.
@@ -331,10 +356,25 @@ func (t *TaskExecution) getTgtDBConn(ctx context.Context) (conn database.Connect
 
 	// merge options
 	opt := connection.AsConnOptions{UseCache: t.isUsingPool(), Extra: options}
-	conn, err = t.Config.TgtConn.AsDatabaseContext(ctx, opt)
+	tgtConn := &t.Config.TgtConn
+	if limit, ok := t.Config.duckLakeInliningDefault(); ok {
+		if t.isUsingPool() {
+			// the pool key is the connection hash, and an open session keeps its
+			// first ATTACH: a copy with the limit in its data gets its own key
+			tgtConn = tgtConn.Copy()
+			tgtConn.Data["data_inlining_limit"] = limit
+		} else {
+			options["data_inlining_limit"] = limit
+		}
+	}
+	conn, err = tgtConn.AsDatabaseContext(ctx, opt)
 	if err != nil {
 		err = g.Error(err, "Could not initialize target connection")
 		return
+	}
+
+	if tgtConn != &t.Config.TgtConn {
+		t.Config.TgtConn.Database = conn // keep the original closable
 	}
 
 	err = conn.Connect()

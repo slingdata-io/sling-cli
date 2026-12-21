@@ -2,11 +2,13 @@ package secrets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/singleflight"
@@ -261,6 +263,9 @@ func (r *Resolver) value(ctx context.Context, ref Ref) (any, error) {
 type fetchChainKey struct{}
 
 func (r *Resolver) fetch(ctx context.Context, ref Ref) ([]byte, error) {
+	if err := r.denied(ref); err != nil {
+		return nil, err
+	}
 	key := ref.Key()
 	if raw, ok := r.cached(key); ok {
 		return raw, nil
@@ -308,6 +313,9 @@ func (r *Resolver) fetch(ctx context.Context, ref Ref) ([]byte, error) {
 func (r *Resolver) prefetch(ctx context.Context, refs []Ref) error {
 	byKey := map[string]Ref{}
 	for _, ref := range refs {
+		if err := r.denied(ref); err != nil {
+			return err
+		}
 		if _, ok := r.cached(ref.Key()); !ok {
 			byKey[ref.Key()] = ref
 		}
@@ -571,6 +579,58 @@ func (r *Resolver) wrap(ref Ref, err error) error {
 	return &ResolveError{Ref: ref.Raw, Provider: name, Kind: ref.Kind, Err: fmt.Errorf("%s", r.Redact(err.Error()))}
 }
 
+// ErrDenied is the error for a backend that the process policy refuses.
+var ErrDenied = errors.New("secret backend is not allowed in this process")
+
+// Policy limits the secret backends of the whole process. The zero value
+// allows all kinds.
+type Policy struct {
+	DenyAll bool
+	Deny    []string
+	Reason  string
+}
+
+// Allows is true when the policy permits the backend kind.
+func (p Policy) Allows(kind string) bool {
+	return !p.DenyAll && !slices.Contains(p.Deny, kind)
+}
+
+var currentPolicy atomic.Pointer[Policy]
+
+// SetPolicy sets the process-wide policy.
+func SetPolicy(p Policy) { currentPolicy.Store(&p) }
+
+// CurrentPolicy returns the process-wide policy.
+func CurrentPolicy() Policy {
+	if p := currentPolicy.Load(); p != nil {
+		return *p
+	}
+	return Policy{}
+}
+
+// denied returns a *ResolveError when the policy refuses the kind of ref.
+func (r *Resolver) denied(ref Ref) error {
+	p := CurrentPolicy()
+	if p.Allows(ref.Kind) {
+		return nil
+	}
+	msg := ErrDenied.Error()
+	if p.Reason != "" {
+		msg += ": " + p.Reason
+	}
+	name := ref.Provider
+	if name == "" {
+		name = "default"
+	}
+	return &ResolveError{Ref: ref.Raw, Provider: name, Kind: ref.Kind, Err: deniedError{msg}}
+}
+
+// deniedError carries the policy text and matches ErrDenied.
+type deniedError struct{ msg string }
+
+func (e deniedError) Error() string        { return e.msg }
+func (e deniedError) Is(target error) bool { return target == ErrDenied }
+
 // ResolveError is the error of one failed reference.
 type ResolveError struct {
 	Ref      string
@@ -596,17 +656,32 @@ func HasRef(v any) bool {
 	return found
 }
 
-// Refs returns the references in v, deeply. A reference that does not
-// parse is left out.
+// Refs returns the references in v, deeply. A reference of an invalid backend
+// stays in the list, so a guard still sees it. Other references that do not
+// parse are left out.
 func Refs(v any) (refs []Ref) {
 	walkStrings(v, func(s string) {
 		for _, raw := range refsIn(s) {
-			if ref, err := ParseRef(raw); err == nil {
+			ref, err := ParseRef(raw)
+			if err == nil || errors.Is(err, ErrInvalidBackend) {
 				refs = append(refs, ref)
 			}
 		}
 	})
 	return refs
+}
+
+// CheckInvalidRefs returns the first invalid-backend error for the
+// references in v, deeply. It returns nil when there is none.
+func CheckInvalidRefs(v any) (err error) {
+	walkStrings(v, func(s string) {
+		for _, raw := range refsIn(s) {
+			if _, perr := ParseRef(raw); err == nil && errors.Is(perr, ErrInvalidBackend) {
+				err = perr
+			}
+		}
+	})
+	return err
 }
 
 // refsIn returns the whole or embedded references in s.

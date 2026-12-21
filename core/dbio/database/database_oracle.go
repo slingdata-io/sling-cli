@@ -167,17 +167,8 @@ func (conn *OracleConn) ConnString() string {
 func (conn *OracleConn) ExecMultiContext(ctx context.Context, qs ...string) (result sql.Result, err error) {
 	stmts := []string{}
 	for _, q := range qs {
-		q2 := strings.TrimRight(strings.TrimSpace(strings.ToLower(q)), ";")
-		cond1 := strings.HasPrefix(q2, "begin") && strings.HasSuffix(q2, "end")
-		cond2 := strings.Contains(q2, "execute immediate")
-		if cond1 || cond2 {
-			stmts = append(stmts, q) // PL/SQL block is one statement
-			continue
-		}
-
-		for _, sql := range ParseSQLMultiStatements(q) {
-			stmts = append(stmts, strings.TrimSuffix(sql, ";"))
-		}
+		// PL/SQL blocks stay whole and keep the ";" after END
+		stmts = append(stmts, ParseSQLMultiStatements(q, dbio.TypeDbOracle)...)
 	}
 
 	runner := statementRunner{exec: func(ctx context.Context, q string) (sql.Result, error) {

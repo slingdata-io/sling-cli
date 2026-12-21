@@ -1,10 +1,11 @@
 core:
-  cdc_truncate: null
-  cdc_truncate_soft: null
+  cdc_truncate: delete from {table}
+  cdc_truncate_soft: update {table} set _sling_synced_at = cast(current_timestamp as timestamp(6)), _sling_synced_op = 'D' where coalesce(_sling_synced_op, '') != 'D'
   create_table: |
     create table {table} (
       {col_types}
-    ) 
+    )
+    {partition_by}
     location '{location}'
     tblproperties (
       'table_type'='iceberg',
@@ -12,8 +13,6 @@ core:
       'format'='PARQUET',
       'write_compression'='ZSTD'
     )
-    {partition_by}
-    {bucket_by}
   create_table_external: |
     create external table {table} (
       {col_types}
@@ -64,7 +63,6 @@ core:
     -- ALTER TABLE {table} {col_ddl}
     select 'alter column not directly supported in Athena, must recreate table'
 
-  # Athena only supports insert (DELETE/UPDATE/MERGE only work with Iceberg tables)
   merge_insert: |
     INSERT INTO {tgt_table} ({insert_fields})
     SELECT {src_fields} FROM {src_table} src
@@ -72,13 +70,60 @@ core:
       SELECT 1 FROM {tgt_table} tgt WHERE {src_tgt_pk_equal}
     )
 
-  # Athena does not support UPDATE, UPDATE_INSERT, or DELETE_INSERT on standard tables
-  # Use Iceberg tables (TypeDbIceberg) for full merge support
-  merge_update: null
-  merge_update_insert: null
-  merge_delete_insert: null
-  merge_cdc: null
-  merge_change_capture_soft: null
+  # MERGE, UPDATE and DELETE run only on Iceberg tables (Sling creates Iceberg tables).
+  # Athena DELETE and UPDATE take no target alias, so every strategy uses MERGE.
+  merge_update: |
+    MERGE INTO {tgt_table} tgt
+    USING (SELECT {src_fields} FROM {src_table}) src
+    ON ({src_tgt_pk_equal})
+    WHEN MATCHED THEN UPDATE SET {set_fields_casted}
+
+  merge_update_insert: |
+    MERGE INTO {tgt_table} tgt
+    USING (SELECT {src_fields} FROM {src_table}) src
+    ON ({src_tgt_pk_equal})
+    WHEN MATCHED THEN UPDATE SET {set_fields_casted}
+    WHEN NOT MATCHED THEN INSERT ({insert_fields}) VALUES ({src_insert_fields_casted})
+
+  # two statements: Athena has no transaction
+  merge_delete_insert: |
+    MERGE INTO {tgt_table} tgt
+    USING (SELECT DISTINCT {src_pk_fields} FROM {src_table}) src
+    ON ({src_tgt_pk_equal})
+    WHEN MATCHED THEN DELETE;
+    INSERT INTO {tgt_table} ({insert_fields})
+    SELECT {src_fields} FROM {src_table} src
+
+  # rank all events first, then keep the latest event of each key
+  merge_change_capture: |
+    MERGE INTO {tgt_table} tgt
+    USING (
+      SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) AS _rn
+        FROM {src_table}
+      ) sub WHERE _rn = 1
+    ) src
+    ON ({src_tgt_pk_equal})
+    WHEN MATCHED AND src._sling_synced_op = 'D' THEN DELETE
+    WHEN MATCHED THEN UPDATE SET {set_fields}
+    WHEN NOT MATCHED AND src._sling_synced_op != 'D' THEN INSERT ({insert_fields}) VALUES ({src_insert_fields})
+
+  merge_change_capture_soft: |
+    MERGE INTO {tgt_table} tgt
+    USING (
+      SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) AS _rn
+        FROM {src_table}
+      ) sub WHERE _rn = 1
+    ) src
+    ON ({src_tgt_pk_equal})
+    WHEN MATCHED AND src._sling_synced_op = 'D' THEN UPDATE SET _sling_synced_at = CAST(CURRENT_TIMESTAMP AS timestamp(6)), _sling_synced_op = 'D'
+    WHEN MATCHED THEN UPDATE SET {set_fields}
+    WHEN NOT MATCHED AND src._sling_synced_op != 'D' THEN INSERT ({insert_fields}) VALUES ({src_insert_fields})
+
+  # Athena has no TRUNCATE statement
+  truncate_table: delete from {table}
+  add_column: alter table {table} add columns ({column} {type})
 
   # CTAS templates for sling build
   create_table_as: CREATE TABLE {table} {options} AS ({sql})
@@ -342,8 +387,7 @@ function:
   now: CURRENT_TIMESTAMP
 
 variable:
-  # Athena default is delete_insert since it doesn't support native MERGE
-  default_merge_strategy: delete_insert
+  default_merge_strategy: update_insert
   quote_char: '`'
   max_string_type: VARCHAR
   max_string_length: 2147483647
@@ -388,7 +432,7 @@ general_type_map:
   float: double
   integer: int
   json: string
-  smallint: smallint
+  smallint: int
   string: string
   text: string
   time: string

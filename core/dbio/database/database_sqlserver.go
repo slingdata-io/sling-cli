@@ -1534,10 +1534,20 @@ func writeCsvWithoutQuotes(path string, batch *iop.Batch, limit int) (cnt uint64
 	timestampLayout := dbio.TypeDbSQLServer.GetTemplateValue("variable.timestamp_layout")
 	Sp.SetConfig(map[string]string{"datetime_format": timestampLayout})
 
+	// bcp -w needs ` ±hh:mm` for datetimeoffset. Do not pass this layout
+	// through SetConfig: it would turn `-07:00` into `-0700`, which bcp rejects.
+	tzLayout := timestampLayout + " -07:00"
+
 	for row0 := range batch.Rows() {
 		cnt++
 		row := make([]string, len(row0))
 		for i, val := range row0 {
+			if val != nil && batch.Columns[i].Type == iop.TimestampzType {
+				if t, err := Sp.CastToTime(val); err == nil {
+					row[i] = t.Format(tzLayout)
+					continue
+				}
+			}
 			row[i] = Sp.CastToStringCSV(i, val, batch.Columns[i].Type)
 		}
 

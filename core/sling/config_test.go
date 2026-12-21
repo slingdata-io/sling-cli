@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/slingdata-io/sling-cli/core/dbio/connection"
+	"github.com/slingdata-io/sling-cli/core/dbio/database"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
@@ -363,4 +365,356 @@ func TestCheckIncrementalFileUpdateKey(t *testing.T) {
 	assert.ErrorContains(t, newTask("id").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
 	assert.ErrorContains(t, newTask("name").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
 	assert.ErrorContains(t, newTask("missing").checkIncrementalFileUpdateKey(df), "must be timestamp or date")
+}
+
+func TestLakeMaintenanceOption(t *testing.T) {
+	replication, err := UnmarshalReplication(`
+source: pg
+target: lake
+defaults:
+  mode: full-refresh
+  target_options:
+    maintenance: {compact: true, min_files: 8}
+streams:
+  public.a:
+  public.b:
+    target_options:
+      maintenance: {expire_snapshots: 7d}
+`)
+	assert.NoError(t, err)
+
+	defaults := replication.Defaults.TargetOptions.Maintenance
+	assert.True(t, *defaults.Compact)
+	assert.Equal(t, 8, *defaults.MinFiles)
+
+	a := g.Ptr(g.PtrVal(replication.Streams["public.a"]))
+	SetStreamDefaults("public.a", a, replication)
+	assert.Equal(t, defaults, a.TargetOptions.Maintenance)
+
+	b := g.Ptr(g.PtrVal(replication.Streams["public.b"]))
+	SetStreamDefaults("public.b", b, replication)
+	assert.Equal(t, "7d", *b.TargetOptions.Maintenance.ExpireSnapshots)
+	assert.Nil(t, b.TargetOptions.Maintenance.Compact)
+
+	newCfg := func(opts *TargetOptions) *Config {
+		cfg := &Config{Mode: FullRefreshMode}
+		cfg.TgtConn = connection.Connection{Type: dbio.TypeDbDuckLake}
+		cfg.SrcConn = connection.Connection{Type: dbio.TypeDbPostgres}
+		cfg.Target = Target{Object: "main.t", Options: opts}
+		return cfg
+	}
+
+	_, err = newCfg(&TargetOptions{Maintenance: &database.LakeMaintenance{MinFiles: g.Ptr(0)}}).DetermineType()
+	assert.ErrorContains(t, err, "min_files must be >= 1")
+
+	_, err = newCfg(&TargetOptions{Maintenance: &database.LakeMaintenance{Compact: g.Ptr(true)}}).DetermineType()
+	assert.NoError(t, err)
+	_, err = newCfg(nil).DetermineType()
+	assert.NoError(t, err)
+}
+
+func TestLakeMaintenanceInliningDefault(t *testing.T) {
+	compact := &database.LakeMaintenance{Compact: g.Ptr(true)}
+	cdc := g.Ptr(database.MergeStrategyChangeCapture)
+
+	newCfg := func(typ dbio.Type, mode Mode, opts *TargetOptions, data map[string]any) *Config {
+		cfg := &Config{Mode: mode}
+		cfg.TgtConn = connection.Connection{Type: typ, Data: data}
+		cfg.Target = Target{Object: "main.t", Options: opts}
+		return cfg
+	}
+
+	cases := []struct {
+		name string
+		cfg  *Config
+		want bool
+	}{
+		{"ducklake merge strategy + compact", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: compact}, nil), true},
+		{"ducklake soft strategy + compact", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: g.Ptr(database.MergeStrategyChangeCaptureSoft), Maintenance: compact}, nil), true},
+		{"ducklake change-capture mode + compact", newCfg(dbio.TypeDbDuckLake, ChangeCaptureMode, &TargetOptions{Maintenance: compact}, nil), true},
+		{"user limit set", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: compact}, map[string]any{"data_inlining_limit": 0}), false},
+		{"compact off", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: &database.LakeMaintenance{Compact: g.Ptr(false)}}, nil), false},
+		{"expire only", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc, Maintenance: &database.LakeMaintenance{ExpireSnapshots: g.Ptr("7d")}}, nil), false},
+		{"no maintenance", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: cdc}, nil), false},
+		{"no target options", newCfg(dbio.TypeDbDuckLake, ChangeCaptureMode, nil, nil), false},
+		{"incremental without change capture", newCfg(dbio.TypeDbDuckLake, IncrementalMode, &TargetOptions{MergeStrategy: g.Ptr(database.MergeStrategyUpdateInsert), Maintenance: compact}, nil), false},
+		{"full-refresh", newCfg(dbio.TypeDbDuckLake, FullRefreshMode, &TargetOptions{Maintenance: compact}, nil), false},
+		{"duckdb target", newCfg(dbio.TypeDbDuckDb, ChangeCaptureMode, &TargetOptions{MergeStrategy: cdc, Maintenance: compact}, nil), false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			limit, ok := tc.cfg.duckLakeInliningDefault()
+			assert.Equal(t, tc.want, ok)
+			if tc.want {
+				assert.Equal(t, 10000, limit)
+			}
+		})
+	}
+}
+
+func TestLakeMaintenanceInliningPoolKey(t *testing.T) {
+	conn, err := connection.NewConnection("LAKE", dbio.TypeDbDuckLake, g.M("catalog_conn_string", "meta.ducklake"))
+	assert.NoError(t, err)
+
+	// the pool key is the connection hash: copies with the limit share one key,
+	// which differs from the key without it
+	newCopy := func(limit int) *connection.Connection {
+		c := conn.Copy()
+		c.Data["data_inlining_limit"] = limit
+		return c
+	}
+	assert.Equal(t, newCopy(duckLakeCDCInliningRows).Hash(), newCopy(duckLakeCDCInliningRows).Hash())
+	assert.NotEqual(t, newCopy(duckLakeCDCInliningRows).Hash(), conn.Copy().Hash())
+	assert.NotContains(t, conn.Data, "data_inlining_limit")
+}
+
+type fakeLakeConn struct {
+	database.Connection
+	calls int
+}
+
+func (c *fakeLakeConn) Self() database.Connection { return c }
+func (c *fakeLakeConn) GetType() dbio.Type        { return dbio.TypeDbDuckLake }
+func (c *fakeLakeConn) MaintainLake(ctx context.Context, table database.Table, opts database.LakeMaintenance) (database.LakeMaintenanceResult, error) {
+	c.calls++
+	return database.LakeMaintenanceResult{Skipped: "test"}, nil
+}
+
+type fakePlainConn struct{ database.Connection }
+
+func (c *fakePlainConn) Self() database.Connection { return c }
+func (c *fakePlainConn) GetType() dbio.Type        { return dbio.TypeDbDuckDb }
+
+func TestLakeMaintainerSkips(t *testing.T) {
+	newTask := func(opts *TargetOptions) *TaskExecution {
+		cfg := &Config{Target: Target{Object: "main.t", Options: opts}}
+		return &TaskExecution{Config: cfg, Context: g.NewContext(context.Background())}
+	}
+	on := &TargetOptions{Maintenance: &database.LakeMaintenance{Compact: g.Ptr(true)}}
+
+	conn := &fakeLakeConn{}
+	task := newTask(on)
+	task.maintainLake(task.Config, conn)
+	assert.Equal(t, 1, conn.calls, "enabled option calls the maintainer")
+
+	conn = &fakeLakeConn{}
+	task = newTask(&TargetOptions{})
+	task.maintainLake(task.Config, conn)
+	assert.Equal(t, 0, conn.calls, "no option, no call")
+
+	conn = &fakeLakeConn{}
+	task = newTask(on)
+	task.Context.Cancel()
+	task.maintainLake(task.Config, conn)
+	assert.Equal(t, 0, conn.calls, "cancelled context, no call")
+
+	task = newTask(on)
+	assert.NotPanics(t, func() { task.maintainLake(task.Config, &fakePlainConn{}) }, "connection without the interface")
+}
+
+// TestDuckDirectLoad checks when a DuckDB-family stream loads into the final
+// table in one transaction, without a temp table (SLING-779).
+func TestDuckDirectLoad(t *testing.T) {
+	dir := t.TempDir()
+	newConn := func(url string, props ...string) database.Connection {
+		conn, err := database.NewConn(url, props...)
+		assert.NoError(t, err)
+		return conn
+	}
+	duckConn := newConn("duckdb://" + filepath.Join(dir, "x.duckdb"))
+	conns := map[string]database.Connection{
+		"duckdb":     duckConn,
+		"ducklake":   newConn("ducklake://", "catalog_conn_string="+filepath.Join(dir, "m.ducklake")),
+		"motherduck": newConn("motherduck://my_db", "motherduck_token=x"),
+		"lancedb":    newConn("lancedb://", "path="+dir),
+		"postgres":   newConn("postgres://u:p@localhost:5432/db"),
+		"adbc":       newConn("duckdb://"+filepath.Join(dir, "y.duckdb"), "use_adbc=true"),
+	}
+	assert.Equal(t, dbio.TypeDbDuckLake, conns["ducklake"].GetType())
+	assert.Equal(t, dbio.TypeDbMotherDuck, conns["motherduck"].GetType())
+	assert.Equal(t, dbio.TypeDbLanceDB, conns["lancedb"].GetType())
+
+	type tcase struct {
+		name   string
+		conn   string
+		mode   Mode
+		pk     bool
+		setup  func(cfg *Config)
+		env    string // SLING_DIRECT_INSERT
+		direct bool
+	}
+	cases := []tcase{
+		{name: "duckdb full-refresh", conn: "duckdb", mode: FullRefreshMode, direct: true},
+		{name: "duckdb truncate", conn: "duckdb", mode: TruncateMode, direct: true},
+		{name: "duckdb snapshot", conn: "duckdb", mode: SnapshotMode, direct: true},
+		{name: "duckdb incremental", conn: "duckdb", mode: IncrementalMode, direct: true},
+		{name: "duckdb incremental pk", conn: "duckdb", mode: IncrementalMode, pk: true},
+		{name: "duckdb backfill", conn: "duckdb", mode: BackfillMode},
+		{name: "duckdb change-capture", conn: "duckdb", mode: ChangeCaptureMode},
+		{name: "duckdb definition-only", conn: "duckdb", mode: DefinitionOnlyMode},
+		{name: "ducklake full-refresh", conn: "ducklake", mode: FullRefreshMode, direct: true},
+		{name: "ducklake incremental", conn: "ducklake", mode: IncrementalMode, direct: true},
+		{name: "ducklake incremental pk", conn: "ducklake", mode: IncrementalMode, pk: true},
+		{name: "motherduck truncate", conn: "motherduck", mode: TruncateMode, direct: true},
+		{name: "lancedb full-refresh", conn: "lancedb", mode: FullRefreshMode},
+		{name: "postgres full-refresh", conn: "postgres", mode: FullRefreshMode},
+		{name: "adbc full-refresh", conn: "adbc", mode: FullRefreshMode},
+		{name: "quack full-refresh", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.TgtConn.Data["instance"] = "quack:localhost:9494"
+		}},
+		{name: "chunk size", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Source.Options.ChunkSize = g.String("1d")
+		}},
+		{name: "chunk count", conn: "duckdb", mode: IncrementalMode, setup: func(cfg *Config) {
+			cfg.Source.Options.ChunkCount = g.Int(4)
+		}},
+		{name: "direct_insert true", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Target.Options.DirectInsert = g.Bool(true) // goes direct through IsDirectInsert
+		}},
+		{name: "direct_insert false", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Target.Options.DirectInsert = g.Bool(false)
+		}},
+		{name: "SLING_DIRECT_INSERT false", conn: "duckdb", mode: FullRefreshMode, env: "false"},
+		{name: "SLING_DIRECT_INSERT true", conn: "duckdb", mode: FullRefreshMode, env: "true", direct: true},
+		{name: "pre_merge hook", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.ReplicationStream = &ReplicationStreamConfig{Hooks: HookMap{PreMerge: []any{g.M("type", "log")}}}
+		}},
+		{name: "post_merge hook", conn: "duckdb", mode: FullRefreshMode, direct: true, setup: func(cfg *Config) {
+			cfg.ReplicationStream = &ReplicationStreamConfig{Hooks: HookMap{PostMerge: []any{g.M("type", "log")}}}
+		}},
+		{name: "user table_tmp", conn: "duckdb", mode: FullRefreshMode, setup: func(cfg *Config) {
+			cfg.Target.Options.TableTmp = "main.my_tmp"
+		}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("SLING_DIRECT_INSERT", c.env)
+			cfg := &Config{
+				Mode:   c.mode,
+				Source: Source{Conn: "SRC", Stream: "main.src", Options: &SourceOptions{}},
+				Target: Target{Conn: "TGT", Object: "main.t", Options: &TargetOptions{}},
+			}
+			cfg.SrcConn.Type = dbio.TypeDbDuckDb
+			cfg.TgtConn.Type = conns[c.conn].GetType()
+			cfg.TgtConn.Data = g.M()
+			if c.pk {
+				cfg.Source.PrimaryKeyI = []string{"id"}
+			}
+			if c.setup != nil {
+				c.setup(cfg)
+			}
+			cfg.initEvaluator()
+			assert.NoError(t, cfg.FormatTargetObjectName())
+			assert.Equal(t, c.direct, cfg.duckDirectLoad(conns[c.conn]))
+		})
+	}
+
+	// the default temp table name does not count as a user table_tmp
+	cfg := &Config{
+		Mode:   FullRefreshMode,
+		Source: Source{Conn: "SRC", Stream: "main.src", Options: &SourceOptions{}},
+		Target: Target{Conn: "TGT", Object: "main.t", Options: &TargetOptions{}},
+	}
+	cfg.TgtConn.Type = dbio.TypeDbDuckDb
+	cfg.TgtConn.Data = g.M()
+	cfg.initEvaluator()
+	assert.NoError(t, cfg.FormatTargetObjectName())
+	assert.Contains(t, cfg.Target.Options.TableTmp, "_sling_duckdb_tmp")
+	assert.False(t, cfg.Target.TmpTableSet)
+	assert.True(t, cfg.duckDirectLoad(duckConn))
+}
+
+// TestMergeInTx checks that a merge by primary key into DuckDB 1.x runs
+// without the sidecar transaction (SLING-816).
+func TestMergeInTx(t *testing.T) {
+	t.Setenv("DUCKDB_VERSION", "")
+	dir := t.TempDir()
+	newConn := func(url string, props ...string) database.Connection {
+		conn, err := database.NewConn(url, props...)
+		assert.NoError(t, err)
+		return conn
+	}
+	conns := map[string]database.Connection{
+		"duckdb 1.x":   newConn("duckdb://"+filepath.Join(dir, "a.duckdb"), "duckdb_version=1.5.5"),
+		"duckdb 2.x":   newConn("duckdb://"+filepath.Join(dir, "b.duckdb"), "duckdb_version=2.0.1"),
+		"ducklake 1.x": newConn("ducklake://", "catalog_conn_string="+filepath.Join(dir, "m.ducklake"), "duckdb_version=1.5.5"),
+		"postgres":     newConn("postgres://u:p@localhost:5432/db"),
+	}
+
+	cases := []struct {
+		conn string
+		mode Mode
+		pk   bool
+		inTx bool
+	}{
+		{"duckdb 1.x", IncrementalMode, true, false},
+		{"duckdb 1.x", BackfillMode, true, false},
+		{"duckdb 1.x", ChangeCaptureMode, true, false},
+		{"duckdb 1.x", IncrementalMode, false, true},
+		{"duckdb 1.x", FullRefreshMode, false, true},
+		{"duckdb 2.x", IncrementalMode, true, true},
+		{"ducklake 1.x", IncrementalMode, true, true},
+		{"postgres", IncrementalMode, true, true},
+	}
+	for _, c := range cases {
+		t.Run(g.F("%s/%s/pk=%t", c.conn, c.mode, c.pk), func(t *testing.T) {
+			cfg := &Config{Mode: c.mode}
+			if c.pk {
+				cfg.Source.PrimaryKeyI = []string{"id"}
+			}
+			assert.Equal(t, c.inTx, mergeInTx(cfg, conns[c.conn]))
+		})
+	}
+}
+
+func TestNeedsRowLevelDML(t *testing.T) {
+	strategy := func(s database.MergeStrategy) *database.MergeStrategy { return &s }
+
+	cases := []struct {
+		name     string
+		mode     Mode
+		pk       []string
+		strategy *database.MergeStrategy
+		dml      bool
+		merge    bool
+	}{
+		{"full-refresh", FullRefreshMode, nil, nil, false, false},
+		{"snapshot", SnapshotMode, nil, nil, false, false},
+		{"incremental no pk", IncrementalMode, nil, nil, false, false},
+		{"incremental pk default", IncrementalMode, []string{"id"}, nil, true, true},
+		{"incremental pk insert", IncrementalMode, []string{"id"}, strategy(database.MergeStrategyInsert), false, true},
+		{"incremental pk update", IncrementalMode, []string{"id"}, strategy(database.MergeStrategyUpdate), true, true},
+		{"backfill pk", BackfillMode, []string{"id"}, nil, true, false},
+		{"backfill no pk", BackfillMode, nil, nil, false, false},
+		{"truncate", TruncateMode, nil, nil, true, false},
+		{"change-capture", ChangeCaptureMode, []string{"id"}, nil, true, true},
+	}
+
+	iceberg := &database.IcebergConn{}
+	iceberg.BaseConn.Type = dbio.TypeDbIceberg
+	postgres := &database.PostgresConn{}
+	postgres.BaseConn.Type = dbio.TypeDbPostgres
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Mode: tc.mode}
+			cfg.Source.PrimaryKeyI = tc.pk
+			cfg.Target.Options = &TargetOptions{MergeStrategy: tc.strategy}
+
+			assert.Equal(t, tc.dml, cfg.needsRowLevelDML())
+			assert.Equal(t, tc.merge, cfg.needsMergeByPK())
+			assert.Equal(t, tc.merge, cfg.icebergNeedsMerge(iceberg))
+			assert.False(t, cfg.icebergNeedsMerge(postgres))
+		})
+	}
+
+	cfg := &Config{Mode: IncrementalMode}
+	cfg.Target.Options = &TargetOptions{}
+	assert.Equal(t, "mode 'incremental' with primary_key (merge strategy update_insert)", cfg.rowLevelDMLOperation("update_insert"))
+	cfg.Target.Options = &TargetOptions{MergeStrategy: strategy(database.MergeStrategyUpdate)}
+	assert.Equal(t, "mode 'incremental' with primary_key (merge strategy update)", cfg.rowLevelDMLOperation("update_insert"))
+	cfg.Mode = ChangeCaptureMode
+	assert.Equal(t, "mode 'change-capture'", cfg.rowLevelDMLOperation("update_insert"))
 }

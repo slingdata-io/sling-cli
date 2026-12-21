@@ -1,0 +1,86 @@
+# The DuckDB merge engine (merge_engine=duckdb) must keep the column types of
+# the stream: '00123' stays a string, '' stays empty, decimals and microseconds stay exact.
+source: postgres
+target: '{target}'
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.iceberg_typed_src;
+        CREATE TABLE public.iceberg_typed_src (
+          id int primary key,
+          code varchar(10),
+          amount numeric(18,4),
+          ts timestamp,
+          note text
+        );
+        INSERT INTO public.iceberg_typed_src (id, code, amount, ts, note) VALUES
+          (1, '00123', 12345.6789, '2024-02-29 23:59:59.123456', 'a'),
+          (2, '', 0.0001, '1999-12-31 00:00:00', ''),
+          (3, NULL, -99999999999999.9999, NULL, NULL);
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: check
+      id: target_check
+      check: lower(target.name) != "iceberg_gcp" && lower(target.name) != "iceberg_sql" && lower(target.name) != "iceberg_glue"
+      failure_message: skipping duckdb verify for {target.name}
+      on_failure: break
+
+    - type: query
+      connection: '{target}'
+      query: |
+        select count(*) as cnt, count(distinct id) as did,
+               count(*) filter (where id = 1 and code = '00456' and amount = 1.23) as id1,
+               count(*) filter (where id = 1 and strftime(ts, '%f') = '123456') as id1_ts,
+               count(*) filter (where id = 2 and code = '' and code is not null and note = '' and note is not null) as id2,
+               count(*) filter (where id = 3 and code is null and amount = -99999999999999.9999) as id3,
+               count(*) filter (where id = 4 and code = '0000') as id4
+        from iceberg_catalog.public.iceberg_typed
+      into: counts
+
+    - type: log
+      message: 'iceberg typed merge counts => { store.counts[0] }'
+
+    - type: check
+      check: int_parse(store.counts[0].cnt) == 4 && int_parse(store.counts[0].did) == 4
+      message: 'expected 4 distinct rows, got {store.counts[0]}'
+
+    - type: check
+      check: int_parse(store.counts[0].id1) == 1 && int_parse(store.counts[0].id1_ts) == 1
+      message: 'id=1 should be updated and keep its microseconds, got {store.counts[0]}'
+
+    - type: check
+      check: int_parse(store.counts[0].id2) == 1 && int_parse(store.counts[0].id3) == 1 && int_parse(store.counts[0].id4) == 1
+      message: 'string and decimal values changed in the merge, got {store.counts[0]}'
+
+    - type: log
+      message: 'iceberg typed merge OK'
+
+streams:
+  seed:
+    sql: select id, code, amount, ts, note from public.iceberg_typed_src
+    object: public.iceberg_typed
+    mode: full-refresh
+    primary_key: [id]
+
+  merge:
+    sql: select id, code, amount, ts, note from public.iceberg_typed_src
+    object: public.iceberg_typed
+    mode: incremental
+    primary_key: [id]
+    hooks:
+      pre:
+        - type: query
+          connection: '{source.name}'
+          query: |
+            UPDATE public.iceberg_typed_src SET code = '00456', amount = 1.2300 WHERE id = 1;
+            INSERT INTO public.iceberg_typed_src (id, code, amount, ts, note) VALUES (4, '0000', 4.0000, '2024-03-01 00:00:00.5', 'd');
+
+env:
+  target: ${TARGET}

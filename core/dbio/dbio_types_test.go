@@ -208,3 +208,27 @@ func TestFirebirdTemplateWideTypes(t *testing.T) {
 	assert.Equal(t, "timez", tpl.NativeTypeMap["time with time zone"])
 	assert.Equal(t, "timestampz", tpl.NativeTypeMap["timestamp with time zone"])
 }
+
+func TestColumnsTemplateIsGenerated(t *testing.T) {
+	get := func(tp Type) map[string]string {
+		tpl, err := tp.Template(true)
+		require.NoError(t, err, tp)
+		return tpl.Metadata
+	}
+
+	for _, tp := range []Type{TypeDbSQLServer, TypeDbAzure, TypeDbMySQL, TypeDbMariaDB, TypeDbPostgres, TypeDbOracle} {
+		assert.Contains(t, get(tp)["columns"], "as is_generated", tp)
+	}
+	for _, tp := range []Type{TypeDbSQLServer, TypeDbOracle} {
+		assert.Contains(t, get(tp)["columns_synonym"], "as is_generated", tp)
+	}
+
+	assert.NotContains(t, get(TypeDbSQLServer)["columns"], "'timestamp'")
+	assert.NotContains(t, get(TypeDbMySQL)["columns"], "'%GENERATED%'")
+	assert.NotContains(t, get(TypeDbMariaDB)["columns"], "'%GENERATED%'")
+	assert.NotContains(t, get(TypeDbPostgres)["columns"], "attgenerated")
+
+	for _, tp := range []Type{TypeDbStarRocks, TypeDbRedshift} {
+		assert.NotContains(t, get(tp)["columns"], "is_generated", tp)
+	}
+}

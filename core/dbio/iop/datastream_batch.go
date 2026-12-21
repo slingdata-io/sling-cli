@@ -136,11 +136,9 @@ func (b *Batch) Close() {
 	if b.flushTimer != nil {
 		b.flushTimer.Stop()
 	}
-	bwTail := b.ds.copyBwRows(b.tail)
 	close(b.chunks)
 	b.flushMu.Unlock()
 
-	b.ds.sendBwRows(bwTail)
 	if !b.ds.NoDebug {
 		g.Trace("closed %s", b.ID())
 	}
@@ -150,19 +148,10 @@ func (b *Batch) Close() {
 // When the iteration ends, the batch drops the tail and Previous. Read the batch once.
 func (b *Batch) Rows() iter.Seq[[]any] {
 	return func(yield func([]any) bool) {
-		defer func() {
-			b.mu.Lock()
-			b.tail, b.Previous = nil, nil
-			b.mu.Unlock()
-		}()
+		defer b.release()
 		send := func(rows [][]any) bool {
 			for i, row := range rows {
-				for _, f := range b.transforms {
-					row = f(row)
-				}
-				for len(row) < len(b.Columns) {
-					row = append(row, nil)
-				}
+				row = b.shapeRow(row)
 				rows[i] = row
 				atomic.AddUint64(&b.ds.Count, 1)
 				if !yield(row) {
@@ -179,6 +168,49 @@ func (b *Batch) Rows() iter.Seq[[]any] {
 		}
 		send(b.tail) // Close sets the tail before it closes chunks
 	}
+}
+
+// Chunks gives the rows of the batch in the chunks that the producer sent, with
+// the batch transforms. The consumer owns each chunk. Do not mix with Rows.
+func (b *Batch) Chunks() iter.Seq[[][]any] {
+	return func(yield func([][]any) bool) {
+		defer b.release()
+		send := func(rows [][]any) bool {
+			if len(rows) == 0 {
+				return true
+			}
+			for i, row := range rows {
+				rows[i] = b.shapeRow(row)
+			}
+			atomic.AddUint64(&b.ds.Count, uint64(len(rows)))
+			return yield(rows)
+		}
+
+		for chunk := range b.chunks {
+			if !send(chunk) {
+				return
+			}
+		}
+		send(b.tail)
+	}
+}
+
+// shapeRow applies the batch transforms and pads the row to the batch columns.
+func (b *Batch) shapeRow(row []any) []any {
+	for _, f := range b.transforms {
+		row = f(row)
+	}
+	for len(row) < len(b.Columns) {
+		row = append(row, nil)
+	}
+	return row
+}
+
+// release drops the tail and Previous after the consumer read the batch.
+func (b *Batch) release() {
+	b.mu.Lock()
+	b.tail, b.Previous = nil, nil
+	b.mu.Unlock()
 }
 
 func (b *Batch) Closed() bool {
@@ -284,6 +316,9 @@ func (b *Batch) Push(row []any) {
 	}
 	b.pending = append(b.pending, row)
 	b.Count++
+	if b.ds.bwOn {
+		b.ds.Bytes.Add(b.ds.rowBytes(row)) // before the consumer can change the row
+	}
 	full := len(b.pending) >= RowChunkSize
 	b.mu.Unlock()
 
@@ -326,14 +361,12 @@ func (b *Batch) flush() {
 			return
 		}
 
-		bwChunk := b.ds.copyBwRows(chunk)
 		select {
 		case b.chunks <- chunk:
 			b.mu.Lock()
 			b.pending = make([][]any, 0, RowChunkSize)
 			b.mu.Unlock()
 			b.flushMu.Unlock()
-			b.ds.sendBwRows(bwChunk)
 			return
 		case <-b.closing: // Close gives the pending rows as the tail
 			b.flushMu.Unlock()
@@ -365,10 +398,8 @@ func (b *Batch) flushIdle() {
 		return
 	}
 
-	bwChunk := b.ds.copyBwRows(b.pending)
 	select {
 	case b.chunks <- b.pending:
-		go b.ds.sendBwRows(bwChunk)
 		b.pending = make([][]any, 0, RowChunkSize)
 	default:
 		b.flushTimer.Reset(RowChunkWait) // the consumer is busy

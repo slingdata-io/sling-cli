@@ -306,7 +306,7 @@ func TestResolverCredentialRedaction(t *testing.T) {
 	assert.Equal(t, "***", r.Redact("provider-token-xyz"))
 }
 
-func TestFileAndExecProviders(t *testing.T) {
+func TestFileProvider(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "secrets.yaml"), []byte("pg:\n  password: file-pass\n"), 0600))
 	r := NewResolver(Options{BaseDir: dir})
@@ -319,16 +319,39 @@ func TestFileAndExecProviders(t *testing.T) {
 	v, err = r.Resolve(ctx, "ref+file://"+filepath.Join(dir, "secrets.yaml")+"#pg/password")
 	require.NoError(t, err)
 	assert.Equal(t, "file-pass", v)
+}
 
-	v, err = r.Resolve(ctx, "ref+exec://echo?arg=exec-value")
+func TestResolverExecInvalid(t *testing.T) {
+	r := NewResolver(Options{})
+	_, err := r.Resolve(context.Background(), "ref+exec://echo?arg=x")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidBackend)
+	assert.ErrorContains(t, err, `"exec" is not a valid secret backend`)
+	assert.NotContains(t, err.Error(), "not installed")
+	assert.NotContains(t, Kinds(), "exec")
+}
+
+func TestResolverPolicy(t *testing.T) {
+	t.Cleanup(func() { SetPolicy(Policy{}) })
+	ctx := context.Background()
+
+	SetPolicy(Policy{Deny: []string{"fake"}})
+	r := NewResolver(Options{})
+	_, err := r.Resolve(ctx, "ref+fake://token")
+	assert.ErrorIs(t, err, ErrDenied)
+	_, err = r.ResolveValue(ctx, map[string]any{"a": "ref+fake://token", "b": "ref+fake://api_key"})
+	assert.ErrorIs(t, err, ErrDenied)
+	assert.Nil(t, fakeInstance("~fake"), "no provider is built")
+
+	SetPolicy(Policy{DenyAll: true, Reason: "test"})
+	_, err = r.Resolve(ctx, "ref+fake://token")
+	assert.ErrorIs(t, err, ErrDenied)
+	assert.ErrorContains(t, err, "test")
+
+	SetPolicy(Policy{})
+	v, err := r.Resolve(ctx, "ref+fake://api_key")
 	require.NoError(t, err)
-	assert.Equal(t, "exec-value", v)
-
-	_, err = r.Resolve(ctx, "ref+exec://no-such-binary-xyz")
-	assert.ErrorContains(t, err, `"no-such-binary-xyz" is not installed`)
-
-	_, err = r.Resolve(ctx, "ref+exec://sh?arg=-c&arg=echo%20oops%20>%262%3B%20exit%203")
-	assert.ErrorContains(t, err, "sh failed: oops")
+	assert.Equal(t, "key-abcdef", v)
 }
 
 func TestParseConfig(t *testing.T) {
@@ -346,6 +369,9 @@ func TestParseConfig(t *testing.T) {
 	assert.ErrorContains(t, err, `secret provider "x" has no type`)
 	_, err = ParseConfig(map[string]map[string]any{"x": {"type": "nope"}})
 	assert.ErrorContains(t, err, `unknown type "nope"`)
+	_, err = ParseConfig(map[string]map[string]any{"x": {"type": "exec"}})
+	assert.ErrorIs(t, err, ErrInvalidBackend)
+	assert.ErrorContains(t, err, `secret provider "x": "exec" is not a valid secret backend`)
 	_, err = ParseConfig(map[string]map[string]any{"x": {"type": "fake", "token": "op://a/b/c"}})
 	assert.ErrorContains(t, err, "cannot be a secret reference")
 

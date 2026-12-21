@@ -1,0 +1,46 @@
+# arrow lane CLI suite cases 806 and 807: infinity / -infinity dates into
+# ClickHouse ADBC (SLING-189)
+#
+# env: SOURCE, TARGET, SCHEMA (set by the suite entries in
+# tests/suite.cli.arrow.yaml). The lane sends the Arrow sentinel values of the
+# source driver and the target rejects them. The run must fail with the general
+# hint, which has no column names.
+source: '{SOURCE}'
+target: '{TARGET}'
+
+defaults:
+  mode: full-refresh
+
+hooks:
+  start:
+    - type: query
+      connection: '{SOURCE}'
+      query: |
+        DROP TABLE IF EXISTS {SCHEMA}.arrow_inf_806;
+        CREATE TABLE {SCHEMA}.arrow_inf_806 (id int, d date, ts timestamp);
+        INSERT INTO {SCHEMA}.arrow_inf_806 VALUES
+          (1, 'infinity', 'infinity'),
+          (2, '-infinity', '-infinity'),
+          (3, '2024-01-02', '2024-01-02 03:04:05');
+
+    - type: query
+      connection: '{TARGET}'
+      query: 'DROP TABLE IF EXISTS default.arrow_inf_806'
+
+  end:
+    - type: query
+      connection: '{SOURCE}'
+      query: 'DROP TABLE IF EXISTS {SCHEMA}.arrow_inf_806'
+
+    - type: query
+      connection: '{TARGET}'
+      query: 'DROP TABLE IF EXISTS default.arrow_inf_806'
+
+streams:
+  '{SCHEMA}.arrow_inf_806':
+    object: default.arrow_inf_806
+
+env:
+  SOURCE: ${SOURCE}
+  TARGET: ${TARGET}
+  SCHEMA: ${SCHEMA}

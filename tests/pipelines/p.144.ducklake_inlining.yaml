@@ -1,0 +1,133 @@
+# DuckLake data inlining default for change-capture: 10 micro-batches of 2k events.
+# With maintenance compact, Sling attaches with DATA_INLINING_ROW_LIMIT 10000 so the
+# batches stay in the catalog until the gate flushes them. A control table runs the same
+# cycles without maintenance. Rows and sums must be right in both.
+# Run with LAKE_INLINE='{type: ducklake, catalog_conn_string: "temp/ducklake_inline/meta.sqlite", data_path: "temp/ducklake_inline/data/"}'
+# on a clean temp/ducklake_inline folder.
+
+env:
+  TABLE: main.lake_inline
+  CTL: main.lake_inline_ctl
+  GLOB: temp/ducklake_inline/data/main/lake_inline/*.parquet
+
+steps:
+  - id: base
+    replication:
+      source: postgres
+      target: LAKE_INLINE
+      defaults:
+        mode: full-refresh
+      streams:
+        base_rows:
+          sql: select i as id, 'base' as name, i as amount, now() as _sling_synced_at from generate_series(1, 15000) i
+          object: '{env.TABLE}'
+        base_rows_ctl:
+          sql: select i as id, 'base' as name, i as amount, now() as _sling_synced_at from generate_series(1, 15000) i
+          object: '{env.CTL}'
+
+  - id: base_disk
+    connection: LAKE_INLINE
+    query: select count(*) as files from glob('{env.GLOB}')
+    into: base_disk
+
+  # cycle k: 1000 updates, 500 deletes, 500 inserts (2000 events)
+  - type: group
+    id: cycles
+    loop: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - replication:
+          source: postgres
+          target: LAKE_INLINE
+          defaults:
+            mode: incremental
+            primary_key: id
+            target_options:
+              merge_strategy: change_capture
+          streams:
+            events:
+              object: '{env.TABLE}'
+              target_options:
+                maintenance: {compact: true, min_files: 6}
+              sql: &events |
+                with p as (select {loop.value}::int as k)
+                select e.id, e.name, e.amount, e.op as _sling_synced_op, e.seq::bigint as _sling_cdc_seq, now() as _sling_synced_at
+                from p, lateral (
+                  select i as id, 'upd' as name, i + 1000 as amount, 'U' as op, p.k * 10000 + (i - (p.k - 1) * 1000) as seq
+                  from generate_series((p.k - 1) * 1000 + 1, p.k * 1000) i
+                  union all
+                  select i, 'tmp', 0, 'D', p.k * 10000 + 2000 + (i - 10000 - (p.k - 1) * 500)
+                  from generate_series(10000 + (p.k - 1) * 500 + 1, 10000 + p.k * 500) i
+                  union all
+                  select i, 'new', i, 'I', p.k * 10000 + 4000 + (i - 20000 - (p.k - 1) * 500)
+                  from generate_series(20000 + (p.k - 1) * 500 + 1, 20000 + p.k * 500) i
+                ) e
+            events_ctl:
+              object: '{env.CTL}'
+              sql: *events
+
+      - id: cycle_files
+        connection: LAKE_INLINE
+        query: |
+          select
+            (select sum(file_count + delete_file_count) from ducklake_table_info('ducklake') where table_name = 'lake_inline') as files,
+            (select sum(file_count + delete_file_count) from ducklake_table_info('ducklake') where table_name = 'lake_inline_ctl') as ctl_files,
+            (select count(*) from glob('{env.GLOB}')) as parquet,
+            (select count(*) from {env.TABLE}) as cnt
+        into: cycle_files
+
+      # cycle 1 inlines its rows: at most the delete file of the batch lands on disk
+      # (DuckLake 1.0 writes it, DuckLake 1.1 inlines the deletes too)
+      - type: check
+        if: int_parse(loop.value) == 1
+        check: int_parse(store.cycle_files[0].parquet) <= int_parse(store.base_disk[0].files) + 1
+        message: "cycle 1 wrote data files: {store.base_disk[0].files} -> {store.cycle_files[0].parquet}"
+
+      - type: log
+        message: "cycle {loop.value}: catalog files={store.cycle_files[0].files} control files={store.cycle_files[0].ctl_files} parquet of table on disk={store.cycle_files[0].parquet} rows={store.cycle_files[0].cnt}"
+
+  # expected: 15000 rows - 5000 deleted + 5000 inserted; 10000 rows updated (+1000 each)
+  - id: expected
+    connection: postgres
+    query: |
+      select
+        (select sum(i) from generate_series(1, 15000) i)
+        + 10000 * 1000
+        - (select sum(i) from generate_series(10001, 15000) i)
+        + (select sum(i) from generate_series(20001, 25000) i) as sum_amount
+    into: expected
+
+  - id: actual
+    connection: LAKE_INLINE
+    query: |
+      select
+        (select count(*) from {env.TABLE}) as cnt,
+        (select sum(amount) from {env.TABLE}) as sum_amount,
+        (select count(*) from {env.TABLE} where id between 10001 and 15000) as deleted_present,
+        (select count(*) from {env.CTL}) as ctl_cnt,
+        (select sum(amount) from {env.CTL}) as ctl_sum_amount,
+        (select sum(file_count + delete_file_count) from ducklake_table_info('ducklake') where table_name = 'lake_inline') as files,
+        (select sum(file_count + delete_file_count) from ducklake_table_info('ducklake') where table_name = 'lake_inline_ctl') as ctl_files
+    into: actual
+
+  - type: check
+    check: int_parse(store.actual[0].cnt) == 15000
+    message: "expected 15000 rows, got {store.actual[0].cnt}"
+
+  - type: check
+    check: int_parse(store.actual[0].sum_amount) == int_parse(store.expected[0].sum_amount)
+    message: "sum(amount) {store.actual[0].sum_amount} != expected {store.expected[0].sum_amount}"
+
+  - type: check
+    check: int_parse(store.actual[0].deleted_present) == 0
+    message: "deleted keys are still present"
+
+  - type: check
+    check: int_parse(store.actual[0].ctl_cnt) == 15000 && int_parse(store.actual[0].ctl_sum_amount) == int_parse(store.expected[0].sum_amount)
+    message: "control table rows {store.actual[0].ctl_cnt} sum {store.actual[0].ctl_sum_amount}"
+
+  - type: check
+    check: int_parse(store.actual[0].files) < int_parse(store.actual[0].ctl_files)
+    message: "compacted files {store.actual[0].files} not below control {store.actual[0].ctl_files}"
+
+  - type: log
+    message: "SUCCESS: ducklake inlined micro-batches flushed"

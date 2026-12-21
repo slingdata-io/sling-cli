@@ -1,0 +1,182 @@
+# Iceberg target: a new source column is added to the table (SLING-822).
+#   - An incremental merge (primary key) writes the new column.
+#   - An incremental append (no primary key) writes the new column.
+#   - With add_new_columns: false, Sling warns and does not add the column.
+# Run with TARGET=<iceberg connection>. Needs POSTGRES.
+# Drop public.iceberg_newcol_merge and public.iceberg_newcol_append before and after.
+
+env:
+  TARGET: ${TARGET}
+
+steps:
+  - id: setup
+    connection: postgres
+    query: |
+      DROP TABLE IF EXISTS public.iceberg_newcol_src;
+      CREATE TABLE public.iceberg_newcol_src (id int PRIMARY KEY, name text, updated_at timestamp);
+      INSERT INTO public.iceberg_newcol_src VALUES
+        (1, 'a', '2026-01-01 00:00:01'),
+        (2, 'b', '2026-01-01 00:00:02');
+
+  - connection: duckdb
+    query: |
+      DROP TABLE IF EXISTS main.iceberg_newcol_merge_check;
+      DROP TABLE IF EXISTS main.iceberg_newcol_append_check;
+
+  - id: run1
+    type: group
+    steps:
+      - replication:
+          source: postgres
+          target: '{env.TARGET}'
+          defaults:
+            mode: incremental
+            primary_key: [id]
+            update_key: updated_at
+          streams:
+            public.iceberg_newcol_src:
+              object: public.iceberg_newcol_merge
+
+      - replication:
+          source: postgres
+          target: '{env.TARGET}'
+          defaults:
+            mode: incremental
+            update_key: updated_at
+          streams:
+            public.iceberg_newcol_src:
+              object: public.iceberg_newcol_append
+
+  # new column, one new row and one updated row
+  - connection: postgres
+    query: |
+      ALTER TABLE public.iceberg_newcol_src ADD COLUMN notes text;
+      INSERT INTO public.iceberg_newcol_src VALUES (3, 'c', '2026-01-02 00:00:03', 'note-3');
+      UPDATE public.iceberg_newcol_src SET notes = 'note-2', updated_at = '2026-01-02 00:00:02' WHERE id = 2;
+
+  - id: run2
+    type: group
+    steps:
+      - replication:
+          source: postgres
+          target: '{env.TARGET}'
+          defaults:
+            mode: incremental
+            primary_key: [id]
+            update_key: updated_at
+          streams:
+            public.iceberg_newcol_src:
+              object: public.iceberg_newcol_merge
+
+      - replication:
+          source: postgres
+          target: '{env.TARGET}'
+          defaults:
+            mode: incremental
+            update_key: updated_at
+          streams:
+            public.iceberg_newcol_src:
+              object: public.iceberg_newcol_append
+
+  # read the tables back through Sling: DuckDB cannot attach a SQL catalog
+  - id: readback
+    replication:
+      source: '{env.TARGET}'
+      target: duckdb
+      defaults:
+        mode: full-refresh
+      streams:
+        public.iceberg_newcol_merge:
+          object: main.iceberg_newcol_merge_check
+        public.iceberg_newcol_append:
+          object: main.iceberg_newcol_append_check
+
+  - id: merge_actual
+    connection: duckdb
+    query: |
+      select
+        count(*) as cnt,
+        count(distinct id) as ids,
+        count(*) filter (where id = 1 and notes is null) as n1,
+        max(notes) filter (where id = 2) as n2,
+        max(notes) filter (where id = 3) as n3
+      from main.iceberg_newcol_merge_check
+    into: merge_actual
+
+  - id: append_actual
+    connection: duckdb
+    query: |
+      select
+        count(*) filter (where id = 3 and notes = 'note-3') as n3,
+        count(*) filter (where id = 2 and notes = 'note-2') as n2,
+        count(*) filter (where id = 1 and notes is null) as n1
+      from main.iceberg_newcol_append_check
+    into: append_actual
+
+  - type: log
+    message: 'new column => merge {store.merge_actual} append {store.append_actual}'
+
+  - type: check
+    check: int_parse(store.merge_actual[0].cnt) == 3 && int_parse(store.merge_actual[0].ids) == 3
+    failure_message: 'merge: expected 3 rows with 3 ids, got {store.merge_actual[0]}'
+
+  - type: check
+    check: store.merge_actual[0].n2 == "note-2" && store.merge_actual[0].n3 == "note-3" && int_parse(store.merge_actual[0].n1) == 1
+    failure_message: 'merge: wrong notes, got {store.merge_actual[0]}'
+
+  - type: check
+    check: int_parse(store.append_actual[0].n3) == 1 && int_parse(store.append_actual[0].n2) == 1 && int_parse(store.append_actual[0].n1) == 1
+    failure_message: 'append: wrong notes, got {store.append_actual[0]}'
+
+  # another new column, with add_new_columns off: warn, do not add
+  - connection: postgres
+    query: |
+      ALTER TABLE public.iceberg_newcol_src ADD COLUMN extra text;
+      UPDATE public.iceberg_newcol_src SET extra = 'x', updated_at = '2026-01-03 00:00:01' WHERE id = 1;
+
+  - id: run3
+    replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: incremental
+        primary_key: [id]
+        update_key: updated_at
+      streams:
+        public.iceberg_newcol_src:
+          object: public.iceberg_newcol_merge
+          target_options:
+            add_new_columns: false
+
+  - id: readback2
+    replication:
+      source: '{env.TARGET}'
+      target: duckdb
+      defaults:
+        mode: full-refresh
+      streams:
+        public.iceberg_newcol_merge:
+          object: main.iceberg_newcol_merge_check
+
+  - id: extra_actual
+    connection: duckdb
+    query: |
+      select
+        (select count(*) from information_schema.columns where table_name = 'iceberg_newcol_merge_check' and column_name = 'extra') as extra_cols,
+        (select count(*) from main.iceberg_newcol_merge_check) as cnt
+    into: extra_actual
+
+  - type: check
+    check: int_parse(store.extra_actual[0].extra_cols) == 0 && int_parse(store.extra_actual[0].cnt) == 3
+    failure_message: 'add_new_columns false: expected no extra column and 3 rows, got {store.extra_actual[0]}'
+
+  - type: log
+    message: 'SUCCESS: iceberg new column'
+
+  - connection: postgres
+    query: DROP TABLE IF EXISTS public.iceberg_newcol_src
+
+  - connection: duckdb
+    query: |
+      DROP TABLE IF EXISTS main.iceberg_newcol_merge_check;
+      DROP TABLE IF EXISTS main.iceberg_newcol_append_check;

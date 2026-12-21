@@ -963,6 +963,94 @@ func TestArrowDecimalFit(t *testing.T) {
 	}
 }
 
+// ArrowReader sends the rows of a record in chunks. All rows arrive in order,
+// an IPC error comes after the rows before it, and a cancel stops the loop.
+func TestArrowReaderChunkedRows(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	writeStream := func(sizes ...int) []byte {
+		var buf bytes.Buffer
+		w := ipc.NewWriter(&buf, ipc.WithSchema(schema))
+		next := int64(0)
+		for _, size := range sizes {
+			bld := array.NewInt64Builder(memory.DefaultAllocator)
+			for range size {
+				bld.Append(next)
+				next++
+			}
+			arr := bld.NewArray()
+			rec := array.NewRecordBatch(schema, []arrow.Array{arr}, int64(size))
+			require.NoError(t, w.Write(rec))
+			rec.Release()
+			arr.Release()
+		}
+		require.NoError(t, w.Close())
+		return buf.Bytes()
+	}
+	collect := func(data []byte) (ids []int64, err error) {
+		ds := NewDatastreamContext(context.Background(), nil)
+		if err = ds.ConsumeArrowReaderStream(bytes.NewReader(data)); err != nil {
+			return nil, err
+		}
+		for row := range ds.Rows() {
+			ids = append(ids, cast.ToInt64(row[0]))
+		}
+		return ids, ds.Err()
+	}
+
+	t.Run("all rows in order", func(t *testing.T) {
+		ids, err := collect(writeStream(1, 256, 1000, 257, 255))
+		require.NoError(t, err)
+		require.Len(t, ids, 1+256+1000+257+255)
+		for i, id := range ids {
+			require.EqualValues(t, i, id)
+		}
+	})
+
+	t.Run("error after the rows before it", func(t *testing.T) {
+		data := writeStream(100, 300, 50)
+		a, err := NewArrowReader(bytes.NewReader(data[:len(data)-80]), nil) // cut inside record 3
+		require.NoError(t, err)
+
+		var ids []int64
+		var gotErr error
+		for chunk := range a.nextRows {
+			require.LessOrEqual(t, len(chunk.rows), RowChunkSize)
+			for _, row := range chunk.rows {
+				ids = append(ids, cast.ToInt64(row[0]))
+			}
+			if chunk.err != nil {
+				gotErr = chunk.err
+			} else {
+				require.NoError(t, gotErr, "no rows after the error")
+			}
+		}
+		require.Error(t, gotErr)
+		require.Len(t, ids, 400, "rows of records 1-2 come before the error")
+		for i, id := range ids {
+			require.EqualValues(t, i, id)
+		}
+	})
+
+	t.Run("cancel stops the loop", func(t *testing.T) {
+		a, err := NewArrowReader(bytes.NewReader(writeStream(1000, 1000, 1000)), nil)
+		require.NoError(t, err)
+		<-a.nextRows // the loop is running, and blocks on a full channel
+		a.Context.Cancel()
+
+		closed := make(chan struct{})
+		go func() {
+			for range a.nextRows { // the loop closes the channel when it stops
+			}
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the read loop did not stop after the cancel")
+		}
+	})
+}
+
 // A corrupt arrow stream must end in an error, never in a panic or a short
 // result. Bad binary offsets pass the ipc reader and panic in the row loop.
 func TestArrowReaderCorruptStream(t *testing.T) {
@@ -1021,4 +1109,49 @@ func TestArrowReaderCorruptStream(t *testing.T) {
 		_, err := collect(nil)
 		assert.Error(t, err)
 	})
+}
+
+func BenchmarkArrowReaderRows(b *testing.B) {
+	const total = 300000
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+		{Name: "name", Type: arrow.BinaryTypes.String},
+	}, nil)
+	var buf bytes.Buffer
+	w := ipc.NewWriter(&buf, ipc.WithSchema(schema))
+	for range total / 10000 {
+		ids := array.NewInt64Builder(memory.DefaultAllocator)
+		names := array.NewStringBuilder(memory.DefaultAllocator)
+		for i := range 10000 {
+			ids.Append(int64(i))
+			names.Append("abc")
+		}
+		idArr, nameArr := ids.NewArray(), names.NewArray()
+		rec := array.NewRecordBatch(schema, []arrow.Array{idArr, nameArr}, 10000)
+		if err := w.Write(rec); err != nil {
+			b.Fatal(err)
+		}
+		rec.Release()
+		idArr.Release()
+		nameArr.Release()
+	}
+	if err := w.Close(); err != nil {
+		b.Fatal(err)
+	}
+	data := buf.Bytes()
+
+	b.ReportAllocs()
+	for range b.N {
+		ds := NewDatastreamContext(context.Background(), nil)
+		if err := ds.ConsumeArrowReaderStream(bytes.NewReader(data)); err != nil {
+			b.Fatal(err)
+		}
+		n := 0
+		for range ds.Rows() {
+			n++
+		}
+		if n != total {
+			b.Fatalf("got %d rows", n)
+		}
+	}
 }

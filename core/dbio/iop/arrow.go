@@ -38,7 +38,9 @@ type ArrowReader struct {
 
 	selectedColIndices []int
 	colMap             map[string]int
-	nextRow            chan nextRow
+	nextRows           chan nextRows
+	pending            [][]any // consumer side: rows of the current chunk
+	chunk              [][]any // reader loop side: rows not sent yet
 	schema             *arrow.Schema
 	columns            Columns
 	causer             streamCauser // nil when the source cannot explain a broken stream
@@ -58,10 +60,18 @@ func (a *ArrowReader) cause(err error) error {
 	return a.causer.Cause(err)
 }
 
+// nextRows is a chunk of rows, or an error that follows the rows sent before it.
+type nextRows struct {
+	rows [][]any
+	err  error
+}
+
 // sendErr gives err to the consumer, unless it stopped reading.
+// The rows read before the error go first.
 func (a *ArrowReader) sendErr(err error) {
+	a.flushChunk()
 	select {
-	case a.nextRow <- nextRow{err: err}:
+	case a.nextRows <- nextRows{err: err}:
 	case <-a.Context.Ctx.Done():
 	}
 }
@@ -86,7 +96,7 @@ func NewArrowFileReader(reader *os.File, selected []string) (a *ArrowReader, err
 
 	a = &ArrowReader{
 		IpcFileReader: ipcFileReader,
-		nextRow:       make(chan nextRow, 10),
+		nextRows:      make(chan nextRows, 10),
 		Context:       ctx,
 		Memory:        mem,
 	}
@@ -130,9 +140,9 @@ func NewArrowReader(reader io.Reader, selected []string) (a *ArrowReader, err er
 	mem := memory.NewGoAllocator()
 
 	a = &ArrowReader{
-		nextRow: make(chan nextRow, 10),
-		Context: ctx,
-		Memory:  mem,
+		nextRows: make(chan nextRows, 10),
+		Context:  ctx,
+		Memory:   mem,
 	}
 	a.causer, _ = reader.(streamCauser)
 
@@ -284,47 +294,17 @@ func (a *ArrowReader) readRowsLoop() {
 		if r := recover(); r != nil {
 			a.sendErr(a.cause(g.Error("panic occurred while reading arrow rows! %v\n%s", r, string(debug.Stack()))))
 		}
-		close(a.nextRow)
+		close(a.nextRows)
 	}()
 
 	// Read all records
-
 	for a.IpcReader.Next() {
 		record := a.IpcReader.Record()
-
-		// Process all rows in the record
-		numRows := int(record.NumRows())
-		numCols := int(record.NumCols())
-
-		// Create selected columns slice
-		selectedCols := make([]arrow.Array, len(a.selectedColIndices))
-		for j, idx := range a.selectedColIndices {
-			if idx < numCols {
-				selectedCols[j] = record.Column(idx)
-			}
-		}
-
-		// Process rows
-		for rowIdx := 0; rowIdx < numRows; rowIdx++ {
-			row := make([]any, len(a.selectedColIndices))
-
-			for j, arr := range selectedCols {
-				if arr != nil && arr.Len() > rowIdx {
-					val := GetValueFromArrowArray(arr, rowIdx)
-					row[j] = val
-				}
-			}
-
-			select {
-			case a.nextRow <- nextRow{row: row}:
-			case <-a.Context.Ctx.Done(): // the consumer stopped reading
-				record.Release()
-				return
-			}
-		}
-
-		// Release the record after processing
+		ok := a.sendRecordRows(record)
 		record.Release()
+		if !ok {
+			return // the consumer stopped reading
+		}
 	}
 
 	// a truncated or failed stream ends Next() like a clean one
@@ -338,7 +318,7 @@ func (a *ArrowReader) readFileRowsLoop() {
 		if r := recover(); r != nil {
 			a.sendErr(g.Error("panic occurred while reading arrow rows! %v\n%s", r, string(debug.Stack())))
 		}
-		close(a.nextRow)
+		close(a.nextRows)
 	}()
 
 	// Read all records
@@ -348,57 +328,86 @@ func (a *ArrowReader) readFileRowsLoop() {
 			a.sendErr(g.Error(err, "could not read record"))
 			return
 		}
-
-		// Process all rows in the record
-		numRows := int(record.NumRows())
-		numCols := int(record.NumCols())
-
-		// Create selected columns slice
-		selectedCols := make([]arrow.Array, len(a.selectedColIndices))
-		for j, idx := range a.selectedColIndices {
-			if idx < numCols {
-				selectedCols[j] = record.Column(idx)
-			}
-		}
-
-		// Process rows
-		for rowIdx := 0; rowIdx < numRows; rowIdx++ {
-			row := make([]any, len(a.selectedColIndices))
-
-			for j, arr := range selectedCols {
-				if arr != nil && arr.Len() > rowIdx {
-					val := GetValueFromArrowArray(arr, rowIdx)
-					row[j] = val
-				}
-			}
-
-			a.nextRow <- nextRow{row: row}
-		}
-
-		// Release the record after processing
+		ok := a.sendRecordRows(record)
 		record.Release()
+		if !ok {
+			return // the consumer stopped reading
+		}
 	}
 }
 
-// nextFunc blocks on the row channel: the reader loop closes it when the last
-// row is pushed, and the context closes the wait on a cancel. The old polling
-// loop both slept 10 ms per row and read `done` from the other goroutine.
-func (a *ArrowReader) nextFunc(it *Iterator) bool {
-	select {
-	case nextRow, ok := <-a.nextRow:
-		if !ok {
-			// channel is closed, no more rows
+// sendRecordRows sends the rows of the record in chunks of at most RowChunkSize.
+// It returns false when the consumer stopped reading.
+func (a *ArrowReader) sendRecordRows(record arrow.RecordBatch) bool {
+	numRows := int(record.NumRows())
+	numCols := int(record.NumCols())
+
+	// Create selected columns slice
+	selectedCols := make([]arrow.Array, len(a.selectedColIndices))
+	for j, idx := range a.selectedColIndices {
+		if idx < numCols {
+			selectedCols[j] = record.Column(idx)
+		}
+	}
+
+	for rowIdx := 0; rowIdx < numRows; rowIdx++ {
+		row := make([]any, len(a.selectedColIndices))
+
+		for j, arr := range selectedCols {
+			if arr != nil && arr.Len() > rowIdx {
+				row[j] = GetValueFromArrowArray(arr, rowIdx)
+			}
+		}
+
+		a.chunk = append(a.chunk, row)
+		if len(a.chunk) >= RowChunkSize && !a.flushChunk() {
 			return false
 		}
-		if err := nextRow.err; err != nil {
-			it.Context.CaptureErr(g.Error(err, "could not read Arrow row"))
-			return false
-		}
-		it.Row = nextRow.row
+	}
+
+	return a.flushChunk()
+}
+
+// flushChunk sends the rows that are not sent yet. It returns false when the
+// consumer stopped reading.
+func (a *ArrowReader) flushChunk() bool {
+	if len(a.chunk) == 0 {
 		return true
-	case <-it.Context.Ctx.Done():
+	}
+	select {
+	case a.nextRows <- nextRows{rows: a.chunk}:
+		a.chunk = make([][]any, 0, RowChunkSize)
+		return true
+	case <-a.Context.Ctx.Done():
 		return false
 	}
+}
+
+// nextFunc serves the rows of the current chunk, then blocks on the chunk
+// channel: the reader loop closes it when the last row is sent, and the
+// context closes the wait on a cancel. The old polling loop both slept 10 ms
+// per row and read `done` from the other goroutine.
+func (a *ArrowReader) nextFunc(it *Iterator) bool {
+	for len(a.pending) == 0 {
+		select {
+		case next, ok := <-a.nextRows:
+			if !ok {
+				// channel is closed, no more rows
+				return false
+			}
+			if err := next.err; err != nil {
+				it.Context.CaptureErr(g.Error(err, "could not read Arrow row"))
+				return false
+			}
+			a.pending = next.rows
+		case <-it.Context.Ctx.Done():
+			return false
+		}
+	}
+
+	it.Row, a.pending[0] = a.pending[0], nil
+	a.pending = a.pending[1:]
+	return true
 }
 
 // arrowRecordWriter is the subset of *ipc.FileWriter / *ipc.Writer we use,

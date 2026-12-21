@@ -94,8 +94,12 @@ var cliAssist = &g.CliSC{
 // cliSkills is the `sling skills` top-level command.
 var cliSkills = &g.CliSC{
 	Name:                "skills",
-	Description:         "Print the Sling skills for the current agent session",
+	Description:         "Print the Sling skills, or write them to a harness skills folder",
 	ExecuteWithoutFlags: true,
+	Flags: []g.Flag{
+		{Name: "export", Type: "string", Description: "write every skill (SKILL.md + reference files) to DIR"},
+		{Name: "setup", Type: "string", Description: "write the sling/SKILL.md pointer skill to DIR (a harness skills folder)"},
+	},
 	PosFlags: []g.Flag{
 		{Name: "refs...", ShortName: "", Type: "string", Description: "skill or skill/FILE.md"},
 	},
@@ -132,16 +136,47 @@ func processAssist(c *g.CliSC) (ok bool, err error) {
 	return ok, err
 }
 
-// processSkills writes only to stdout. It changes no files.
+// processSkills prints skills, or writes them to a harness skills folder with
+// --export / --setup.
 func processSkills(c *g.CliSC) (ok bool, err error) {
 	ok = true
-	catalog := assist.NewSkillCatalog()
+	vals := flatVals(c)
+	exportDir := strings.TrimSpace(cast.ToString(vals["export"]))
+	setupDir := strings.TrimSpace(cast.ToString(vals["setup"]))
+	if exportDir != "" && setupDir != "" {
+		return ok, g.Error("use either --export or --setup, not both")
+	}
 
 	refs := []string{}
 	if v := strings.TrimSpace(cast.ToString(c.Vals["refs..."])); v != "" {
 		refs = append(refs, v)
 	}
 	refs = append(refs, flaggy.TrailingArguments...)
+
+	if exportDir != "" {
+		if len(refs) > 0 {
+			return ok, g.Error("--export takes no skill references")
+		}
+		names, err := assist.NewSkillCatalog().Export(exportDir)
+		if err != nil {
+			return ok, err
+		}
+		fmt.Fprintf(os.Stdout, "%s Exported %d skills to %s\n", env.GreenString("✓"), len(names), env.CyanString(exportDir))
+		return ok, nil
+	}
+	if setupDir != "" {
+		if len(refs) > 0 {
+			return ok, g.Error("--setup takes no skill references")
+		}
+		skillPath, err := assist.WritePointerSkill(setupDir)
+		if err != nil {
+			return ok, err
+		}
+		fmt.Fprintf(os.Stdout, "%s Wrote %s\n", env.GreenString("✓"), env.CyanString(skillPath))
+		return ok, nil
+	}
+
+	catalog := assist.NewSkillCatalog()
 
 	if len(refs) == 0 {
 		text, err := catalog.Index(core.Version)

@@ -702,7 +702,8 @@ Automatically replaced at execution:
 - `{MM}` - 2-digit month
 - `{DD}` - 2-digit day
 - `{HH}` - 2-digit hour (24-hour)
-- `{ISO8601}` - ISO 8601 format
+- `{mm}` - 2-digit minute
+- `{ss}` - 2-digit second
 
 ### Partition Variables (Parquet Files)
 

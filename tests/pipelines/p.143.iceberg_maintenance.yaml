@@ -1,0 +1,123 @@
+# Iceberg target_options.maintenance: 6 change-capture cycles pile up data and
+# equality-delete files, then one cycle with maintenance on compacts them and
+# expires the old snapshots. Rows and sums must stay right.
+# Run with TARGET=<iceberg connection> on a missing table (drop it first).
+
+env:
+  TABLE: public.lake_maint_iceberg
+  TARGET: ${TARGET}
+
+steps:
+  # first run makes the table (incremental + primary key)
+  - id: base
+    replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: incremental
+        primary_key: id
+      streams:
+        base_rows:
+          sql: select i as id, 'base' as name, i as amount, now() as _sling_synced_at from generate_series(1, 1000) i
+          object: '{env.TABLE}'
+
+  # cycle k: 20 updates, 10 deletes, 10 inserts
+  - type: group
+    id: cycles
+    loop: [1, 2, 3, 4, 5, 6]
+    steps:
+      - replication:
+          source: postgres
+          target: '{env.TARGET}'
+          defaults:
+            mode: incremental
+            primary_key: id
+          streams:
+            events:
+              object: '{env.TABLE}'
+              target_options:
+                merge_strategy: change_capture
+              sql: |
+                with p as (select {loop.value}::int as k)
+                select e.id, e.name, e.amount, e.op as _sling_synced_op, e.seq::bigint as _sling_cdc_seq, now() as _sling_synced_at
+                from p, lateral (
+                  select i as id, 'upd' as name, i + 1000 as amount, 'U' as op, p.k * 1000 + (i - (p.k - 1) * 20) as seq
+                  from generate_series((p.k - 1) * 20 + 1, p.k * 20) i
+                  union all
+                  select i, 'tmp', 0, 'D', p.k * 1000 + 100 + (i - 500 - (p.k - 1) * 10)
+                  from generate_series(500 + (p.k - 1) * 10 + 1, 500 + p.k * 10) i
+                  union all
+                  select i, 'new', i, 'I', p.k * 1000 + 200 + (i - 2000 - (p.k - 1) * 10)
+                  from generate_series(2000 + (p.k - 1) * 10 + 1, 2000 + p.k * 10) i
+                ) e
+
+  # cycle 7 with maintenance on
+  - replication:
+      source: postgres
+      target: '{env.TARGET}'
+      defaults:
+        mode: incremental
+        primary_key: id
+      streams:
+        events:
+          object: '{env.TABLE}'
+          target_options:
+            merge_strategy: change_capture
+            maintenance: {compact: true, min_files: 4, expire_snapshots: 1s, cleanup_files: 0s}
+          sql: |
+            with p as (select 7 as k)
+            select e.id, e.name, e.amount, e.op as _sling_synced_op, e.seq::bigint as _sling_cdc_seq, now() as _sling_synced_at
+            from p, lateral (
+              select i as id, 'upd' as name, i + 1000 as amount, 'U' as op, p.k * 1000 + (i - (p.k - 1) * 20) as seq
+              from generate_series((p.k - 1) * 20 + 1, p.k * 20) i
+              union all
+              select i, 'tmp', 0, 'D', p.k * 1000 + 100 + (i - 500 - (p.k - 1) * 10)
+              from generate_series(500 + (p.k - 1) * 10 + 1, 500 + p.k * 10) i
+              union all
+              select i, 'new', i, 'I', p.k * 1000 + 200 + (i - 2000 - (p.k - 1) * 10)
+              from generate_series(2000 + (p.k - 1) * 10 + 1, 2000 + p.k * 10) i
+            ) e
+
+  # expected from the events: 1000 rows, 140 updated, 70 deleted, 70 inserted
+  - id: expected
+    connection: postgres
+    query: |
+      select
+        (select sum(i) from generate_series(1, 1000) i)
+        + 140 * 1000
+        - (select sum(i) from generate_series(501, 570) i)
+        + (select sum(i) from generate_series(2001, 2070) i) as sum_amount
+    into: expected
+
+  # read the table back through Sling: DuckDB cannot attach a SQL catalog
+  - replication:
+      source: '{env.TARGET}'
+      target: duckdb
+      defaults:
+        mode: full-refresh
+      streams:
+        '{env.TABLE}':
+          object: main.lake_maint_iceberg_check
+
+  - id: actual
+    connection: duckdb
+    query: select count(*) as cnt, sum(amount) as sum_amount, count(*) filter (where id between 501 and 570) as deleted_present from main.lake_maint_iceberg_check
+    into: actual
+
+  - type: check
+    check: int_parse(store.actual[0].cnt) == 1000
+    message: "expected 1000 rows, got {store.actual[0].cnt}"
+
+  - type: check
+    check: int_parse(store.actual[0].sum_amount) == int_parse(store.expected[0].sum_amount)
+    message: "sum(amount) {store.actual[0].sum_amount} != expected {store.expected[0].sum_amount}"
+
+  - type: check
+    check: int_parse(store.actual[0].deleted_present) == 0
+    message: "deleted keys are still present"
+
+  - type: log
+    message: "SUCCESS: iceberg maintenance kept rows"
+
+  - connection: duckdb
+    query: drop table if exists main.lake_maint_iceberg_check

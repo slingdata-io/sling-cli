@@ -27,6 +27,7 @@ import (
 
 	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
+	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -379,6 +380,110 @@ func TestOAuth2FlowValidation(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to get token")
 	}
+}
+
+// The platform gives a fresh access token with expiry in Unix seconds, and no client secrets.
+func TestOAuth2StoredTokenExpiry(t *testing.T) {
+	future := time.Now().Add(time.Hour).Truncate(time.Second)
+	tests := []struct {
+		name   string
+		expiry any
+		loaded bool
+	}{
+		{"unix_int", future.Unix(), true},
+		{"unix_float", float64(future.Unix()), true},
+		{"unix_string", cast.ToString(future.Unix()), true},
+		{"rfc3339", future.UTC().Format(time.RFC3339), true},
+		{"expired_unix", time.Now().Add(-time.Hour).Unix(), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ac := &APIConnection{
+				Context: g.NewContext(context.Background()),
+				State: &APIState{
+					Env:   make(map[string]string),
+					State: make(map[string]any),
+					Secrets: map[string]any{
+						"access_token":  "token-abc",
+						"refresh_token": "refresh-abc",
+						"token_type":    "Bearer",
+						"expiry":        tt.expiry,
+					},
+				},
+				Spec: Spec{Authentication: Authentication{
+					"type":               AuthTypeOAuth2,
+					"flow":               OAuthFlowAuthorizationCode,
+					"client_id":          `{coalesce(secrets.client_id, "")}`,
+					"client_secret":      `{coalesce(secrets.client_secret, "")}`,
+					"authentication_url": "http://127.0.0.1:1/token",
+				}},
+				evaluator: iop.NewEvaluator(g.ArrStr("env", "state", "secrets", "auth", "response", "request", "sync")),
+			}
+
+			authenticator, err := ac.MakeAuthenticator()
+			require.NoError(t, err)
+			authOAuth := authenticator.(*AuthenticatorOAuth2)
+			authOAuth.conn = ac
+
+			tok, err := authOAuth.LoadToken()
+			require.NoError(t, err)
+			assert.Equal(t, "token-abc", tok.AccessToken)
+			assert.Equal(t, tt.loaded, tok.Valid())
+			if !tt.loaded {
+				return
+			}
+			assert.True(t, tok.Expiry.Equal(future))
+
+			err = authOAuth.Authenticate(ac.Context.Ctx, &ac.State.Auth)
+			require.NoError(t, err)
+			assert.Equal(t, "token-abc", ac.State.Auth.Token)
+		})
+	}
+}
+
+// The runner error names the provider cause, for example invalid_client.
+func TestOAuth2RefreshErrorCause(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":"invalid_client"}`))
+	}))
+	defer srv.Close()
+
+	prev := env.IsRunnerMode
+	env.IsRunnerMode = true
+	defer func() { env.IsRunnerMode = prev }()
+
+	ac := &APIConnection{
+		Context: g.NewContext(context.Background()),
+		State: &APIState{
+			Env:   make(map[string]string),
+			State: make(map[string]any),
+			Secrets: map[string]any{
+				"access_token":  "token-abc",
+				"refresh_token": "refresh-abc",
+			},
+		},
+		Spec: Spec{Authentication: Authentication{
+			"type":               AuthTypeOAuth2,
+			"flow":               OAuthFlowAuthorizationCode,
+			"client_id":          `{coalesce(secrets.client_id, "")}`,
+			"client_secret":      `{coalesce(secrets.client_secret, "")}`,
+			"authentication_url": srv.URL + "/token",
+		}},
+		evaluator: iop.NewEvaluator(g.ArrStr("env", "state", "secrets", "auth", "response", "request", "sync")),
+	}
+
+	authenticator, err := ac.MakeAuthenticator()
+	require.NoError(t, err)
+	authOAuth := authenticator.(*AuthenticatorOAuth2)
+	authOAuth.conn = ac
+
+	err = authOAuth.Authenticate(ac.Context.Ctx, &ac.State.Auth)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Stored refresh token is invalid")
+	assert.Contains(t, err.Error(), "invalid_client")
 }
 
 func TestOAuth2AuthorizationURLField(t *testing.T) {

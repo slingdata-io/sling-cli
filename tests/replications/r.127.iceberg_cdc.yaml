@@ -41,11 +41,11 @@ hooks:
       message: 'iceberg cdc counts => { store.counts[0] }'
 
     - type: check
-      check: int_parse(store.counts[0].cnt) == 3
-      message: 'expected 3 rows (1 updated, 1 deleted, 1 inserted, 1 unchanged), got {store.counts[0].cnt}'
+      check: int_parse(store.counts[0].cnt) == 2
+      message: 'expected 2 rows (ids 1 and 4: 1 updated, 2 and 3 deleted, 4 inserted), got {store.counts[0].cnt}'
 
     - type: check
-      check: int_parse(store.counts[0].did) == 3
+      check: int_parse(store.counts[0].did) == 2
       message: 'duplicate PKs after CDC merge'
 
     - type: query
@@ -65,6 +65,15 @@ hooks:
     - type: check
       check: int_parse(store.row_2[0].cnt) == 0
       message: 'id=2 should be hard-deleted'
+
+    - type: query
+      connection: '{target}'
+      query: select count(*) as cnt from iceberg_catalog.public.iceberg_cdc_merge where id = 3
+      into: row_3
+
+    - type: check
+      check: int_parse(store.row_3[0].cnt) == 0
+      message: 'id=3 should be hard-deleted (update then delete in one batch)'
 
     - type: query
       connection: '{target}'
@@ -93,6 +102,8 @@ streams:
         UNION ALL SELECT 2, 'Bob', 200, now(), 'D', 2
         UNION ALL SELECT 4, 'Diana', 400, now(), 'I', 3
         UNION ALL SELECT 1, 'Alice Final', 175, now(), 'U', 4
+        UNION ALL SELECT 3, 'Charlie Updated', 350, now(), 'U', 5
+        UNION ALL SELECT 3, 'Charlie Updated', 350, now(), 'D', 6
       ) e
       where {incremental_where_cond}
     object: public.iceberg_cdc_merge

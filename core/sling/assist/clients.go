@@ -184,11 +184,18 @@ func writeCanonicalBundle(skillNames []string) error {
 // example the sub-files of the old full sling skill). Shared by
 // writeCanonicalBundle and AutoRefresh.
 func syncCanonicalSkill(name string) (changed bool, err error) {
-	root := CanonicalSkillsDir()
 	wantFiles, err := InstalledSkillFiles(name)
 	if err != nil {
 		return false, err
 	}
+	return syncSkillFiles(CanonicalSkillsDir(), name, wantFiles)
+}
+
+// syncSkillFiles writes wantFiles (keyed by path relative to root, e.g.
+// "sling/SKILL.md") under root. Existing files are overwritten when their
+// content differs. Files under root/name that are not in wantFiles are removed
+// (for example stale supporting docs from an older version).
+func syncSkillFiles(root, name string, wantFiles map[string][]byte) (changed bool, err error) {
 	for rel, want := range wantFiles {
 		dst := filepath.Join(root, filepath.FromSlash(rel))
 		got, _ := os.ReadFile(dst)

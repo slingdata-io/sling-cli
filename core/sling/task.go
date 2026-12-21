@@ -1,11 +1,15 @@
 package sling
 
 import (
+	"maps"
 	"math"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/dustin/go-humanize"
 	"github.com/flarco/g"
@@ -52,6 +56,9 @@ type TaskExecution struct {
 	cleanupFuncs   []func()
 	cleanedUp      bool
 	cdcTruncate    bool // WriteToDb empties the target table first
+	keepTgtOpen    bool // the cleanup drops the temp table but keeps the target connection open
+
+	skipLakeMaintenance bool // set while writing the non-last chunks of an initial snapshot
 }
 
 // ExecutionStatus is an execution status object
@@ -472,7 +479,9 @@ func (t *TaskExecution) setGetMetadata() (metadata iop.Metadata) {
 	return metadata
 }
 
-func (t *TaskExecution) isUsingPool() bool {
+func (t *TaskExecution) isUsingPool() bool { return usingPool() }
+
+func usingPool() bool {
 	if val := os.Getenv("SLING_POOL"); val != "" {
 		return cast.ToBool(val)
 	}
@@ -729,9 +738,13 @@ func ErrorHelper(err error, connTypes ...dbio.Type) (helpString string) {
 
 		switch {
 		case contains("trying to read a database file with version number") && contains("created with an newer version of duckdb"):
-			helpString = "A newer DuckDB (2.0 or later) made this database file. Set `duckdb_version` (or the DUCKDB_VERSION env var) to 2.0 or later. To make files that older DuckDB versions can open, set the `storage_version` property (for example `v1.5.6`). See https://docs.slingdata.io/connections/database-connections/duckdb"
+			helpString = "A DuckDB 2.x made this database file, and this run used DuckDB 1.x. Sling picks the DuckDB version from the file when `duckdb_version` and DUCKDB_VERSION are not set. Remove the pin, or set it to 2.0.1. To make files that DuckDB 1.x can open, set `storage_version: v1.5.0`. See https://docs.slingdata.io/connections/database-connections/duckdb"
 		case contains("written with a storage version greater than the latest version supported"):
-			helpString = "A newer DuckDB (2.0 or later) wrote this file. For DuckLake, this happens when DuckDB 2.0 writes to a catalog that is a DuckDB file. Set `duckdb_version` (or the DUCKDB_VERSION env var) to 2.0 or later."
+			helpString = "A newer DuckDB (2.0 or later) wrote this file. For DuckLake, this happens when DuckDB 2.0 writes to a catalog that is a DuckDB file. Set `duckdb_version` (or the DUCKDB_VERSION env var) to 2.0 or later. After a DuckDB 2.x write, DuckDB 1.x cannot open a DuckLake catalog that is a DuckDB file."
+		case contains("cannot initialize database with storage version") && contains("lower than what the database itself uses"):
+			helpString = "A DuckDB 2.x upgraded this database file (for example a DuckLake catalog that is a DuckDB file). The storage version of an existing file cannot go down. Remove `storage_version` (or the STORAGE_VERSION option of the ATTACH). DuckDB 1.x cannot open the file after a DuckDB 2.x upgrade."
+		case contains("ducklake catalog version mismatch") && contains("catalog version is 1.1"):
+			helpString = "A DuckDB 2.x made or migrated this DuckLake catalog (version 1.1), and DuckDB 1.x cannot read it. Remove the `duckdb_version` (or DUCKDB_VERSION) pin, or set it to 2.0.1."
 		case contains("deprecated lambda arrow"):
 			helpString = "DuckDB 2.0 disabled the single-arrow lambda syntax (`x -> x + 1`). Use `lambda x: x + 1` in your SQL."
 		case contains("merge into command cannot affect the same target row more than once"):
@@ -790,4 +803,96 @@ func ErrorHelper(err error, connTypes ...dbio.Type) (helpString string) {
 		}
 	}
 	return
+}
+
+// infinityDateErrors are the error texts (lower case) that a date column with
+// infinity values can cause on a target.
+var infinityDateErrors = []string{
+	"infinity",
+	"parsing time",
+	"out of allowed date",
+	"incorrect date value",
+	"incorrect datetime value",
+	"cast specification",
+	"is not recognized",
+	"date value out of range",
+	"out of range for type date",
+	"invalid date",
+}
+
+// arrowInfinitySentinels are the numbers that Arrow date and timestamp
+// columns use for infinity. The lane does not count them, so an error text
+// that holds one gives a general hint.
+var arrowInfinitySentinels = []string{
+	"2147483647", "-2147483647", "-2147483648", "-2147472692", "-2147472691",
+	"9223372036854775807", "-9223372036854775807", "-9223372036854775808",
+	"-9222425352054775809",
+}
+
+// infinityHint returns advice for infinity date values, or "" for none.
+// An empty errText means that the run succeeded.
+func infinityHint(counts map[string]int64, tgtType dbio.Type, errText string) string {
+	// SQLite and D1 keep the text
+	if !tgtType.IsDb() || g.In(tgtType, dbio.TypeDbSQLite, dbio.TypeDbD1) {
+		return ""
+	}
+
+	errText = strings.ToLower(errText)
+	if errText != "" && !slices.ContainsFunc(infinityDateErrors, func(s string) bool { return strings.Contains(errText, s) }) {
+		return ""
+	}
+
+	cause := "The target may keep wrong dates:"
+	if errText != "" {
+		cause = "This may be the cause of the error:"
+	}
+	const docs = "See https://docs.slingdata.io/concepts/replication/transforms"
+
+	if len(counts) == 0 {
+		if errText == "" || !slices.ContainsFunc(arrowInfinitySentinels, func(s string) bool { return strings.Contains(errText, s) }) {
+			return ""
+		}
+		return g.F("The source may have infinity date values. Sling cannot load them into %s. "+
+			"This may be the cause of the error. "+
+			"In the source query, change these dates to NULL or to a date that the target accepts.", tgtType)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(g.F("The source has infinity date values. Sling cannot load them into %s. %s\n", tgtType, cause))
+	names := slices.Sorted(maps.Keys(counts))
+	for _, name := range names {
+		unit := "values"
+		if counts[name] == 1 {
+			unit = "value"
+		}
+		sb.WriteString(g.F("  column %q: %d %s\n", name, counts[name], unit))
+	}
+
+	key := func(name string) string {
+		if strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' }) {
+			return strconv.Quote(name)
+		}
+		return name
+	}
+
+	sb.WriteString("To load NULL in their place, add a transform:\n  transforms:\n")
+	for _, name := range names {
+		sb.WriteString(g.F("    - %s: 'nullif(value, \"infinity\", \"-infinity\")'\n", key(name)))
+	}
+	sb.WriteString("To load a fixed date, use a date that the target accepts, for example:\n")
+	for _, name := range names {
+		sb.WriteString(g.F("    - %s: 'if(equals(value, \"infinity\"), \"2099-12-31\", nullif(value, \"-infinity\"))'\n", key(name)))
+	}
+	sb.WriteString(docs)
+	return sb.String()
+}
+
+// infinityHint returns the infinity advice for this task. It uses the task
+// error as the error text, or none when the task has no error.
+func (t *TaskExecution) infinityHint() string {
+	errText := ""
+	if t.Err != nil {
+		errText = t.Err.Error()
+	}
+	return infinityHint(t.Df().InfinityCounts(), t.Config.TgtConn.Type, errText)
 }

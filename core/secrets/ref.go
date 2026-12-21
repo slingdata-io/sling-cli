@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -38,6 +39,32 @@ func nativeKind(s string) string {
 		}
 	}
 	return ""
+}
+
+// ErrInvalidBackend wraps the error for a secret backend that is not valid.
+var ErrInvalidBackend = errors.New("invalid secret backend")
+
+// invalidKinds maps an invalid backend to its hint.
+var invalidKinds = map[string]string{
+	"exec": "Sling does not run a command to read a secret. Use a secret manager, for example ref+awssecrets:// or op://, or ref+file://.",
+}
+
+// invalidError is the error for an invalid backend. It matches ErrInvalidBackend.
+type invalidError struct{ msg string }
+
+func (e invalidError) Error() string        { return e.msg }
+func (e invalidError) Is(target error) bool { return target == ErrInvalidBackend }
+
+// invalidBackendErr returns the error for an invalid kind, else nil.
+func invalidBackendErr(kind, raw string) error {
+	hint, ok := invalidKinds[strings.ToLower(strings.TrimSpace(kind))]
+	if !ok {
+		return nil
+	}
+	if raw == "" {
+		return invalidError{fmt.Sprintf("%q is not a valid secret backend. %s", kind, hint)}
+	}
+	return invalidError{fmt.Sprintf("%q is not a valid secret backend (reference %q). %s", kind, raw, hint)}
 }
 
 var kindRe = regexp.MustCompile(`^[a-z0-9_]+$`)
@@ -86,9 +113,9 @@ func ContainsRef(s string) bool {
 }
 
 // ParseRef parses a whole-value reference.
-func ParseRef(s string) (Ref, error) {
+func ParseRef(s string) (ref Ref, err error) {
 	raw := strings.TrimSpace(s)
-	ref := Ref{Raw: raw, Trim: true}
+	ref = Ref{Raw: raw, Trim: true}
 	if !IsRef(raw) {
 		return ref, fmt.Errorf("%q is not a secret reference", raw)
 	}
@@ -108,9 +135,16 @@ func ParseRef(s string) (Ref, error) {
 
 	kind, ok := lookupKind(scheme)
 	if !ok {
-		return ref, fmt.Errorf("unknown secret backend %q in reference %q", scheme, raw)
+		rerr := invalidBackendErr(scheme, raw)
+		if rerr == nil {
+			return ref, fmt.Errorf("unknown secret backend %q in reference %q", scheme, raw)
+		}
+		// keep parsing, so the Ref has its path, then report the invalid kind
+		ref.Kind = strings.ToLower(strings.TrimSpace(scheme))
+		defer func() { err = rerr }()
+	} else {
+		ref.Kind = kind
 	}
-	ref.Kind = kind
 
 	rest, pointer, hasPointer := strings.Cut(rest, "#")
 	if hasPointer && pointer != "" {

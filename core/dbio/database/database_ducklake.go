@@ -1,6 +1,7 @@
 package database
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -60,8 +61,10 @@ func (conn *DuckLakeConn) Init() error {
 
 	// Initialize DuckDB instance (inheriting from DuckDbConn)
 	conn.duck = iop.NewDuckDb(conn.Context().Ctx, g.MapToKVArr(conn.properties)...)
-	if conn.duck.GetProp("duckdb_version") == "" && os.Getenv("DUCKDB_VERSION") == "" {
-		conn.duck.SetProp("duckdb_version", iop.DuckDbVersionDuckLake)
+	// a 2.x write upgrades a duckdb catalog file, so a 1.x catalog stays on 1.x.
+	// Other catalog types use the default.
+	if conn.CatalogType == "duckdb" {
+		conn.duck.PinFileVersion(conn.CatalogConnStr)
 	}
 
 	if err := conn.initExtensions(); err != nil {
@@ -220,6 +223,9 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 	// point to different template if is a temp table
 	if name == "columns" && strings.HasSuffix(tableName, "_sling_duckdb_tmp") {
 		name = "columns_temp"
+	} else if name == "columns" && conn.duck.InTx() {
+		// the ducklake metadata tables do not show the changes of an open transaction
+		name = "columns_tx"
 	}
 
 	template, ok := templateMap[name]
@@ -250,7 +256,7 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 
 		if isView {
 			view := Table{Schema: schemaName, Name: tableName, Dialect: dbio.TypeDbDuckLake}
-			cols, err := conn.duck.Describe("select * from " + view.FullName())
+			cols, err := conn.describeView(view)
 			if err != nil {
 				return data, g.Error(err, "could not describe "+view.FullName())
 			}
@@ -281,7 +287,7 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 			}
 
 			view := Table{Schema: schemaName, Name: viewName, Dialect: dbio.TypeDbDuckLake}
-			cols, err := conn.duck.Describe("select * from " + view.FullName())
+			cols, err := conn.describeView(view)
 			if err != nil {
 				return data, g.Error(err, "could not describe "+view.FullName())
 			}
@@ -293,6 +299,42 @@ func (conn *DuckLakeConn) SubmitTemplate(level string, templateMap map[string]st
 	}
 
 	return
+}
+
+// describeView returns the columns of a view. With ADBC, DESCRIBE runs on the
+// ADBC connection: a sidecar session would open the catalog file a second time.
+func (conn *DuckLakeConn) describeView(view Table) (iop.Columns, error) {
+	sql := "select * from " + view.FullName()
+	if !conn.useADBC() {
+		return conn.duck.Describe(sql)
+	}
+
+	data, err := conn.Self().Query("describe " + sql + noDebugKey)
+	if err != nil {
+		return nil, g.Error(err, "could not describe query")
+	}
+	return iop.DuckDbDescribeColumns(data), nil
+}
+
+// MergeInTx is always true: DuckLake tables have no unique indexes.
+func (conn *DuckLakeConn) MergeInTx() bool {
+	return true
+}
+
+// TableExists uses the columns query of SubmitTemplate in an open
+// transaction, so that it sees a table that the transaction dropped or made.
+func (conn *DuckLakeConn) TableExists(table Table) (exists bool, err error) {
+	if !conn.duck.InTx() {
+		return conn.BaseConn.TableExists(table)
+	}
+	colData, err := conn.SubmitTemplate(
+		"single", conn.Template().Metadata, "columns",
+		g.M("schema", table.Schema, "table", table.Name, "database", table.Database),
+	)
+	if err != nil {
+		return false, g.Error(err, "could not check table existence: "+table.FullName())
+	}
+	return len(colData.Rows) > 0, nil
 }
 
 // isView returns true if the named object of the schema is a view
@@ -314,4 +356,251 @@ func (conn *DuckLakeConn) Close() error {
 	// Clean up any DuckLake-specific resources
 	// Then close the underlying DuckDB connection
 	return conn.DuckDbConn.Close()
+}
+
+// LakeMaintenanceMinFilesDefault is the default gate: skip maintenance below this many files
+const LakeMaintenanceMinFilesDefault = 32
+
+// LakeMaintenanceHintFiles is the file count that triggers the hint when maintenance is off
+const LakeMaintenanceHintFiles = 64
+
+// LakeMaintenance holds the opt-in maintenance options of a lake target
+// (DuckLake, Iceberg), run after a write.
+type LakeMaintenance struct {
+	// Compact flushes inlined rows, rewrites files with deletes and merges small files
+	Compact *bool `json:"compact,omitempty" yaml:"compact,omitempty"`
+	// MinFiles is the gate: run only when the table has at least this many files
+	MinFiles *int `json:"min_files,omitempty" yaml:"min_files,omitempty"`
+	// ExpireSnapshots expires the snapshots older than this duration (e.g. 7d)
+	ExpireSnapshots *string `json:"expire_snapshots,omitempty" yaml:"expire_snapshots,omitempty"`
+	// CleanupFiles deletes unreferenced files older than this duration. 0s means all.
+	CleanupFiles *string `json:"cleanup_files,omitempty" yaml:"cleanup_files,omitempty"`
+}
+
+// Enabled returns true when at least one maintenance action is set
+func (m *LakeMaintenance) Enabled() bool {
+	if m == nil {
+		return false
+	}
+	return (m.Compact != nil && *m.Compact) || m.ExpireSnapshots != nil || m.CleanupFiles != nil
+}
+
+// Validate checks the option values
+func (m *LakeMaintenance) Validate() error {
+	if m == nil {
+		return nil
+	}
+	if m.MinFiles != nil && *m.MinFiles < 1 {
+		return g.Error("min_files must be >= 1")
+	}
+	expire, hasExpire, err := m.ExpireAfter()
+	if err != nil {
+		return err
+	}
+	if hasExpire && expire <= 0 {
+		return g.Error("expire_snapshots must be > 0")
+	}
+	if _, _, err = m.CleanupAfter(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MinFilesOrDefault returns the gate value
+func (m *LakeMaintenance) MinFilesOrDefault() int {
+	if m == nil || m.MinFiles == nil {
+		return LakeMaintenanceMinFilesDefault
+	}
+	return *m.MinFiles
+}
+
+// ExpireAfter returns the snapshot age limit, and false when not set
+func (m *LakeMaintenance) ExpireAfter() (d time.Duration, ok bool, err error) {
+	if m == nil || m.ExpireSnapshots == nil {
+		return 0, false, nil
+	}
+	if d, err = time.ParseDuration(toHourDuration(strings.TrimSpace(*m.ExpireSnapshots))); err != nil {
+		return 0, false, g.Error("could not parse expire_snapshots %q", *m.ExpireSnapshots)
+	}
+	return d, true, nil
+}
+
+// CleanupAfter returns the age limit for deleting unreferenced files, and false when not set
+func (m *LakeMaintenance) CleanupAfter() (d time.Duration, ok bool, err error) {
+	if m == nil || m.CleanupFiles == nil {
+		return 0, false, nil
+	}
+	if d, err = time.ParseDuration(toHourDuration(strings.TrimSpace(*m.CleanupFiles))); err != nil {
+		return 0, false, g.Error("could not parse cleanup_files %q", *m.CleanupFiles)
+	}
+	return d, true, nil
+}
+
+// LakeMaintenanceResult is the outcome of one maintenance run
+type LakeMaintenanceResult struct {
+	Skipped          string // reason, when nothing ran
+	FilesBefore      int
+	FilesAfter       int
+	FilesCompacted   int // files read by rewrite and merge operations
+	FilesCreated     int
+	RowsFlushed      int64
+	SnapshotsExpired int
+	FilesRemoved     int
+	Duration         time.Duration
+}
+
+// String returns a one-line summary
+func (r LakeMaintenanceResult) String() string {
+	return g.F(
+		"compacted %d files into %d, flushed %d rows, expired %d snapshots, removed %d files (files and inlined batches %d -> %d) in %s",
+		r.FilesCompacted, r.FilesCreated, r.RowsFlushed, r.SnapshotsExpired, r.FilesRemoved,
+		r.FilesBefore, r.FilesAfter, r.Duration.Round(time.Millisecond),
+	)
+}
+
+type duckLakeStep struct {
+	Name string
+	SQL  string
+}
+
+// lakeSQL renders a core.lake_* template of this connection
+func (conn *DuckLakeConn) lakeSQL(key string, table Table, seconds int64, extra ...string) string {
+	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+	schema := lo.Ternary(table.Schema == "", "main", table.Schema)
+	return g.R(
+		strings.TrimSpace(dbio.TypeDbDuckLake.GetTemplateValue("core."+key)),
+		append([]string{
+			"catalog", esc(conn.Database),
+			"schema", esc(schema),
+			"table", esc(table.Name),
+			"seconds", cast.ToString(seconds),
+		}, extra...)...,
+	)
+}
+
+// LakeFileCount returns the small units of the table: data files, delete files
+// and live inlined commits (one per micro-batch)
+func (conn *DuckLakeConn) LakeFileCount(table Table) (int, error) {
+	data, err := conn.Self().Query(conn.lakeSQL("lake_file_count", table, 0) + noDebugKey)
+	if err != nil {
+		return 0, g.Error(err, "could not count files of %s", table.FullName())
+	}
+	count := 0
+	if len(data.Rows) > 0 {
+		count = cast.ToInt(data.Rows[0][0])
+	}
+
+	// inlined batches are optional: a catalog without the metadata views counts files only
+	inlined, err := conn.Self().Query(conn.lakeSQL("lake_inlined_tables", table, 0) + noDebugKey)
+	if err != nil {
+		g.Debug("could not list inlined data of %s: %s", table.FullName(), err)
+		return count, nil
+	}
+	for _, row := range inlined.Rows {
+		name := cast.ToString(row[0])
+		if strings.Contains(name, `"`) {
+			continue
+		}
+		// DuckLake 1.1 adds the _ducklake_ prefix to the snapshot columns of inlined data
+		var data iop.Dataset
+		for _, prefix := range []string{"_ducklake_", ""} {
+			data, err = conn.Self().Query(conn.lakeSQL("lake_inlined_commits", table, 0, "inlined_table", name, "col_prefix", prefix) + noDebugKey)
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			g.Debug("could not count inlined data of %s: %s", table.FullName(), err)
+			continue
+		}
+		if len(data.Rows) > 0 {
+			count += cast.ToInt(data.Rows[0][0])
+		}
+	}
+	return count, nil
+}
+
+// maintenanceSQL renders the maintenance steps in run order
+func (conn *DuckLakeConn) maintenanceSQL(table Table, opts LakeMaintenance) (steps []duckLakeStep, err error) {
+	if opts.Compact != nil && *opts.Compact {
+		steps = append(steps,
+			duckLakeStep{"flush_inlined_data", conn.lakeSQL("lake_flush_inlined", table, 0)},
+			duckLakeStep{"rewrite_data_files", conn.lakeSQL("lake_rewrite_files", table, 0)},
+			duckLakeStep{"merge_adjacent_files", conn.lakeSQL("lake_merge_files", table, 0)},
+		)
+	}
+
+	expire, ok, err := opts.ExpireAfter()
+	if err != nil {
+		return nil, err
+	} else if ok {
+		steps = append(steps, duckLakeStep{"expire_snapshots", conn.lakeSQL("lake_expire_snapshots", table, int64(expire.Seconds()))})
+	}
+
+	cleanup, ok, err := opts.CleanupAfter()
+	if err != nil {
+		return nil, err
+	} else if ok && cleanup == 0 {
+		steps = append(steps, duckLakeStep{"cleanup_old_files", conn.lakeSQL("lake_cleanup_files_all", table, 0)})
+	} else if ok {
+		steps = append(steps, duckLakeStep{"cleanup_old_files", conn.lakeSQL("lake_cleanup_files", table, int64(cleanup.Seconds()))})
+	}
+
+	return steps, nil
+}
+
+// MaintainLake compacts the table and expires snapshots when the file count passes the gate.
+// Each step runs in its own transaction. The write must be committed before this call.
+func (conn *DuckLakeConn) MaintainLake(ctx context.Context, table Table, opts LakeMaintenance) (res LakeMaintenanceResult, err error) {
+	start := time.Now()
+	defer func() { res.Duration = time.Since(start) }()
+
+	if res.FilesBefore, err = conn.LakeFileCount(table); err != nil {
+		return res, err
+	}
+	if min := opts.MinFilesOrDefault(); res.FilesBefore < min {
+		res.Skipped = g.F("%d files < min_files %d", res.FilesBefore, min)
+		return res, nil
+	}
+
+	steps, err := conn.maintenanceSQL(table, opts)
+	if err != nil {
+		return res, err
+	}
+
+	sumColumn := func(data iop.Dataset, name string) (sum int64) {
+		for i, col := range data.Columns {
+			if strings.EqualFold(col.Name, name) {
+				for _, row := range data.Rows {
+					sum += cast.ToInt64(row[i])
+				}
+			}
+		}
+		return sum
+	}
+
+	for _, step := range steps {
+		data, err := conn.Self().QueryContext(ctx, step.SQL+noDebugKey)
+		if err != nil {
+			return res, g.Error(err, "could not run %s on %s", step.Name, table.FullName())
+		}
+
+		switch step.Name {
+		case "flush_inlined_data":
+			res.RowsFlushed += sumColumn(data, "rows_flushed")
+		case "rewrite_data_files", "merge_adjacent_files":
+			res.FilesCompacted += int(sumColumn(data, "files_processed"))
+			res.FilesCreated += int(sumColumn(data, "files_created"))
+		case "expire_snapshots":
+			res.SnapshotsExpired += len(data.Rows)
+		case "cleanup_old_files":
+			res.FilesRemoved += len(data.Rows)
+		}
+	}
+
+	if res.FilesAfter, err = conn.LakeFileCount(table); err != nil {
+		return res, err
+	}
+
+	return res, nil
 }

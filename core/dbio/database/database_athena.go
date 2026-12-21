@@ -3,8 +3,10 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -121,77 +123,69 @@ func (conn *AthenaConn) NewTransaction(ctx context.Context, options ...*sql.TxOp
 
 // GenerateDDL generates a DDL based on a dataset
 func (conn *AthenaConn) GenerateDDL(table Table, data iop.Dataset, temporary bool) (sql string, err error) {
-	// Athena doesn't support temporary tables
-	if temporary {
-		temporary = false
+	partitionBy, err := conn.icebergPartitionClause(table, data.Columns)
+	if err != nil {
+		return "", g.Error(err)
 	}
 
-	sql, err = conn.BaseConn.GenerateDDL(table, data, temporary)
+	location := g.F("%s/%s/%s", conn.DataLocation, table.Schema, table.Name)
+
+	// fill the placeholders here: the base method would render Hive syntax for {partition_by}
+	if table.DDL == "" {
+		table.DDL = conn.Template().Core["create_table"]
+	}
+	table.DDL = g.R(table.DDL, "partition_by", partitionBy, "location", location)
+
+	// Athena has no temporary tables: the _tmp table is a regular Iceberg table
+	sql, err = conn.BaseConn.GenerateDDL(table, data, false)
 	if err != nil {
 		return sql, g.Error(err)
 	}
 
-	// Add Athena-specific DDL modifications
-	makeNativeType := func(col *iop.Column) (nativeType string) {
-		nativeType, _ = conn.Self().GetNativeType(*col)
-		if nativeType == "" {
-			return "string"
-		}
-		return
-	}
-
-	// Process partitioning - Athena uses Hive-style PARTITIONED BY
-	partitionBy := ""
-	partitionCols := []string{}
-	if keys, ok := table.Keys[iop.PartitionKey]; ok {
-		// Use custom partition clause if defined
-		for _, key := range keys {
-			if col := data.Columns.GetColumn(key); col != nil {
-				// For partitioning, we need both column name and type
-				partitionCols = append(partitionCols, fmt.Sprintf("%s %s",
-					conn.Quote(col.Name), makeNativeType(col)))
-			}
-		}
-	} else if keyCols := data.Columns.GetKeys(iop.PartitionKey); len(keyCols) > 0 {
-		// Get columns marked as partition keys
-		for _, col := range keyCols {
-			// For partitioning, we need both column name and type
-			partitionCols = append(partitionCols, fmt.Sprintf("%s %s",
-				conn.Quote(col.Name), makeNativeType(&col)))
-		}
-	}
-	if len(partitionCols) > 0 {
-		partitionBy = fmt.Sprintf("partitioned by (%s)", strings.Join(partitionCols, ", "))
-	}
-
-	// Process bucketing/clustering if needed
-	bucketBy := ""
-	if keyCols := data.Columns.GetKeys(iop.ClusterKey); len(keyCols) > 0 {
-		colNames := conn.Template().QuoteNames(keyCols.Names()...)
-		// Default to 10 buckets, but make it configurable
-		numBuckets := 10
-		if bucketCount := cast.ToInt(conn.GetProp("bucket_count")); bucketCount > 0 {
-			numBuckets = bucketCount
-		}
-		bucketBy = fmt.Sprintf("clustered by (%s) into %d buckets", strings.Join(colNames, ", "), numBuckets)
-	}
-
-	// Process location if specified
-	location := ""
-	if temporary {
-		location = g.F("%s/%s/%s", conn.StagingLocation, table.Schema, table.Name)
-	} else {
-		location = g.F("%s/%s/%s", conn.DataLocation, table.Schema, table.Name)
-	}
-
-	sql = g.R(
-		sql,
-		"location", location,
-		"partition_by", partitionBy,
-		"bucket_by", bucketBy,
-	)
-
 	return strings.TrimSpace(sql), nil
+}
+
+var icebergTransformRegex = regexp.MustCompile(`^\w+\(.*\)$`)
+
+// icebergPartitionClause renders the Iceberg `partitioned by (...)` clause. Partition
+// keys are columns or transforms (day(ts), bucket(16, id)). Cluster keys become bucket().
+func (conn *AthenaConn) icebergPartitionClause(table Table, cols iop.Columns) (string, error) {
+	items := []string{}
+
+	partitionKeys := table.Keys[iop.PartitionKey]
+	if _, ok := table.Keys[iop.PartitionKey]; !ok {
+		partitionKeys = cols.GetKeys(iop.PartitionKey).Names()
+	}
+	for _, key := range partitionKeys {
+		if col := cols.GetColumn(key); col != nil {
+			items = append(items, conn.Quote(col.Name))
+		} else if icebergTransformRegex.MatchString(strings.TrimSpace(key)) {
+			items = append(items, strings.TrimSpace(key))
+		} else {
+			return "", g.Error("partition key %s is not a column or an Iceberg transform", key)
+		}
+	}
+
+	clusterKeys := table.Keys[iop.ClusterKey]
+	if _, ok := table.Keys[iop.ClusterKey]; !ok {
+		clusterKeys = cols.GetKeys(iop.ClusterKey).Names()
+	}
+	numBuckets := 10
+	if bucketCount := cast.ToInt(conn.GetProp("bucket_count")); bucketCount > 0 {
+		numBuckets = bucketCount
+	}
+	for _, key := range clusterKeys {
+		name := key
+		if col := cols.GetColumn(key); col != nil {
+			name = col.Name
+		}
+		items = append(items, g.F("bucket(%d, %s)", numBuckets, conn.Quote(name)))
+	}
+
+	if len(items) == 0 {
+		return "", nil
+	}
+	return g.F("partitioned by (%s)", strings.Join(items, ", ")), nil
 }
 
 // Define a type that implements sql.Result for Athena
@@ -215,7 +209,14 @@ func (conn *AthenaConn) ensureQuotes(sql string) string {
 		return sql
 	}
 
-	if (strings.Contains(trimmedSQL, "select") && strings.Contains(trimmedSQL, "from")) ||
+	// DML statements take double quotes. Use the first keyword so that DDL
+	// with a column like `deleted_from` keeps its backticks.
+	firstKeyword := strings.TrimSpace(trimmedSQL)
+	if i := strings.IndexAny(firstKeyword, " \t\r\n("); i >= 0 {
+		firstKeyword = firstKeyword[:i]
+	}
+	if g.In(firstKeyword, "delete", "merge", "insert") ||
+		(strings.Contains(trimmedSQL, "select") && strings.Contains(trimmedSQL, "from")) ||
 		// (strings.Contains(trimmedSQL, "drop") && strings.Contains(trimmedSQL, "table")) ||
 		(strings.Contains(trimmedSQL, "drop") && strings.Contains(trimmedSQL, "view")) ||
 		// (strings.Contains(trimmedSQL, "alter") && strings.Contains(trimmedSQL, "table")) ||
@@ -484,7 +485,7 @@ func (conn *AthenaConn) StreamRowsContext(ctx context.Context, sql string, optio
 		var moreRows = true
 
 		// first row is the column name, not sure why
-		if rows := queryResults.ResultSet.Rows; len(rows) > 0 && len(rows[0].Data) > 0 && g.PtrVal(rows[0].Data[0].VarCharValue) == fetchedColumns[0].Name {
+		if rows := queryResults.ResultSet.Rows; len(rows) > 0 && len(rows[0].Data) > 0 && len(fetchedColumns) > 0 && g.PtrVal(rows[0].Data[0].VarCharValue) == fetchedColumns[0].Name {
 			queryResults.ResultSet.Rows = queryResults.ResultSet.Rows[1:]
 		}
 
@@ -842,9 +843,80 @@ func (conn *AthenaConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 	return conn.BulkImportFlow(tableFName, df)
 }
 
+// AthenaTableFormat is the storage format of an Athena table
+type AthenaTableFormat string
+
+const (
+	AthenaTableFormatNone    AthenaTableFormat = ""
+	AthenaTableFormatIceberg AthenaTableFormat = "iceberg"
+	AthenaTableFormatHive    AthenaTableFormat = "hive"
+	AthenaTableFormatView    AthenaTableFormat = "view"
+)
+
+// TableFormat returns the format of an existing table. None means the table does not exist.
+func (conn *AthenaConn) TableFormat(ctx context.Context, table Table) (AthenaTableFormat, error) {
+	schema := table.Schema
+	if schema == "" {
+		schema = conn.GetProp("schema")
+	}
+
+	out, err := conn.Client.GetTableMetadata(ctx, &athena.GetTableMetadataInput{
+		CatalogName:  aws.String(conn.GetProp("catalog")),
+		DatabaseName: aws.String(schema),
+		TableName:    aws.String(table.Name),
+		WorkGroup:    aws.String(conn.GetProp("workgroup")),
+	})
+	if err != nil {
+		var metaErr *types.MetadataException
+		var notFoundErr *types.ResourceNotFoundException
+		if (errors.As(err, &metaErr) || errors.As(err, &notFoundErr)) && strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return AthenaTableFormatNone, nil
+		}
+		return AthenaTableFormatNone, g.Error(err, "could not get Athena table metadata for %s.%s", schema, table.Name)
+	}
+
+	md := out.TableMetadata
+	if md == nil {
+		return AthenaTableFormatHive, nil
+	}
+	if strings.EqualFold(g.PtrVal(md.TableType), "VIRTUAL_VIEW") {
+		return AthenaTableFormatView, nil
+	}
+	if strings.EqualFold(md.Parameters["table_type"], "iceberg") {
+		return AthenaTableFormatIceberg, nil
+	}
+	return AthenaTableFormatHive, nil
+}
+
+// CheckRowLevelDML fails when the existing target table cannot take DELETE, UPDATE or MERGE.
+// A failed metadata call only warns, so a run that works without the check still works.
+func (conn *AthenaConn) CheckRowLevelDML(ctx context.Context, table Table, operation string) error {
+	format, err := conn.TableFormat(ctx, table)
+	if err != nil {
+		g.Warn("could not check the format of target table %s.%s, going on: %s", table.Schema, table.Name, g.ErrMsg(err))
+		return nil
+	}
+
+	name := table.Schema + "." + table.Name
+	if table.Schema == "" {
+		name = table.Name
+	}
+
+	switch format {
+	case AthenaTableFormatHive:
+		return g.Error(
+			"target table %s is a Hive table. Athena runs DELETE, UPDATE and MERGE only on Iceberg tables, so %s cannot write to it. Run the stream once with mode full-refresh (Sling creates an Iceberg table), or convert the table to Iceberg, or use mode incremental without a primary_key (append).",
+			name, operation,
+		)
+	case AthenaTableFormatView:
+		return g.Error("target %s is a view. Athena cannot write to a view.", name)
+	}
+	return nil
+}
+
 // GenerateMergeSQL generates the merge SQL using the database default strategy.
-// Standard Athena tables only support insert strategy (no DELETE/UPDATE/MERGE support).
-// Use Iceberg tables (TypeDbIceberg) for full merge support including delete_insert.
+// Sling creates Iceberg tables on Athena, and MERGE, DELETE and UPDATE need Iceberg.
+// Hive tables accept only insert.
 func (conn *AthenaConn) GenerateMergeSQL(srcTable string, tgtTable string, pkFields []string) (sql string, err error) {
 	return conn.BaseConn.GenerateMergeSQL(srcTable, tgtTable, pkFields)
 }
@@ -937,7 +1009,7 @@ func (conn *AthenaConn) CastColumnForSelect(srcCol iop.Column, tgtCol iop.Column
 	case srcCol.IsString() && tgtCol.IsDate():
 		selectStr = g.F("date(%s)", qName)
 	case srcCol.IsString() && (tgtCol.IsDatetime()):
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case srcCol.IsString() && tgtCol.IsBool():
 		selectStr = g.F("cast(%s as boolean)", qName)
 	case srcCol.IsNumber() && tgtCol.IsString():
@@ -945,11 +1017,11 @@ func (conn *AthenaConn) CastColumnForSelect(srcCol iop.Column, tgtCol iop.Column
 	case (srcCol.IsDate() || srcCol.IsDatetime()) && tgtCol.IsString():
 		selectStr = g.F("cast(%s as varchar)", qName)
 	case srcCol.IsDatetime() && tgtCol.IsDatetime():
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case srcCol.IsDatetime() && tgtCol.IsDatetime():
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case srcCol.IsDate() && (tgtCol.IsDatetime()):
-		selectStr = g.F("timestamp(%s)", qName)
+		selectStr = g.F("cast(%s as timestamp(6))", qName)
 	case (srcCol.IsDatetime()) && tgtCol.IsDate():
 		selectStr = g.F("date(%s)", qName)
 	default:

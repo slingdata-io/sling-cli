@@ -596,3 +596,62 @@ func TestStreamProcessor_DatetimeOffsetCSVRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestStreamProcessorInfinityCount(t *testing.T) {
+	newCols := func() Columns {
+		return NewColumns(
+			Column{Name: "d", Type: DateType, Sourced: true},
+			Column{Name: "ts", Type: TimestampType, Sourced: true},
+		)
+	}
+	vals := []any{"infinity", "-infinity", "2024-01-02", "0000-00-00", "garbage", nil}
+
+	// a concurrent reader must not race with the cast loop
+	sp := NewStreamProcessor()
+	cols := newCols()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				sp.InfinityCounts()
+			}
+		}
+	}()
+
+	for _, val := range vals {
+		row := sp.CastRow([]any{val, val}, cols)
+		switch val {
+		case "infinity", "-infinity", "garbage":
+			assert.Equal(t, val, row[0], "the value does not change")
+			assert.Equal(t, val, row[1], "the value does not change")
+		}
+	}
+	close(stop)
+	<-done
+
+	counts := sp.InfinityCounts()
+	assert.Equal(t, map[string]int64{"d": 2, "ts": 2}, counts)
+
+	// the result is a copy
+	counts["d"] = 99
+	assert.Equal(t, int64(2), sp.InfinityCounts()["d"])
+
+	// the dataflow sums the streams
+	df := NewDataflow()
+	for range 2 {
+		ds := NewDatastream(newCols())
+		for _, val := range vals {
+			ds.Sp.CastRow([]any{val, val}, ds.Columns)
+		}
+		df.Streams = append(df.Streams, ds)
+	}
+	assert.Equal(t, map[string]int64{"d": 4, "ts": 4}, df.InfinityCounts())
+
+	var nilDf *Dataflow
+	assert.Empty(t, nilDf.InfinityCounts())
+}

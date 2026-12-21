@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"os/exec"
 	"path"
@@ -29,7 +30,16 @@ type DuckDbConn struct {
 
 	extensions []string // from the 'extensions' property
 
+	// the session statements that ran on the ADBC connection (0 = none)
+	adbcSessionGen uint64
+	adbcSessionMu  sync.Mutex
+
+	// arrow lane read of the CLI sidecar, set by the gate (ADBC has its own)
+	laneRead laneReader
+
 	isInteractive bool
+
+	txID int // the sidecar transaction that this connection opened, 0 when none
 }
 
 var DuckDbUseTempFile = false
@@ -49,6 +59,11 @@ func (conn *DuckDbConn) Init() error {
 
 	// init duckdb instance
 	conn.duck = iop.NewDuckDb(conn.Context().Ctx, g.MapToKVArr(conn.properties)...)
+
+	// before BaseConn.Init, so that the ADBC libduckdb gets the same version
+	if file := conn.GetProp("instance"); conn.BaseConn.Type == dbio.TypeDbDuckDb && file != ":memory:" && !strings.HasPrefix(file, "quack:") {
+		conn.duck.PinFileVersion(file)
+	}
 
 	if err := conn.initExtensions(); err != nil {
 		return err
@@ -210,8 +225,11 @@ func (conn *DuckDbConn) loadExtensions() error {
 		var err error
 		if useADBC {
 			_, err = conn.adbc.ExecMulti(sql)
-		} else if _, err = conn.duck.Exec(sql); err == nil {
-			conn.duck.AddExtension(extension)
+		} else {
+			_, err = conn.duck.Exec(sql)
+		}
+		if err == nil {
+			conn.duck.AddExtension(extension) // the session loads it again
 		}
 		if err != nil {
 			if gErr, ok := err.(*g.ErrType); ok {
@@ -223,12 +241,46 @@ func (conn *DuckDbConn) loadExtensions() error {
 	return nil
 }
 
+// applyADBCSession runs the session of the DuckDB instance (extensions,
+// secrets, settings, session SQL such as the DuckLake ATTACH) on the ADBC
+// connection, when it changed since the last run. The CLI sidecar runs the
+// same statements at the start of each of its sessions.
+func (conn *DuckDbConn) applyADBCSession(ctx context.Context) (err error) {
+	if !conn.useADBC() {
+		return nil
+	}
+
+	conn.adbcSessionMu.Lock()
+	defer conn.adbcSessionMu.Unlock()
+
+	stmts, gen := conn.duck.SessionStatements()
+	if gen == conn.adbcSessionGen {
+		return nil
+	}
+
+	for i := range stmts {
+		stmts[i] = stmts[i] + noDebugKey
+	}
+	if _, err = conn.adbc.ExecMultiContext(ctx, stmts...); err != nil {
+		msg := conn.duck.RedactSecrets(env.Clean(conn.Props(), err.Error()))
+		return g.Error("could not run the duckdb session on the ADBC connection: %s", msg)
+	}
+	conn.adbcSessionGen = gen
+	return nil
+}
+
 func (conn *DuckDbConn) Connect(timeOut ...int) (err error) {
 	if conn.useADBC() {
 		if err = conn.adbc.Connect(timeOut...); err != nil {
 			return g.Error(err, "could not connect via ADBC")
 		}
+		conn.adbcSessionMu.Lock()
+		conn.adbcSessionGen = 0 // a new ADBC connection has no session
+		conn.adbcSessionMu.Unlock()
 		if err = conn.loadExtensions(); err != nil {
+			return err
+		}
+		if err = conn.applyADBCSession(conn.Context().Ctx); err != nil {
 			return err
 		}
 		conn.SetProp("connected", "true")
@@ -292,6 +344,57 @@ func (conn *DuckDbConn) Connect(timeOut ...int) (err error) {
 	return nil
 }
 
+// sidecarTx reports whether transactions run in the CLI sidecar session.
+// ADBC, Quack and LanceDB keep the BaseConn behavior.
+func (conn *DuckDbConn) sidecarTx() bool {
+	return !conn.useADBC() && !conn.isQuack() && conn.GetType() != dbio.TypeDbLanceDB
+}
+
+// MergeInTx reports whether a merge can run in one sidecar transaction.
+// DuckDB 1.x rejects the reinsert of a deleted key in the same transaction
+// when the table has a unique index that it loaded from disk.
+func (conn *DuckDbConn) MergeInTx() bool {
+	if !conn.sidecarTx() {
+		return true
+	}
+	return !strings.HasPrefix(conn.duck.ResolveVersion(conn.duck.GetProp("duckdb_version")), "1.")
+}
+
+// BeginContext opens a transaction in the sidecar session. The options are
+// ignored: DuckDB has one isolation level. When the session already has an
+// open transaction (a shared session), the statements run in it.
+func (conn *DuckDbConn) BeginContext(ctx context.Context, options ...*sql.TxOptions) (err error) {
+	if !conn.sidecarTx() {
+		return conn.BaseConn.BeginContext(ctx, options...)
+	}
+	if err = reconnectIfClosed(conn); err != nil {
+		return g.Error(err, "could not reconnect")
+	}
+	conn.txID, err = conn.duck.BeginTx(ctx)
+	return err
+}
+
+// Commit commits the sidecar transaction of this connection.
+func (conn *DuckDbConn) Commit() error {
+	if conn.txID == 0 {
+		return conn.BaseConn.Commit()
+	}
+	txID := conn.txID
+	conn.txID = 0
+	return conn.duck.CommitTx(conn.Context().Ctx, txID)
+}
+
+// Rollback rolls back the sidecar transaction of this connection. It does
+// nothing after Commit.
+func (conn *DuckDbConn) Rollback() error {
+	if conn.txID == 0 {
+		return conn.BaseConn.Rollback()
+	}
+	txID := conn.txID
+	conn.txID = 0
+	return conn.duck.RollbackTx(conn.Context().Ctx, txID)
+}
+
 // ExecContext runs a sql query with context, returns `error`
 func (conn *DuckDbConn) ExecMultiContext(ctx context.Context, sqls ...string) (result sql.Result, err error) {
 	// connect first, so that session SQL (e.g. DuckLake ATTACH / USE) is set
@@ -299,6 +402,9 @@ func (conn *DuckDbConn) ExecMultiContext(ctx context.Context, sqls ...string) (r
 		return nil, g.Error(err, "Could not reconnect")
 	}
 	if conn.useADBC() {
+		if err = conn.applyADBCSession(ctx); err != nil {
+			return nil, err
+		}
 		return conn.adbc.ExecMultiContext(ctx, sqls...)
 	}
 	stmts := []string{}
@@ -313,6 +419,9 @@ func (conn *DuckDbConn) ExecContext(ctx context.Context, sql string, args ...int
 		return nil, g.Error(err, "Could not reconnect")
 	}
 	if conn.useADBC() {
+		if err = conn.applyADBCSession(ctx); err != nil {
+			return nil, err
+		}
 		return conn.adbc.ExecContext(ctx, sql, args...)
 	}
 	return conn.duck.ExecContext(ctx, sql, args...)
@@ -340,9 +449,104 @@ func (conn *DuckDbConn) Close() (err error) {
 
 func (conn *DuckDbConn) StreamRowsContext(ctx context.Context, sql string, options ...map[string]interface{}) (ds *iop.Datastream, err error) {
 	if conn.useADBC() {
+		if err = conn.applyADBCSession(ctx); err != nil {
+			return nil, err
+		}
 		return conn.adbc.StreamRowsContext(ctx, sql, options...)
 	}
 	return conn.duck.StreamContext(ctx, sql, options...)
+}
+
+// SetArrowLane sets the arrow lane engine. With ADBC, the ADBC handle reads
+// the records. Otherwise the CLI sidecar does. A nil lane clears it.
+func (conn *DuckDbConn) SetArrowLane(lane iop.ArrowLane, check LaneSchemaCheck) {
+	if conn.useADBC() {
+		conn.BaseConn.SetArrowLane(lane, check)
+		return
+	}
+	conn.laneRead = laneReader{lane: lane, check: check, describedTypes: true}
+}
+
+// HasArrowLane reports whether the connection carries an arrow lane engine.
+func (conn *DuckDbConn) HasArrowLane() bool {
+	if conn.useADBC() {
+		return conn.BaseConn.HasArrowLane()
+	}
+	return conn.laneRead.lane != nil
+}
+
+// ArrowRecordReadReason is "" when the CLI sidecar can give the arrow lane
+// its records. Otherwise it tells why not.
+func (conn *DuckDbConn) ArrowRecordReadReason() string {
+	if !g.In(conn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck) {
+		return g.F("type %s", conn.GetType())
+	} else if conn.useADBC() {
+		return "use_adbc is on" // the ADBC handle reads the records
+	}
+	if format, err := conn.duck.SessionFormat(); err != nil {
+		return g.F("the duckdb session moves data as csv (%s)", err.Error())
+	} else if format != dbio.FileTypeArrow {
+		return "the duckdb session moves data as csv"
+	}
+	return ""
+}
+
+// BulkExportStream reads a table or a query. When the gate marked the
+// connection as an arrow lane candidate, the CLI sidecar gives Arrow records
+// and no row is built. A stage 2 decline reads the rows.
+func (conn *DuckDbConn) BulkExportStream(table Table) (ds *iop.Datastream, err error) {
+	if conn.useADBC() {
+		// the lane read of BaseConn goes straight to the ADBC handle
+		if err = conn.applyADBCSession(conn.Context().Ctx); err != nil {
+			return nil, err
+		}
+	} else if conn.laneRead.lane != nil && conn.GetProp("arrow_lane") == "candidate" {
+		ds, err = conn.laneExportStream(table)
+		if !errors.Is(err, ErrArrowLaneDeclined) {
+			return ds, err
+		}
+	}
+	return conn.BaseConn.BulkExportStream(table)
+}
+
+// laneExportStream is the lane read of the CLI sidecar. Stage 2 runs on the
+// schema of a run with no rows first: a decline after the query starts would
+// stop it, and a stop can kill the sidecar.
+func (conn *DuckDbConn) laneExportStream(table Table) (ds *iop.Datastream, err error) {
+	sql := table.Select()
+	ctx := conn.Context().Ctx
+
+	schema, cols, err := conn.duck.ArrowSchemaContext(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+
+	// a geometry column is read as hex WKB, which DESCRIBE gives as VARCHAR
+	tableCols := table.Columns.FieldMap(true)
+	for i, col := range cols {
+		if j, ok := tableCols[strings.ToLower(col.Name)]; ok && table.Columns[j].Type.IsGeometry() {
+			cols[i].Type = iop.GeometryType
+		}
+	}
+
+	if _, ok, _ := conn.laneRead.accept(schema, cols); !ok {
+		return nil, ErrArrowLaneDeclined
+	}
+
+	queryContext := g.NewContext(ctx)
+	reader, cols, err := conn.duck.QueryArrowContext(queryContext.Ctx, sql)
+	if err != nil {
+		queryContext.Cancel()
+		return nil, err
+	}
+
+	// the stream releases the reader, which ends the query
+	ds, err = conn.laneRead.stream(queryContext, conn.Self(), sql, reader, cols, func() {})
+	if errors.Is(err, ErrArrowLaneDeclined) {
+		reader.Release()
+		queryContext.Cancel()
+	}
+	return ds, err
 }
 
 // InsertBatchStream inserts a stream into a table in batch
@@ -363,9 +567,94 @@ func (conn *DuckDbConn) InsertStream(tableFName string, ds *iop.Datastream) (cou
 	return conn.BulkImportFlow(tableFName, df)
 }
 
+// ArrowFileImportReason returns "" when this connection can load a local Arrow
+// IPC file with read_arrow, else the reason why not.
+func (conn *DuckDbConn) ArrowFileImportReason() string {
+	if !g.In(conn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck) {
+		return g.F("target type %s does not load arrow files with read_arrow", conn.GetType())
+	}
+	if conn.BaseConn.UseADBC() {
+		return "use_adbc is on, the ADBC handle loads the data"
+	}
+
+	format, _, err := conn.duck.CopyFormat()
+	if err != nil {
+		return err.Error()
+	} else if format != dbio.FileTypeArrow {
+		return "copy_format is csv"
+	}
+
+	if format, err = conn.duck.SessionFormat(); err != nil {
+		return err.Error()
+	} else if format != dbio.FileTypeArrow {
+		return "duckdb could not load the arrow extension"
+	}
+	return ""
+}
+
+// importArrowFiles loads local Arrow IPC files into a table with read_arrow.
+// The file fields map to the dataflow columns by position, and DuckDB casts
+// the values to the column types of the table.
+func (conn *DuckDbConn) importArrowFiles(tableFName string, df *iop.Dataflow, files []*iop.ArrowFile) (count uint64, err error) {
+	table, err := ParseTableName(tableFName, conn.GetType())
+	if err != nil {
+		return 0, g.Error(err, "could not get table name for import")
+	}
+
+	// loads the extension of the session, one time
+	if format, err := conn.duck.SessionFormat(); err != nil {
+		return 0, err
+	} else if format != dbio.FileTypeArrow {
+		return 0, g.Error("duckdb could not load the arrow extension")
+	}
+
+	columnNames := lo.Map(df.Columns.Names(), func(col string, i int) string {
+		return `"` + col + `"`
+	})
+
+	// the sidecar reports the running total_changes of the session, so the
+	// rows of one insert are the difference of the total before and after
+	totalChanges := func(sql string) (int64, error) {
+		result, err := conn.duck.ExecContext(conn.Context().Ctx, sql)
+		if err != nil || result == nil {
+			return 0, err
+		}
+		return result.RowsAffected()
+	}
+
+	for _, file := range files {
+		if n := len(file.Schema.Fields()); n != len(df.Columns) {
+			return count, g.Error("arrow file %s has %d fields, the stream has %d", file.Path, n, len(df.Columns))
+		}
+
+		before, err := totalChanges("select 1" + noDebugKey)
+		if err != nil {
+			return count, g.Error(err, "could not read the changes of the duckdb session")
+		}
+
+		sql := g.F(`insert into %s (%s) select * from %s`, table.FDQN(), strings.Join(columnNames, ", "), conn.duck.ReadArrowExpr(file.Path))
+		total, err := totalChanges(sql)
+		if err != nil {
+			return count, g.Error(err, "could not insert into %s", tableFName)
+		}
+
+		loaded := total - before
+		if file.Rows >= 0 && loaded != file.Rows {
+			return count, g.Error("arrow file %s loaded %d rows, expected %d", file.Path, loaded, file.Rows)
+		}
+
+		count += uint64(loaded)
+		file.MarkLoaded(loaded)
+		g.Debug("duckdb: loaded arrow file %s into %s (%d rows)", file.Path, tableFName, loaded)
+	}
+
+	return count, nil
+}
+
 // generateImportSelectExprs returns the select list for an import insert.
 // A geometry column that the table stores as native geometry is parsed from
-// its hex WKB csv encoding. It returns "*" when no column needs parsing.
+// its hex WKB csv encoding. A non-geometry table column gets plain hex WKB.
+// It returns "*" when the stream has no geometry column.
 func (conn *DuckDbConn) generateImportSelectExprs(table *Table, columns iop.Columns) (string, error) {
 	hasGeometry := false
 	for _, col := range columns {
@@ -395,22 +684,22 @@ func (conn *DuckDbConn) generateImportSelectExprs(table *Table, columns iop.Colu
 
 	nativeGeometry := map[string]bool{} // lower name -> table column is geometry
 	for _, col := range tgtColumns {
-		if col.Type.IsGeometry() {
-			nativeGeometry[strings.ToLower(col.Name)] = true
-		}
-	}
-	if len(nativeGeometry) == 0 {
-		return "*", nil
+		nativeGeometry[strings.ToLower(col.Name)] = col.Type.IsGeometry()
 	}
 
 	exprs := make([]string, len(columns))
 	for i, col := range columns {
 		qName := dbio.TypeDbDuckDb.Quote(col.Name)
-		if col.Type.IsGeometry() && nativeGeometry[strings.ToLower(col.Name)] {
+		native, exists := nativeGeometry[strings.ToLower(col.Name)]
+		switch {
+		case !col.Type.IsGeometry() || !exists:
+			exprs[i] = qName
+		case native:
 			// try() makes malformed hex a null instead of failing the insert
 			exprs[i] = g.F("try(st_geomfromwkb(unhex(%s))) as %s", qName, qName)
-		} else {
-			exprs[i] = qName
+		default:
+			// plain hex WKB (no EWKB SRID), as CastColumnForSelect from a temp table
+			exprs[i] = g.F("hex(st_aswkb(try(st_geomfromwkb(unhex(%s))))) as %s", qName, qName)
 		}
 	}
 	return strings.Join(exprs, ", "), nil
@@ -434,7 +723,7 @@ func (conn *DuckDbConn) importViaTempCSVs(tableFName string, df *iop.Dataflow) (
 			return
 		}
 
-		_, err = fs.WriteDataflowReady(df, folderPath, fileReadyChn, conn.defaultCsvConfig())
+		_, err = fs.WriteDataflowReady(df, folderPath, fileReadyChn, conn.importConfig(dbio.FileTypeNone))
 		if err != nil {
 			df.Context.CaptureErr(g.Error(err, "Error writing dataflow to disk: "+folderPath))
 			return
@@ -486,7 +775,27 @@ func (conn *DuckDbConn) importViaTempCSVs(tableFName string, df *iop.Dataflow) (
 	return df.Count(), nil
 }
 
-func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, format dbio.FileType) (count uint64, err error) {
+// importArrowLane loads the records of the arrow lane with an Arrow transport
+// (copy_method arrow_file or arrow_http). The gate declines the csv
+// transports, so a csv format here is a wiring bug.
+func (conn *DuckDbConn) importArrowLane(tableFName string, df *iop.Dataflow) (count uint64, err error) {
+	format, err := conn.duck.SessionFormat()
+	if err != nil {
+		return 0, err
+	} else if format != dbio.FileTypeArrow {
+		got := conn.GetProp("copy_method")
+		if got == "" {
+			got = "copy_format " + string(format)
+		}
+		return 0, g.Error("the arrow lane needs copy_method arrow_file or arrow_http (got %s)", got)
+	}
+	return conn.importViaStream(tableFName, df, format)
+}
+
+// importViaStream loads the dataflow in parts, one INSERT each. An Arrow
+// import reads temp Arrow files (copy_method arrow_file, the default) or a
+// local HTTP server (arrow_http). A csv import reads the HTTP server.
+func (conn *DuckDbConn) importViaStream(tableFName string, df *iop.Dataflow, format dbio.FileType) (count uint64, err error) {
 
 	table, err := ParseTableName(tableFName, conn.GetType())
 	if err != nil {
@@ -494,13 +803,16 @@ func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, forma
 		return
 	}
 
-	// Use the new DataflowToHttpStream function
-	sc := conn.defaultCsvConfig()
-	sc.Format = format
+	sc := conn.importConfig(format)
 
-	streamPartChn, err := conn.duck.DataflowToHttpStream(df, sc)
+	var streamPartChn chan iop.HttpStreamPart
+	if format == dbio.FileTypeArrow && conn.duck.ArrowCopyMethod() == iop.DuckDbCopyArrowFile {
+		streamPartChn, err = conn.duck.DataflowToArrowFiles(df, sc)
+	} else {
+		streamPartChn, err = conn.duck.DataflowToHttpStream(df, sc)
+	}
 	if err != nil {
-		return 0, g.Error(err, "could not setup http stream")
+		return 0, g.Error(err, "could not setup the import stream")
 	}
 
 	// Unblock the producer if we leave the loop early (insert error). Without
@@ -521,6 +833,7 @@ func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, forma
 
 		selectExpr, err := conn.generateImportSelectExprs(&table, streamPart.Columns)
 		if err != nil {
+			streamPart.Done()
 			return df.Count(), g.Error(err, "could not insert into %s", tableFName)
 		}
 
@@ -543,13 +856,23 @@ func (conn *DuckDbConn) importViaHTTP(tableFName string, df *iop.Dataflow, forma
 		}
 	}
 
-	return df.Count(), nil
+	// a failed source ends the stream early, so the caller must not commit
+	return df.Count(), df.Err()
 }
 
-func (conn *DuckDbConn) defaultCsvConfig() (config iop.StreamConfig) {
+// importConfig gives the stream config of an import in format. Each part of
+// the stream goes to one INSERT. An Arrow import without file_max_bytes gets
+// iop.DuckDbArrowImportMaxBytes; file_max_bytes: 0 removes the bound.
+func (conn *DuckDbConn) importConfig(format dbio.FileType) (config iop.StreamConfig) {
 	config = conn.duck.DefaultCsvConfig()
+	config.Format = format
 	if val := conn.GetProp("file_max_rows"); val != "" {
 		config.FileMaxRows = cast.ToInt64(val)
+	}
+	if val := conn.GetProp("file_max_bytes"); val != "" {
+		config.FileMaxBytes = cast.ToInt64(val)
+	} else if format == dbio.FileTypeArrow {
+		config.FileMaxBytes = iop.DuckDbArrowImportMaxBytes
 	}
 	return config
 }

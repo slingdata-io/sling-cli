@@ -170,7 +170,7 @@ func (conn *StarRocksConn) OptimizeTable(table *Table, newColumns iop.Columns, i
 	}
 
 	for _, ddlPart := range ddlParts {
-		for _, sql := range ParseSQLMultiStatements(ddlPart) {
+		for _, sql := range ParseSQLMultiStatements(ddlPart, conn.GetType()) {
 			_, err := conn.ExecMulti(sql)
 			if err != nil {
 				return ok, g.Error(err)

@@ -7,12 +7,15 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
+	mrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +32,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
@@ -37,10 +42,19 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/apache/iceberg-go"
+	icecatalog "github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/catalog/rest"
+	iceio "github.com/apache/iceberg-go/io"
+	icetable "github.com/apache/iceberg-go/table"
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/athena"
 	ddbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	zerobus "github.com/databricks/zerobus-sdk/go"
 	"github.com/dustin/go-humanize"
 	"github.com/flarco/g"
+	"github.com/linkedin/goavro/v2"
 	"github.com/rs/zerolog"
 	"github.com/samber/lo"
 	go_ora "github.com/sijms/go-ora/v2"
@@ -1708,6 +1722,236 @@ func TestSoftMergeGuardIsNullSafe(t *testing.T) {
 	}
 }
 
+func TestAthenaMergeTemplates(t *testing.T) {
+	tmpl, err := dbio.TypeDbAthena.Template()
+	assert.NoError(t, err)
+	assert.Equal(t, "update_insert", tmpl.Variable["default_merge_strategy"])
+
+	vars := map[string]string{
+		"src_table":                "sling_test.src_tmp",
+		"tgt_table":                "sling_test.tgt",
+		"src_tgt_pk_equal":         `src."id" = tgt."id"`,
+		"pk_fields":                `"id"`,
+		"src_pk_fields":            `"id"`,
+		"set_fields":               `"name" = src."name"`,
+		"set_fields_casted":        `"name" = src."name"`,
+		"insert_fields":            `"id", "name"`,
+		"src_insert_fields":        `src."id", src."name"`,
+		"src_insert_fields_casted": `src."id", src."name"`,
+		"src_fields":               `"id", "name"`,
+	}
+
+	render := func(strategy string) []string {
+		sql := tmpl.Core["merge_"+strategy]
+		if !assert.NotEmpty(t, sql, strategy) {
+			return nil
+		}
+		args := []string{}
+		for k, v := range vars {
+			args = append(args, k, v)
+		}
+		sql = g.R(sql, args...)
+		assert.NotContains(t, sql, "{", strategy)
+
+		stmts := []string{}
+		for _, stmt := range strings.Split(sql, ";") {
+			stmt = strings.TrimSpace(stmt)
+			if stmt == "" {
+				continue
+			}
+			up := strings.ToUpper(stmt)
+			assert.True(t, strings.HasPrefix(up, "MERGE INTO") || strings.HasPrefix(up, "INSERT INTO"),
+				"%s: unexpected statement: %s", strategy, stmt)
+			assert.NotRegexp(t, `(?i)^(DELETE FROM|UPDATE)\s+\S+\s+\w+`, stmt, strategy)
+			stmts = append(stmts, stmt)
+		}
+		return stmts
+	}
+
+	for _, strategy := range []string{"update", "update_insert", "delete_insert", "change_capture", "change_capture_soft"} {
+		stmts := render(strategy)
+		if strategy == "delete_insert" {
+			assert.Len(t, stmts, 2, strategy)
+		} else {
+			assert.Len(t, stmts, 1, strategy)
+		}
+	}
+
+	cc := strings.Join(render("change_capture"), "\n")
+	assert.Contains(t, cc, "ROW_NUMBER()")
+	assert.NotContains(t, cc, "WHERE _sling_synced_op != 'D'")
+	assert.Contains(t, cc, "WHEN MATCHED AND src._sling_synced_op = 'D' THEN DELETE")
+	assert.Contains(t, cc, "WHEN NOT MATCHED AND src._sling_synced_op != 'D'")
+
+	soft := strings.Join(render("change_capture_soft"), "\n")
+	assert.Contains(t, soft, "THEN UPDATE SET _sling_synced_at")
+	assert.NotContains(t, soft, "THEN DELETE")
+}
+
+func TestAthenaEnsureQuotes(t *testing.T) {
+	conn := &AthenaConn{}
+	cases := []struct{ name, in, out string }{
+		{"delete", "delete from `s`.`t` where `id` = 1", `delete from "s"."t" where "id" = 1`},
+		{"merge", "merge into `s`.`t` tgt using (select 1 as `id`) src on (src.`id` = tgt.`id`) when matched then delete", `merge into "s"."t" tgt using (select 1 as "id") src on (src."id" = tgt."id") when matched then delete`},
+		{"merge after comment", "-- c\nMERGE INTO `s`.`t` tgt USING x", "-- c\nMERGE INTO \"s\".\"t\" tgt USING x"},
+		{"insert", "insert into `s`.`t` (`id`) values (1)", `insert into "s"."t" ("id") values (1)`},
+		{"select (stream path)", "select `id` from `s`.`t`", `select "id" from "s"."t"`},
+		{"ddl column deleted_from", "create table `s`.`t` (`deleted_from` string)", "create table `s`.`t` (`deleted_from` string)"},
+		{"drop table", "drop table if exists `s`.`t` purge", "drop table if exists `s`.`t` purge"},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.out, conn.ensureQuotes(c.in), c.name)
+	}
+}
+
+func TestAthenaTableFormat(t *testing.T) {
+	respond := map[string]string{
+		"iceberg_upper": `{"TableMetadata":{"Name":"x","TableType":"EXTERNAL_TABLE","Parameters":{"table_type":"ICEBERG"}}}`,
+		"iceberg_lower": `{"TableMetadata":{"Name":"x","TableType":"EXTERNAL_TABLE","Parameters":{"table_type":"iceberg"}}}`,
+		"hive":          `{"TableMetadata":{"Name":"x","TableType":"EXTERNAL_TABLE","Parameters":{"classification":"parquet"}}}`,
+		"view":          `{"TableMetadata":{"Name":"x","TableType":"VIRTUAL_VIEW","Parameters":{}}}`,
+	}
+	var gotDatabase string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		in := g.M()
+		g.Unmarshal(string(body), &in)
+		gotDatabase = cast.ToString(in["DatabaseName"])
+		name := cast.ToString(in["TableName"])
+		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+		switch name {
+		case "missing":
+			w.Header().Set("X-Amzn-Errortype", "MetadataException")
+			w.WriteHeader(400)
+			w.Write([]byte(`{"__type":"MetadataException","Message":"Table missing not found."}`))
+		case "denied":
+			w.Header().Set("X-Amzn-Errortype", "AccessDeniedException")
+			w.WriteHeader(400)
+			w.Write([]byte(`{"__type":"AccessDeniedException","Message":"not allowed"}`))
+		default:
+			w.Write([]byte(respond[name]))
+		}
+	}))
+	defer srv.Close()
+
+	conn := &AthenaConn{}
+	conn.BaseConn.Type = dbio.TypeDbAthena
+	conn.context = g.NewContext(context.Background())
+	conn.properties = map[string]string{"schema": "prop_schema"}
+	conn.Client = athena.New(athena.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(srv.URL),
+		Credentials:  credentials.NewStaticCredentialsProvider("k", "s", ""),
+	})
+
+	cases := []struct {
+		table  string
+		format AthenaTableFormat
+	}{
+		{"iceberg_upper", AthenaTableFormatIceberg},
+		{"iceberg_lower", AthenaTableFormatIceberg},
+		{"hive", AthenaTableFormatHive},
+		{"view", AthenaTableFormatView},
+		{"missing", AthenaTableFormatNone},
+	}
+	for _, c := range cases {
+		format, err := conn.TableFormat(context.Background(), Table{Schema: "s", Name: c.table})
+		assert.NoError(t, err, c.table)
+		assert.Equal(t, c.format, format, c.table)
+		assert.Equal(t, "s", gotDatabase)
+	}
+
+	// no schema in the table name: use the schema prop
+	_, err := conn.TableFormat(context.Background(), Table{Name: "hive"})
+	assert.NoError(t, err)
+	assert.Equal(t, "prop_schema", gotDatabase)
+
+	// other API errors are returned
+	_, err = conn.TableFormat(context.Background(), Table{Schema: "s", Name: "denied"})
+	assert.ErrorContains(t, err, "could not get Athena table metadata for s.denied")
+
+	ctx := context.Background()
+	err = conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "hive"}, "mode 'change-capture'")
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "target table s.hive is a Hive table")
+		assert.Contains(t, err.Error(), "only on Iceberg tables")
+		assert.Contains(t, err.Error(), "mode 'change-capture' cannot write to it")
+	}
+	assert.ErrorContains(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "view"}, "x"), "is a view")
+	assert.NoError(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "iceberg_upper"}, "x"))
+	assert.NoError(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "missing"}, "x"))
+	assert.NoError(t, conn.CheckRowLevelDML(ctx, Table{Schema: "s", Name: "denied"}, "x"), "API errors only warn")
+}
+
+// Athena has no timestamp() function: timestamps cast through CAST.
+func TestAthenaGenerateDDL(t *testing.T) {
+	newConn := func(bucketCount string) *AthenaConn {
+		conn := &AthenaConn{DataLocation: "s3://b/data", StagingLocation: "s3://b/stage"}
+		conn.BaseConn.Type = dbio.TypeDbAthena
+		conn.properties = map[string]string{"bucket_count": bucketCount}
+		conn.context = g.NewContext(context.Background())
+		inst := Connection(conn)
+		conn.BaseConn.instance = &inst
+		tmpl, err := dbio.TypeDbAthena.Template()
+		assert.NoError(t, err)
+		conn.template = tmpl
+		return conn
+	}
+	data := iop.NewDataset(iop.NewColumnsFromFields("id", "region", "updated_at", "qty"))
+	data.Columns[0].Type = iop.BigIntType
+	data.Columns[1].Type = iop.StringType
+	data.Columns[2].Type = iop.TimestampType
+	data.Columns[3].Type = iop.SmallIntType
+	data.Inferred = true
+
+	ddl := func(conn *AthenaConn, keys TableKeys) (string, error) {
+		return conn.GenerateDDL(Table{Schema: "s", Name: "t", Keys: keys}, data, false)
+	}
+
+	// no keys: no partitioned by, location before tblproperties
+	sql, err := ddl(newConn(""), nil)
+	assert.NoError(t, err)
+	assert.NotContains(t, sql, "partitioned by")
+	assert.NotContains(t, sql, "clustered by")
+	assert.Less(t, strings.Index(sql, "location 's3://b/data/s/t'"), strings.Index(sql, "tblproperties"))
+	assert.Contains(t, sql, "`qty` int")
+	assert.NotContains(t, sql, "smallint")
+	assert.NotContains(t, sql, "{")
+
+	// column key: no type, before location
+	sql, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"region"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (`region`)")
+	assert.Less(t, strings.Index(sql, "partitioned by"), strings.Index(sql, "location"))
+
+	// transform passes through
+	sql, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"day(updated_at)", "region"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (day(updated_at), `region`)")
+
+	// cluster key becomes bucket(), default 10
+	sql, err = ddl(newConn("4"), TableKeys{iop.ClusterKey: {"id"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (bucket(4, `id`))")
+	sql, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"region"}, iop.ClusterKey: {"id"}})
+	assert.NoError(t, err)
+	assert.Contains(t, sql, "partitioned by (`region`, bucket(10, `id`))")
+
+	// unknown key
+	_, err = ddl(newConn(""), TableKeys{iop.PartitionKey: {"nope"}})
+	assert.ErrorContains(t, err, "partition key nope is not a column or an Iceberg transform")
+}
+
+func TestAthenaCastTimestamp(t *testing.T) {
+	conn := &AthenaConn{}
+	src := iop.Column{Name: "ts", Type: iop.TimestampzType, DbType: "timestamp"}
+	tgt := iop.Column{Name: "ts", Type: iop.TimestampType, DbType: "timestamp(6)"}
+	conn.BaseConn.Type = dbio.TypeDbAthena
+	inst := Connection(conn)
+	conn.BaseConn.instance = &inst
+	assert.Equal(t, "cast(ts as timestamp(6))", conn.CastColumnForSelect(src, tgt))
+}
+
 // ClickHouse 21.x rejects an IN whose two sides have different integer widths
 // ("Types of column 1 in section IN don't match: Int32 on the left, Int64 on
 // the right"). The merge templates must select the source PK through a cast to
@@ -2268,6 +2512,19 @@ func TestIcebergDedupSoftDelete(t *testing.T) {
 	assert.Equal(t, "D", split.Upserts[0][2])
 }
 
+func TestIcebergDedupSoftUThenD(t *testing.T) {
+	st := MergeStrategyChangeCaptureSoft
+	rows := [][]any{
+		{1, "a", "U", int64(1)},
+		{1, "a", "D", int64(2)},
+	}
+	split, err := newTestIcebergConn(t).dedupMergeRows(icebergCdcCols(), rows, []string{"id"}, &st)
+	require.NoError(t, err)
+	require.Len(t, split.Upserts, 1)
+	require.Len(t, split.Deletes, 1)
+	assert.Equal(t, "D", split.Upserts[0][2])
+}
+
 func TestIcebergDedupIncrementalAllPKsInBothSets(t *testing.T) {
 	cols := iop.NewColumnsFromFields("id", "val")
 	rows := [][]any{
@@ -2294,44 +2551,297 @@ func TestIcebergDedupMergeWithoutPK(t *testing.T) {
 	assert.Contains(t, err.Error(), "primary-key")
 }
 
-func TestIcebergMergeEngineRouter(t *testing.T) {
-	tests := []struct {
-		name        string
-		needMerge   bool
-		catalog     dbio.IcebergCatalogType
-		storage     icebergStorageKind
-		goHas       bool
-		want        icebergMergeEngine
-		wantErr     bool
-		neverDuckDB bool
+func TestIcebergDedupCDCInsertAlsoDeletes(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	for _, op := range []string{"I", "S", ""} {
+		rows := [][]any{{1, "a", op, int64(1)}}
+		split, err := newTestIcebergConn(t).dedupMergeRows(icebergCdcCols(), rows, []string{"id"}, &st)
+		require.NoError(t, err)
+		upsertIDs, deleteIDs := icebergPkOf(split)
+		assert.Equal(t, []any{1}, upsertIDs, "op %q", op)
+		assert.Equal(t, []any{1}, deleteIDs, "op %q", op)
+	}
+}
+
+func TestIcebergDedupCDCDeleteThenInsert(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	rows := [][]any{
+		{1, "old", "D", int64(1)},
+		{1, "new", "I", int64(2)},
+	}
+	split, err := newTestIcebergConn(t).dedupMergeRows(icebergCdcCols(), rows, []string{"id"}, &st)
+	require.NoError(t, err)
+	require.Len(t, split.Upserts, 1)
+	assert.Equal(t, "new", split.Upserts[0][1])
+	_, deleteIDs := icebergPkOf(split)
+	assert.Equal(t, []any{1}, deleteIDs)
+}
+
+func TestIcebergDedupCDCSeqRange(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	conn := newTestIcebergConn(t)
+
+	split, err := conn.dedupMergeRows(icebergCdcCols(), [][]any{
+		{1, "a", "U", int64(7)},
+		{2, "b", "U", int64(0)},
+		{3, "c", "I", int64(4)},
+	}, []string{"id"}, &st)
+	require.NoError(t, err)
+	assert.True(t, split.HasSeq)
+	assert.Equal(t, int64(4), split.MinSeq)
+	assert.Equal(t, int64(7), split.MaxSeq)
+
+	split, err = conn.dedupMergeRows(icebergCdcCols(), [][]any{{1, "a", "U", int64(0)}}, []string{"id"}, &st)
+	require.NoError(t, err)
+	assert.False(t, split.HasSeq)
+
+	split, err = conn.dedupMergeRows(iop.NewColumnsFromFields("id", "val"), [][]any{{1, "a"}}, []string{"id"}, nil)
+	require.NoError(t, err)
+	assert.False(t, split.HasSeq)
+}
+
+func icebergTestMerge(t *testing.T, st *MergeStrategy, batchRows int64) *icebergMerge {
+	t.Helper()
+	return &icebergMerge{
+		conn: newTestIcebergConn(t),
+		opts: IcebergMergeOptions{PKFields: []string{"id"}, Strategy: st, BatchRows: batchRows},
+	}
+}
+
+func icebergTestStream(cols iop.Columns, rows [][]any) *iop.Datastream {
+	data := iop.NewDataset(cols)
+	data.Rows = rows
+	return data.Stream()
+}
+
+func TestIcebergMergeSplitsBatchSizes(t *testing.T) {
+	cols := iop.NewColumnsFromFields("id", "val")
+	rows := [][]any{{1, "a"}, {2, "b"}, {3, "c"}, {4, "d"}, {5, "e"}, {6, "f"}, {7, "g"}}
+
+	collect := func(batchRows int64) (counts []uint64, total uint64) {
+		m := icebergTestMerge(t, nil, batchRows)
+		for split, err := range m.splits(icebergTestStream(cols, rows)) {
+			require.NoError(t, err)
+			counts = append(counts, split.Count)
+			total += split.Count
+			assert.Equal(t, len(counts), split.Batch)
+		}
+		return
+	}
+
+	counts, total := collect(3)
+	assert.Equal(t, []uint64{3, 3, 1}, counts)
+	assert.Equal(t, uint64(7), total)
+
+	counts, total = collect(0)
+	assert.Equal(t, []uint64{7}, counts)
+	assert.Equal(t, uint64(7), total)
+
+	counts, total = collect(7)
+	assert.Equal(t, []uint64{7}, counts)
+	assert.Equal(t, uint64(7), total)
+
+	counts, _ = collect(1)
+	assert.Len(t, counts, 7)
+}
+
+func TestIcebergMergeSplitsEmptyStream(t *testing.T) {
+	m := icebergTestMerge(t, nil, 3)
+	n := 0
+	for _, err := range m.splits(icebergTestStream(iop.NewColumnsFromFields("id", "val"), nil)) {
+		require.NoError(t, err)
+		n++
+	}
+	assert.Equal(t, 0, n)
+}
+
+func TestIcebergMergeSplitsMatchOneBatch(t *testing.T) {
+	soft := MergeStrategyChangeCaptureSoft
+	hard := MergeStrategyChangeCapture
+	cols := icebergCdcCols()
+
+	// the RowDelta rule: delete the Deletes keys, then add the Upserts
+	apply := func(state map[int]string, split icebergMergeSplit, tag bool) {
+		for _, row := range split.Deletes {
+			delete(state, row[0].(int))
+		}
+		for _, row := range split.Upserts {
+			v := row[1].(string)
+			if tag {
+				v += "/" + row[2].(string)
+			}
+			state[row[0].(int)] = v
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		st  *MergeStrategy
+		seq bool
 	}{
-		{"append no merge", false, dbio.IcebergCatalogTypeREST, icebergStorageS3, true, icebergMergeEngineAppend, false, false},
-		{"sql catalog go", true, dbio.IcebergCatalogTypeSQL, icebergStorageS3, true, icebergMergeEngineGo, false, true},
-		{"sql catalog old fork", true, dbio.IcebergCatalogTypeSQL, icebergStorageS3, false, "", true, true},
-		{"azure go", true, dbio.IcebergCatalogTypeREST, icebergStorageAzure, true, icebergMergeEngineGo, false, true},
-		{"azure old fork", true, dbio.IcebergCatalogTypeREST, icebergStorageAzure, false, "", true, true},
-		{"rest old fork duckdb", true, dbio.IcebergCatalogTypeREST, icebergStorageS3, false, icebergMergeEngineDuckDB, false, false},
-		{"s3tables old fork duckdb", true, dbio.IcebergCatalogTypeS3Tables, icebergStorageS3, false, icebergMergeEngineDuckDB, false, false},
-		{"glue go never duckdb", true, dbio.IcebergCatalogTypeGlue, icebergStorageS3, true, icebergMergeEngineGo, false, true},
-		{"glue old fork error", true, dbio.IcebergCatalogTypeGlue, icebergStorageS3, false, "", true, true},
-		{"gcs rest old fork duckdb", true, dbio.IcebergCatalogTypeREST, icebergStorageGCS, false, icebergMergeEngineDuckDB, false, false},
+		"change_capture":      {&hard, true},
+		"change_capture_soft": {&soft, true},
+		"incremental":         {nil, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rng := mrand.New(mrand.NewSource(42))
+			ops := []string{"U", "D", "I"}
+			var rows [][]any
+			want := map[int]string{}
+			for k := 1; k <= 50; k++ {
+				want[k] = "base"
+			}
+			base := maps.Clone(want)
+			for seq := 1; seq <= 400; seq++ {
+				key := 1 + rng.Intn(50)
+				op := ops[rng.Intn(len(ops))]
+				val := fmt.Sprintf("v%d", seq)
+				if tc.seq {
+					rows = append(rows, []any{key, val, op, int64(seq)})
+				} else {
+					rows = append(rows, []any{key, val, "", int64(0)})
+					op = "U"
+				}
+				switch {
+				case op == "D" && tc.st != nil && *tc.st == MergeStrategyChangeCapture:
+					delete(want, key)
+				case op == "D":
+					want[key] = val + "/D"
+				case tc.st != nil && *tc.st == MergeStrategyChangeCaptureSoft:
+					want[key] = val + "/" + op
+				default:
+					want[key] = val
+				}
+			}
+			tag := tc.st != nil && *tc.st == MergeStrategyChangeCaptureSoft
+
+			for _, batchRows := range []int64{1, 2, 7, 1000} {
+				state := maps.Clone(base)
+				m := icebergTestMerge(t, tc.st, batchRows)
+				for split, err := range m.splits(icebergTestStream(cols, slices.Clone(rows))) {
+					require.NoError(t, err)
+					apply(state, split, tag)
+				}
+				assert.Equal(t, want, state, "batch rows %d", batchRows)
+			}
+		})
+	}
+}
+
+func TestIcebergMergeSplitsSeqOutOfOrder(t *testing.T) {
+	st := MergeStrategyChangeCapture
+	rows := [][]any{
+		{1, "a", "U", int64(10)},
+		{2, "b", "U", int64(11)},
+		{3, "c", "U", int64(12)},
+		{4, "d", "U", int64(5)},
+	}
+
+	m := icebergTestMerge(t, &st, 3)
+	var gotErr error
+	for _, err := range m.splits(icebergTestStream(icebergCdcCols(), rows)) {
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	require.Error(t, gotErr)
+	assert.Contains(t, gotErr.Error(), "set batch_limit: 0")
+
+	m = icebergTestMerge(t, &st, 0)
+	for _, err := range m.splits(icebergTestStream(icebergCdcCols(), rows)) {
+		require.NoError(t, err)
+	}
+}
+
+func TestIcebergMergeEngineRouter(t *testing.T) {
+	const (
+		rest     = dbio.IcebergCatalogTypeREST
+		s3tables = dbio.IcebergCatalogTypeS3Tables
+		glue     = dbio.IcebergCatalogTypeGlue
+		sqlCat   = dbio.IcebergCatalogTypeSQL
+	)
+	tests := []struct {
+		name      string
+		needMerge bool
+		catalog   dbio.IcebergCatalogType
+		storage   icebergStorageKind
+		requested icebergMergeEngine
+		want      icebergMergeEngine
+		wantErr   string
+	}{
+		{"append no merge", false, rest, icebergStorageS3, "", icebergMergeEngineAppend, ""},
+		{"append ignores duckdb", false, glue, icebergStorageS3, "duckdb", icebergMergeEngineAppend, ""},
+		{"default rest", true, rest, icebergStorageS3, "", icebergMergeEngineGo, ""},
+		{"default sql", true, sqlCat, icebergStorageS3, "", icebergMergeEngineGo, ""},
+		{"default glue", true, glue, icebergStorageS3, "", icebergMergeEngineGo, ""},
+		{"default azure", true, rest, icebergStorageAzure, "", icebergMergeEngineGo, ""},
+		{"go glue", true, glue, icebergStorageS3, "go", icebergMergeEngineGo, ""},
+		{"go azure", true, rest, icebergStorageAzure, "go", icebergMergeEngineGo, ""},
+		{"duckdb rest s3", true, rest, icebergStorageS3, "duckdb", icebergMergeEngineDuckDB, ""},
+		{"duckdb s3tables s3", true, s3tables, icebergStorageS3, "duckdb", icebergMergeEngineDuckDB, ""},
+		{"duckdb rest gcs", true, rest, icebergStorageGCS, "duckdb", icebergMergeEngineDuckDB, ""},
+		{"duckdb glue", true, glue, icebergStorageS3, "duckdb", "", "merge_engine=duckdb"},
+		{"duckdb sql", true, sqlCat, icebergStorageS3, "duckdb", "", "merge_engine=duckdb"},
+		{"duckdb rest azure", true, rest, icebergStorageAzure, "duckdb", "", "merge_engine=duckdb"},
+		{"unknown", true, rest, icebergStorageS3, "spark", "", "unknown merge_engine"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := icebergConnFor(tt.catalog, tt.storage).mergeEngineWith(tt.needMerge, tt.goHas)
-			if tt.wantErr {
+			got, err := icebergConnFor(tt.catalog, tt.storage).mergeEngineWith(tt.needMerge, tt.requested)
+			if tt.wantErr != "" {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "Iceberg merge is not supported")
-				assert.NotEqual(t, icebergMergeEngineDuckDB, got)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Empty(t, got)
 				return
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, got)
-			if tt.neverDuckDB {
-				assert.NotEqual(t, icebergMergeEngineDuckDB, got)
-			}
 		})
+	}
+}
+
+func TestIcebergMergeEngineFromProp(t *testing.T) {
+	conn := icebergConnFor(dbio.IcebergCatalogTypeREST, icebergStorageS3)
+
+	t.Setenv("SLING_ICEBERG_MERGE_ENGINE", "")
+	got, err := conn.mergeEngine(true)
+	require.NoError(t, err)
+	assert.Equal(t, icebergMergeEngineGo, got)
+
+	t.Setenv("SLING_ICEBERG_MERGE_ENGINE", "DuckDB")
+	got, err = conn.mergeEngine(true)
+	require.NoError(t, err)
+	assert.Equal(t, icebergMergeEngineDuckDB, got)
+
+	conn.SetProp("merge_engine", "go")
+	got, err = conn.mergeEngine(true)
+	require.NoError(t, err)
+	assert.Equal(t, icebergMergeEngineGo, got)
+
+	conn.SetProp("merge_engine", "spark")
+	_, err = conn.mergeEngine(true)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown merge_engine")
+}
+
+func TestIcebergFormatVersion(t *testing.T) {
+	conn := icebergConnFor(dbio.IcebergCatalogTypeREST, icebergStorageS3)
+
+	got, err := conn.formatVersion()
+	require.NoError(t, err)
+	assert.Equal(t, 2, got)
+
+	conn.SetProp("format_version", "3")
+	got, err = conn.formatVersion()
+	require.NoError(t, err)
+	assert.Equal(t, 3, got)
+
+	for _, bad := range []string{"1", "4", "x"} {
+		conn.SetProp("format_version", bad)
+		_, err = conn.formatVersion()
+		require.Error(t, err, bad)
+		assert.Contains(t, err.Error(), "format_version must be 2 or 3")
 	}
 }
 
@@ -2351,8 +2861,216 @@ func TestIcebergStorageKind(t *testing.T) {
 	assert.Equal(t, icebergStorageS3, s3.icebergStorageKind())
 }
 
-func TestIcebergGoHasRowDelta(t *testing.T) {
-	assert.True(t, icebergGoHasRowDelta(), "apache iceberg-go v0.6+ should expose NewRowDelta")
+func TestIcebergIdentifierPaths(t *testing.T) {
+	str := func(id int, name string, req bool) iceberg.NestedField {
+		return iceberg.NestedField{ID: id, Name: name, Type: iceberg.PrimitiveTypes.String, Required: req}
+	}
+	req := iceberg.NewSchema(0, str(1, "id", true), str(2, "name", false))
+
+	paths, skip := icebergIdentifierPaths(req, []string{"id"})
+	assert.Empty(t, skip)
+	assert.Equal(t, [][]string{{"id"}}, paths)
+
+	paths, skip = icebergIdentifierPaths(req, []string{"ID"})
+	assert.Empty(t, skip)
+	assert.Equal(t, [][]string{{"id"}}, paths)
+
+	_, skip = icebergIdentifierPaths(iceberg.NewSchema(0, str(1, "id", false)), []string{"id"})
+	assert.Equal(t, "column id is optional", skip)
+
+	withIDs := iceberg.NewSchemaWithIdentifiers(0, []int{1}, str(1, "id", true))
+	_, skip = icebergIdentifierPaths(withIDs, []string{"id"})
+	assert.Equal(t, "identifier fields already set", skip)
+
+	_, skip = icebergIdentifierPaths(req, []string{"missing"})
+	assert.Equal(t, "primary-key column missing not found", skip)
+
+	fl := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Float64, Required: true})
+	_, skip = icebergIdentifierPaths(fl, []string{"id"})
+	assert.Equal(t, "column id is float or double", skip)
+}
+
+func TestIcebergRESTTransportKeepsErrorBody(t *testing.T) {
+	const body = "Failed to validate schema: identifier field must be required"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ok" {
+			w.WriteHeader(200)
+			return
+		}
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	tr := newIcebergRESTTransport(nil)
+	client := &http.Client{Transport: tr}
+
+	resp, err := client.Post(srv.URL+"/v1/tables/x", "application/json", strings.NewReader("{}"))
+	require.NoError(t, err)
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, body, string(got))
+
+	f := tr.takeFailure()
+	require.NotNil(t, f)
+	assert.Equal(t, 400, f.Status)
+	assert.Equal(t, http.MethodPost, f.Method)
+	assert.Equal(t, "/v1/tables/x", f.Path)
+	assert.Equal(t, body, f.Body)
+	assert.Nil(t, tr.takeFailure())
+
+	resp, err = client.Get(srv.URL + "/ok")
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Nil(t, tr.takeFailure())
+}
+
+func TestIcebergRESTErrorAddsStatus(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	conn.restTransport = newIcebergRESTTransport(nil)
+	failure := func() {
+		conn.restTransport.last = &icebergRESTFailure{
+			Method: "POST", Path: "/v1/tables/x", Status: 400,
+			Body: "Failed to validate\nschema",
+		}
+	}
+
+	failure()
+	restErr := fmt.Errorf("%w: failed to decode error response: invalid character 'F'", rest.ErrRESTError)
+	msg := conn.restError(restErr, "could not commit").Error()
+	assert.Contains(t, msg, "HTTP 400")
+	assert.Contains(t, msg, "Failed to validate schema")
+	assert.Contains(t, msg, "could not commit")
+
+	failure()
+	msg = conn.restError(fmt.Errorf("boom"), "could not commit").Error()
+	assert.NotContains(t, msg, "HTTP 400")
+}
+
+func TestIcebergMergeSplitUniqueRows(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	cols := icebergCdcCols()
+	ids := func(rows [][]any) []any {
+		var out []any
+		for _, row := range rows {
+			out = append(out, row[0])
+		}
+		return out
+	}
+
+	st := MergeStrategyChangeCapture
+	split, err := conn.dedupMergeRows(cols, [][]any{
+		{1, "a", "U", int64(1)},
+		{2, "b", "D", int64(2)},
+		{3, "c", "I", int64(3)},
+	}, []string{"id"}, &st)
+	require.NoError(t, err)
+	rows, err := split.uniqueRows([]string{"id"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []any{1, 2, 3}, ids(rows))
+
+	// an upsert row wins over the delete row of the same key
+	split = icebergMergeSplit{
+		Columns: cols,
+		Upserts: [][]any{{1, "new", "U", int64(2)}},
+		Deletes: [][]any{{1, "old", "U", int64(1)}, {2, "gone", "D", int64(3)}},
+	}
+	rows, err = split.uniqueRows([]string{"id"})
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "new", rows[0][1])
+	assert.Equal(t, 2, rows[1][0])
+
+	st = MergeStrategyChangeCaptureSoft
+	split, err = conn.dedupMergeRows(cols, [][]any{{5, "x", "D", int64(9)}}, []string{"id"}, &st)
+	require.NoError(t, err)
+	rows, err = split.uniqueRows([]string{"id"})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "D", rows[0][2])
+
+	_, err = split.uniqueRows([]string{"missing"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "primary-key column missing not found")
+}
+
+func icebergDuckLoadCols() iop.Columns {
+	return iop.Columns{
+		{Name: "id", Type: iop.IntegerType},
+		{Name: "code", Type: iop.StringType},
+		{Name: "note", Type: iop.StringType},
+		{Name: "amount", Type: iop.DecimalType, DbPrecision: 18, DbScale: 4, Sourced: true},
+		{Name: "ts", Type: iop.TimestampzType},
+	}
+}
+
+func TestIcebergDuckLoadSQL(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	conn.duck = iop.NewDuckDb(context.Background())
+	cols := icebergDuckLoadCols()
+
+	sql := conn.duckLoadSQL("src", "/tmp/a.arrow", dbio.FileTypeArrow, cols)
+	assert.Contains(t, sql, "TEMP TABLE src")
+	assert.Contains(t, sql, "read_arrow('/tmp/a.arrow')")
+	assert.NotContains(t, sql, "read_csv_auto")
+
+	sql = conn.duckLoadSQL("src", "/tmp/a.csv", dbio.FileTypeCsv, cols)
+	assert.NotContains(t, sql, "read_csv_auto")
+	assert.Contains(t, sql, "auto_detect=false")
+	assert.Contains(t, strings.ToLower(sql), "'amount':'decimal(18,4)'")
+	assert.Contains(t, strings.ToLower(sql), "'ts':'timestamptz'")
+	assert.Contains(t, strings.ToLower(sql), "'code':'text'")
+
+	sql = conn.duckLoadSQL("src", "/tmp/it's.arrow", dbio.FileTypeArrow, cols)
+	assert.Contains(t, sql, "read_arrow('/tmp/it''s.arrow')")
+}
+
+func TestIcebergDuckLoadTempTableTypes(t *testing.T) {
+	for _, format := range []string{"csv", "arrow"} {
+		t.Run(format, func(t *testing.T) { testIcebergDuckLoadTempTableTypes(t, format) })
+	}
+}
+
+func testIcebergDuckLoadTempTableTypes(t *testing.T, format string) {
+	conn := newTestIcebergConn(t)
+	conn.duck = iop.NewDuckDb(context.Background(), "copy_format", format)
+	require.NoError(t, conn.duck.Open())
+	defer conn.duck.Close()
+
+	if _, err := conn.duck.SessionFormat(); err != nil {
+		t.Skipf("duckdb cannot load the %s lane: %v", format, err)
+	}
+
+	ts := time.Date(2024, 2, 29, 23, 59, 59, 123456000, time.UTC)
+	rows := [][]any{
+		{1, "00123", "", "12345.6789", ts},
+		{2, nil, nil, nil, nil},
+	}
+	require.NoError(t, conn.duckLoadTempTable("sling_merge_src", icebergDuckLoadCols(), rows))
+
+	data, err := conn.duck.Query(`select typeof(code) as code_t, typeof(amount) as amount_t, typeof(ts) as ts_t,
+		code, note is not null as note_set, note = '' as note_empty, amount::varchar as amount_s,
+		strftime(ts, '%Y-%m-%d %H:%M:%S.%f') as ts_s
+		from sling_merge_src where id = 1`)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 1)
+	row := data.Rows[0]
+	assert.Equal(t, "VARCHAR", row[0])
+	assert.Equal(t, "DECIMAL(18,4)", row[1])
+	assert.Equal(t, "TIMESTAMP WITH TIME ZONE", row[2])
+	assert.Equal(t, "00123", row[3])
+	assert.Equal(t, "true", fmt.Sprint(row[4]))
+	assert.Equal(t, "true", fmt.Sprint(row[5]))
+	assert.Equal(t, "12345.6789", row[6])
+	assert.Equal(t, "2024-02-29 23:59:59.123456", row[7])
+
+	data, err = conn.duck.Query(`select code is null, amount is null, ts is null from sling_merge_src where id = 2`)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 1)
+	for _, v := range data.Rows[0] {
+		assert.Equal(t, "true", fmt.Sprint(v))
+	}
 }
 
 func TestIcebergDuckMergeSQLFromTemplates(t *testing.T) {
@@ -3616,6 +4334,23 @@ func TestArrowDBConnGenericMetadata(t *testing.T) {
 	}
 }
 
+// NewAdbcConn: DuckLake opens an in-memory DuckDB (the ATTACH is session SQL),
+// and MotherDuck is not supported.
+func TestArrowDBConnDuckFamily(t *testing.T) {
+	_, err := NewConn("motherduck://my_db", "motherduck_token=x", "use_adbc=true")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "use_adbc is not supported for MotherDuck; remove use_adbc to use the DuckDB CLI")
+
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://", "catalog_conn_string="+filepath.Join(dir, "c.ducklake"), "data_path="+dir, "use_adbc=true", "database=other")
+	if err != nil {
+		t.Skipf("ADBC duckdb driver is not available: %s", err)
+	}
+	adbcConn := conn.(*DuckLakeConn).adbc
+	assert.Equal(t, ":memory:", adbcConn.GetProp("path"))
+	assert.Equal(t, "duckdb", adbcConn.GetProp("driver_name"))
+}
+
 func TestArrowDBConn_IngestReaderSlices(t *testing.T) {
 	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
 	newRecord := func(rows int) arrow.RecordBatch {
@@ -4300,6 +5035,51 @@ func TestNormalizeMsUUID(t *testing.T) {
 	}
 }
 
+func TestWriteCsvWithoutQuotesTimestampz(t *testing.T) {
+	cols := iop.Columns{
+		{Name: "id", Type: iop.IntegerType},
+		{Name: "dto", Type: iop.TimestampzType},
+		{Name: "dt2", Type: iop.DatetimeType},
+	}
+	local := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	rows := [][]any{
+		{1, time.Date(2026, 1, 1, 10, 0, 0, 0, time.FixedZone("", 5*3600)), local},
+		{2, time.Date(2026, 1, 1, 10, 0, 0, 123456700, time.FixedZone("", -(3*3600+30*60))), local},
+		{3, local, local},
+		{4, nil, local},
+		{5, "2026-01-01 10:00:00+05:00", local},
+	}
+
+	ds := iop.NewDatastream(cols)
+	batch := ds.NewBatch(cols)
+	for _, row := range rows {
+		batch.Push(row)
+	}
+	batch.Close()
+
+	path := filepath.Join(t.TempDir(), "out.csv")
+	cnt, err := writeCsvWithoutQuotes(path, batch, 0)
+	require.NoError(t, err)
+	assert.EqualValues(t, len(rows), cnt)
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
+	}
+	lines := strings.Split(strings.TrimSpace(string(utf16.Decode(units))), "\n")
+	require.Len(t, lines, len(rows)+1) // first line is the header
+
+	assert.Equal(t, []string{
+		"1,2026-01-01 10:00:00.0000000 +05:00,2026-01-01 10:00:00.0000000",
+		"2,2026-01-01 10:00:00.1234567 -03:30,2026-01-01 10:00:00.0000000",
+		"3,2026-01-01 10:00:00.0000000 +00:00,2026-01-01 10:00:00.0000000",
+		"4,,2026-01-01 10:00:00.0000000",
+		"5,2026-01-01 10:00:00.0000000 +05:00,2026-01-01 10:00:00.0000000",
+	}, lines[1:])
+}
+
 func TestSummarizeBcpOutput(t *testing.T) {
 	out := "Starting copy...\n" +
 		strings.Repeat("SQLState = 22018, NativeError = 0\nError = Invalid character value for cast specification\n", 1000) +
@@ -4587,6 +5367,291 @@ func TestDuckDbConnExtensions(t *testing.T) {
 	})
 }
 
+// use_adbc runs the session of the DuckDB instance (settings, extensions,
+// session SQL) on the ADBC connection, as the CLI sidecar does.
+func TestDuckDbConnADBCSession(t *testing.T) {
+	t.Setenv("TZ", "America/Sao_Paulo")
+	conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "adbc.duckdb"), "use_adbc=true", "memory_limit=1GB", "extensions=spatial")
+	if err != nil {
+		t.Skipf("ADBC duckdb driver is not available: %s", err)
+	}
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	value := func(sql string) string {
+		data, err := conn.Query(sql)
+		require.NoError(t, err)
+		require.Len(t, data.Rows, 1)
+		return cast.ToString(data.Rows[0][0])
+	}
+	assert.Equal(t, "UTC", value("select current_setting('TimeZone') as v"))
+	assert.Equal(t, "953.6 MiB", value("select current_setting('memory_limit') as v"))
+	assert.Equal(t, "POINT (1 2)", value("select ST_AsText(ST_Point(1, 2)) as v"))
+
+	// session SQL added after Connect runs before the next query
+	conn.(*DuckDbConn).DuckDb().AddSessionSQL("create or replace temp view v as select 1 a")
+	assert.Equal(t, "1", value("select a from v"))
+
+	// a new ADBC connection gets the session again
+	require.NoError(t, conn.Close())
+	require.NoError(t, conn.Connect())
+	assert.Equal(t, "1", value("select a from v"))
+}
+
+// use_adbc loads libduckdb of the CLI version. Each leg runs in its own process,
+// because a process loads only one libduckdb version.
+func TestDuckDbConnADBCVersion(t *testing.T) {
+	leg := os.Getenv("SLING_TEST_ADBC_VERSION_LEG")
+	if leg == "" {
+		for _, leg := range []string{"pin", "storage"} {
+			cmd := exec.Command(os.Args[0], "-test.run", "^TestDuckDbConnADBCVersion$", "-test.count=1", "-test.v")
+			cmd.Env = append(os.Environ(), "SLING_TEST_ADBC_VERSION_LEG="+leg, "DUCKDB_VERSION=", "DUCKDB_LIB_PATH=")
+			out, err := cmd.CombinedOutput()
+			if strings.Contains(string(out), "--- SKIP") {
+				t.Skipf("leg %s skipped:\n%s", leg, out)
+			}
+			require.NoError(t, err, "leg %s:\n%s", leg, out)
+		}
+		return
+	}
+
+	newConn := func(path string, props ...string) Connection {
+		conn, err := NewConn("duckdb://"+path, append([]string{"use_adbc=true"}, props...)...)
+		if err != nil && strings.Contains(err.Error(), "Unable to download") {
+			t.Skipf("no network: %s", err)
+		}
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		return conn
+	}
+	value := func(conn Connection, sql string) string {
+		data, err := conn.Query(sql)
+		require.NoError(t, err)
+		require.Len(t, data.Rows, 1)
+		return cast.ToString(data.Rows[0][0])
+	}
+	dir := t.TempDir()
+
+	switch leg {
+	case "pin":
+		conn := newConn(filepath.Join(dir, "a.duckdb"), "duckdb_version=1.5.5")
+		defer conn.Close()
+		assert.Equal(t, "v1.5.5", value(conn, "select version() as v"))
+		driver := filepath.ToSlash(conn.(*DuckDbConn).adbc.GetProp("driver"))
+		assert.Contains(t, driver, "/bin/duckdb/1.5.5/")
+
+		_, err := NewConn("duckdb://"+filepath.Join(dir, "b.duckdb"), "use_adbc=true", "duckdb_version=2.0.1")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "libduckdb 1.5.5 is already loaded in this process; set the same duckdb_version on each use_adbc connection")
+
+	case "storage":
+		path := filepath.Join(dir, "s.duckdb")
+		conn := newConn(path, "duckdb_version=2.0.1", "storage_version=v1.5.0")
+		assert.Equal(t, "v2.0.1", value(conn, "select version() as v"))
+		_, err := conn.Exec("create table t as select 1 as a")
+		require.NoError(t, err)
+		require.NoError(t, conn.Close())
+
+		header := make([]byte, 20)
+		f, err := os.Open(path)
+		require.NoError(t, err)
+		_, err = io.ReadFull(f, header)
+		f.Close()
+		require.NoError(t, err)
+		assert.Equal(t, "DUCK", string(header[8:12]))
+		assert.EqualValues(t, 68, binary.LittleEndian.Uint64(header[12:20]), "DuckDB 1.5.x opens a 68 file")
+	}
+}
+
+// duckLaneSeedSQL is a select of the seed types, n rows, with nulls.
+func duckLaneSeedSQL(n int) string {
+	return g.F(`select i::bigint as c_id, (i %% 2 = 0) as c_bool, (i * 1.25)::decimal(18,4) as c_dec,
+		timestamp '2026-01-01 00:00:00' + to_seconds(i) as c_ts,
+		timestamptz '2026-01-01 00:00:00+00' + to_seconds(i) as c_tstz,
+		time '01:02:03' as c_time, ('{"k": ' || i || '}')::json as c_json,
+		'\xAA'::blob as c_bin, case when i %% 10 = 0 then null else 'v' || i end as c_str
+		from range(%d) t(i)`, n)
+}
+
+// checkDuckLaneRead reads table on the arrow lane of the CLI sidecar: an
+// accepting check gives records, a declining check gives rows.
+func checkDuckLaneRead(t *testing.T, conn Connection, table Table, rows int) {
+	accept := func(ok bool) (LaneSchemaCheck, *int) {
+		calls := 0
+		return func(src *arrow.Schema, cols iop.Columns) (bool, string, int) {
+			calls++
+			if !ok {
+				return false, "declined by the test", -1
+			}
+			return true, "", -1
+		}, &calls
+	}
+
+	duckConn := conn.(interface{ DuckDb() *iop.DuckDb })
+	conn.SetProp("arrow_lane", "candidate")
+
+	// records
+	check, calls := accept(true)
+	conn.SetArrowLane(fakeArrowLane{}, check)
+	require.True(t, conn.HasArrowLane())
+	ds, err := conn.BulkExportStream(table)
+	require.NoError(t, err)
+	require.NotNil(t, ds.RecordStream(), "expected an arrow-only datastream")
+	assert.Equal(t, 2, *calls) // the run with no rows, then the query
+	assert.Equal(t, iop.JsonType, ds.Columns.GetColumn("c_json").Type)
+	count := int64(0)
+	for {
+		rec, ok := ds.RecordStream().Next()
+		if !ok {
+			break
+		}
+		count += rec.NumRows()
+		rec.Release()
+	}
+	require.NoError(t, ds.RecordStream().Err())
+	assert.EqualValues(t, rows, count)
+
+	// a decline before the query reads the rows, and leaves the session free
+	check, calls = accept(false)
+	conn.SetArrowLane(fakeArrowLane{}, check)
+	ds, err = conn.BulkExportStream(table)
+	require.NoError(t, err)
+	assert.Nil(t, ds.RecordStream())
+	assert.Equal(t, 1, *calls)
+	data, err := ds.Collect(0)
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, rows)
+
+	data, err = duckConn.DuckDb().Query("select 1 as n")
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, 1)
+
+	conn.SetArrowLane(nil, nil)
+	assert.False(t, conn.HasArrowLane())
+}
+
+// The CLI sidecar gives the arrow lane its records (FORMAT ARROWS), with no
+// Go rows.
+func TestDuckDbConnArrowLaneRead(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "lane.duckdb")
+	conn, err := NewConn("duckdb://" + dbPath)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	_, err = conn.Exec("create table main.t1 as " + duckLaneSeedSQL(20000))
+	require.NoError(t, err)
+
+	duck := conn.(*DuckDbConn)
+	assert.Equal(t, "", duck.ArrowRecordReadReason())
+
+	checkDuckLaneRead(t, conn, Table{Schema: "main", Name: "t1", Dialect: dbio.TypeDbDuckDb}, 20000)
+
+	// custom SQL, with no catalog columns
+	checkDuckLaneRead(t, conn, Table{SQL: "select * from main.t1 where c_id < 500", Dialect: dbio.TypeDbDuckDb}, 500)
+
+	// the task reads a geometry column as hex WKB (GeometryWKBFields). The
+	// column reaches the check with its type, so the check declines.
+	_, err = conn.Exec("create table main.t_geom as select 1::bigint as id, 'POINT(1 2)'::geometry as geom")
+	require.NoError(t, err)
+	geomTable := Table{SQL: `select "id", hex(st_aswkb("geom")) as "geom" from main.t_geom`, Dialect: dbio.TypeDbDuckDb, Columns: iop.Columns{
+		{Name: "id", Type: iop.BigIntType}, {Name: "geom", Type: iop.GeometryType},
+	}}
+	var geomType iop.ColumnType
+	conn.SetProp("arrow_lane", "candidate")
+	conn.SetArrowLane(fakeArrowLane{}, func(src *arrow.Schema, cols iop.Columns) (bool, string, int) {
+		geomType = cols.GetColumn("geom").Type
+		return false, "geometry", -1
+	})
+	ds, err := conn.BulkExportStream(geomTable)
+	require.NoError(t, err)
+	assert.Equal(t, iop.GeometryType, geomType)
+	assert.Nil(t, ds.RecordStream())
+	data, err := ds.Collect(0)
+	require.NoError(t, err)
+	assert.Len(t, data.Rows, 1)
+	conn.SetArrowLane(nil, nil)
+
+	csvConn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "csv.duckdb"), "copy_format=csv")
+	require.NoError(t, err)
+	defer csvConn.Close()
+	assert.Contains(t, csvConn.(*DuckDbConn).ArrowRecordReadReason(), "moves data as csv")
+}
+
+// DuckLake reads on the arrow lane through the CLI sidecar too.
+func TestDuckLakeConnArrowLaneRead(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "catalog.ducklake"),
+		"data_path="+filepath.Join(dir, "data"),
+	)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	_, err = conn.Exec("create table main.t1 as " + duckLaneSeedSQL(5000))
+	require.NoError(t, err)
+
+	assert.Equal(t, "", conn.(*DuckLakeConn).ArrowRecordReadReason())
+	checkDuckLaneRead(t, conn, Table{Schema: "main", Name: "t1", Dialect: dbio.TypeDbDuckLake}, 5000)
+}
+
+// DuckLake on use_adbc: the ADBC handle is in memory and attaches the catalog
+// with the session SQL. No sidecar opens the catalog file.
+func TestDuckLakeConnADBC(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "catalog.ducklake"),
+		"data_path="+filepath.Join(dir, "data"),
+		"use_adbc=true",
+	)
+	if err != nil {
+		t.Skipf("ADBC duckdb driver is not available: %s", err)
+	}
+	defer conn.Close()
+	require.NoError(t, conn.Connect())
+
+	lake := conn.(*DuckLakeConn)
+	assert.Equal(t, ":memory:", lake.adbc.GetProp("path"))
+
+	_, err = conn.ExecMulti("create table main.t1 (id bigint, name varchar); create view main.v1 as select id, name from main.t1")
+	require.NoError(t, err)
+
+	data := iop.NewDataset(iop.NewColumnsFromFields("id", "name"))
+	data.Columns[0].Type = iop.BigIntType
+	data.Columns[1].Type = iop.StringType
+	for i := 0; i < 10000; i++ {
+		data.Append([]any{int64(i), fmt.Sprintf("n%d", i)})
+	}
+	df, err := iop.MakeDataFlow(data.Stream())
+	require.NoError(t, err)
+	count, err := conn.BulkImportFlow("main.t1", df)
+	require.NoError(t, err)
+	assert.EqualValues(t, 10000, count)
+
+	res, err := conn.Query("select count(*) as cnt, max(name) as mx from ducklake.main.t1")
+	require.NoError(t, err)
+	require.Len(t, res.Rows, 1)
+	assert.EqualValues(t, 10000, cast.ToInt64(res.Rows[0][0]))
+	assert.Equal(t, "n9999", cast.ToString(res.Rows[0][1]))
+
+	// view columns (columns and schemata templates) come from DESCRIBE on ADBC
+	cols, err := conn.GetColumns("main.v1")
+	require.NoError(t, err)
+	require.Len(t, cols, 2)
+	assert.Equal(t, "id", cols[0].Name)
+	assert.Equal(t, iop.BigIntType, cols[0].Type)
+	assert.True(t, cols[1].Type.IsString())
+
+	viewData, err := lake.SubmitTemplate("single", conn.Template().Metadata, "schemata", g.M("schema", "main", "tables", "'v1'"))
+	require.NoError(t, err)
+	viewCols := lo.Filter(viewData.Records(), func(rec map[string]any, _ int) bool { return rec["table_name"] == "v1" })
+	require.Len(t, viewCols, 2)
+	assert.Equal(t, "name", viewCols[1]["column_name"])
+	assert.Equal(t, true, viewCols[1]["is_view"])
+	assert.Nil(t, lake.duck.Proc, "no sidecar must open the catalog file")
+}
+
 // startQuackServer starts a DuckDB 2.0 Quack server on a free local port. It
 // returns the instance URI. The server stops at the end of the test.
 func startQuackServer(t *testing.T, token string) string {
@@ -4756,19 +5821,80 @@ func TestQuackLiveReconnect(t *testing.T) {
 }
 
 // DuckLake stays on DuckDB 1.5.5 by default, so a write does not upgrade a shared catalog file.
+// The DuckDB CLI version of a DuckLake connection follows its duckdb catalog
+// file: a 1.x catalog stays on 1.x, so a run does not upgrade it.
 func TestDuckLakeConnDefaultVersion(t *testing.T) {
+	dir := t.TempDir()
+	catalog := filepath.Join(dir, "c.ducklake")
 	version := func(props ...string) string {
-		conn, err := NewConn("ducklake://", append([]string{"catalog_conn_string=/tmp/c.ducklake", "data_path=/tmp/lake"}, props...)...)
+		conn, err := NewConn("ducklake://", append([]string{"catalog_conn_string=" + catalog, "data_path=" + filepath.Join(dir, "lake")}, props...)...)
 		require.NoError(t, err)
 		return conn.(*DuckLakeConn).duck.GetProp("duckdb_version")
 	}
 
 	t.Setenv("DUCKDB_VERSION", "")
-	assert.Equal(t, iop.DuckDbVersionDuckLake, version())
+	t.Setenv("DUCKDB_PATH", "")
+	assert.Equal(t, "", version(), "no catalog file: the default (%s)", iop.DuckDbVersion)
+
+	duck := iop.NewDuckDb(context.Background(), "duckdb_version="+iop.DuckDbVersionV1)
+	_, err := duck.Exec(g.F("install ducklake; load ducklake; attach 'ducklake:%s' as lake (DATA_PATH '%s'); create table lake.t as select 1 as a", catalog, filepath.Join(dir, "lake")))
+	duck.Close()
+	if err != nil && strings.Contains(err.Error(), "extension") {
+		t.Skipf("the ducklake extension did not load: %s", err)
+	}
+	require.NoError(t, err)
+
+	assert.Equal(t, iop.DuckDbVersionV1, version(), "a 1.x catalog file stays on 1.x")
+	assert.Equal(t, "", version("catalog_type=sqlite", "catalog_conn_string="+filepath.Join(dir, "c.sqlite")), "sqlite catalog: the default")
 	assert.Equal(t, "2.0.0", version("duckdb_version=2.0.0"))
 
 	t.Setenv("DUCKDB_VERSION", "2.0.0")
-	assert.Equal(t, "", version(), "the env var wins over the DuckLake default")
+	assert.Equal(t, "", version(), "the env var wins over the file")
+}
+
+// The DuckDB CLI version of a DuckDB connection follows its file.
+func TestDuckDbConnVersionFromFile(t *testing.T) {
+	t.Setenv("DUCKDB_VERSION", "")
+	t.Setenv("DUCKDB_PATH", "")
+	dir := t.TempDir()
+	makeFile := func(name, version string) string {
+		path := filepath.Join(dir, name)
+		duck := iop.NewDuckDb(context.Background(), "instance="+path, "duckdb_version="+version)
+		_, err := duck.Exec("create table t as select 1 as a")
+		require.NoError(t, err)
+		require.NoError(t, duck.Close())
+		return path
+	}
+	version := func(path string, props ...string) string {
+		conn, err := NewConn("duckdb://"+path, append(props, "instance="+path)...)
+		require.NoError(t, err)
+		return conn.(*DuckDbConn).duck.GetProp("duckdb_version")
+	}
+
+	v1 := makeFile("v1.duckdb", iop.DuckDbVersionV1)
+	v2 := makeFile("v2.duckdb", iop.DuckDbVersion)
+	assert.Equal(t, iop.DuckDbVersionV1, version(v1))
+	assert.Equal(t, iop.DuckDbVersion, version(v2))
+	assert.Equal(t, "", version(filepath.Join(dir, "new.duckdb")), "a new file gets the default")
+	assert.Equal(t, "", version(":memory:"))
+	assert.Equal(t, iop.DuckDbVersion, version(v1, "duckdb_version="+iop.DuckDbVersion), "the prop wins")
+
+	// the run opens a 1.x file with the 1.x CLI and keeps it readable by 1.x
+	conn, err := NewConn("duckdb://"+v1, "instance="+v1)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	data, err := conn.Query("select version() as v")
+	require.NoError(t, err)
+	assert.Equal(t, "v"+iop.DuckDbVersionV1, cast.ToString(data.Rows[0][0]))
+	_, err = conn.Exec("insert into t values (2)")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	h, err := iop.ReadDuckDbFileHeader(v1)
+	require.NoError(t, err)
+	assert.False(t, h.NeedsV2())
+
+	t.Setenv("DUCKDB_VERSION", iop.DuckDbVersion)
+	assert.Equal(t, "", version(v1), "the env var wins")
 }
 
 type fakeResult struct{ rows int64 }
@@ -4916,6 +6042,1022 @@ func TestDuckDbConnExecMultiStopsAtFirstError(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, data.Rows, 1)
 	assert.Equal(t, int64(0), cast.ToInt64(data.Rows[0][0]))
+}
+
+// The merge templates must rank all events of a key first and filter the last
+// one. A filter before the rank lets an older U win over a later D.
+var (
+	cdcPreFilterRe = regexp.MustCompile(`\{src_table\}( src)? where _sling_synced_op != 'd'`)
+	cdcLatestDRe   = regexp.MustCompile(`_rn = 1 and (\w+\.)?_sling_synced_op = 'd'`)
+	cdcGuardRe     = regexp.MustCompile(`not in \(|not exists`)
+)
+
+func TestChangeCaptureTemplatesRankBeforeFilter(t *testing.T) {
+	normalize := func(sql string) string {
+		sql = strings.NewReplacer(`"`, "", "`", "").Replace(strings.ToLower(sql))
+		return strings.Join(strings.Fields(sql), " ")
+	}
+
+	checked := 0
+	for _, entry := range dbio.AllType {
+		template, err := entry.Value.Template()
+		if err != nil {
+			continue
+		}
+		for _, key := range []string{"merge_change_capture", "merge_change_capture_soft"} {
+			tmpl := template.Core[key]
+			if tmpl == "" {
+				continue
+			}
+			checked++
+			t.Run(string(entry.Value)+"/"+key, func(t *testing.T) {
+				latestDDeleted := false
+				for _, stmt := range strings.Split(tmpl, ";") {
+					s := normalize(stmt)
+					if s == "" {
+						continue
+					}
+
+					// a pre-filtered source is valid only if the keys with a last D are excluded,
+					// or if the statement cannot insert and those keys were deleted before
+					if cdcPreFilterRe.MatchString(s) {
+						guarded := cdcLatestDRe.MatchString(s) && cdcGuardRe.MatchString(s)
+						cannotInsert := !strings.Contains(s, "insert") && !strings.Contains(s, "merge")
+						assert.True(t, guarded || (latestDDeleted && cannotInsert), "pre-filtered source drops the last D event of a key: %s", s)
+					}
+
+					// the soft-mark update must only mark keys whose last event is D
+					if strings.HasPrefix(s, "update") && strings.Contains(s, "_sling_synced_op = 'd'") && strings.Contains(s, "{src_table}") {
+						assert.True(t, cdcLatestDRe.MatchString(s), "soft-mark update does not filter on the last D event: %s", s)
+					}
+
+					if strings.HasPrefix(s, "delete") && cdcLatestDRe.MatchString(s) {
+						latestDDeleted = true
+					}
+				}
+			})
+		}
+	}
+	require.Greater(t, checked, 10)
+}
+
+const cdcFixtureEvents = `(1,'Alice U1','U',1),(2,'Bob','D',2),(4,'Dave','I',3),(1,'Alice Final','U',4),
+(3,'Charlie U','U',5),(3,'Charlie U','D',6),(5,'Eve','I',7),(5,'Eve Updated','U',8),
+(6,'Frank','I',9),(6,'Frank','D',10)`
+
+// cdcFixtureSetup seeds tgt with ids 1-3 and src with the CDC events.
+func cdcFixtureSetup(schema string) []string {
+	return []string{
+		g.F("drop table if exists %s.tgt", schema),
+		g.F("drop table if exists %s.src", schema),
+		g.F("create table %s.tgt (id int, val varchar, _sling_synced_at timestamp, _sling_synced_op varchar, _sling_cdc_seq bigint)", schema),
+		g.F("insert into %s.tgt values (1,'Alice',null,'I',0),(2,'Bob',null,'I',0),(3,'Charlie',null,'I',0)", schema),
+		g.F("create table %s.src (id int, val varchar, _sling_synced_op varchar, _sling_cdc_seq bigint)", schema),
+		g.F("insert into %s.src values %s", schema, cdcFixtureEvents),
+	}
+}
+
+// assertCDCFixtureState checks tgt after the events: ids 1, 4, 5 live; with
+// soft deletes ids 2 and 3 stay as D rows; id 6 never shows up.
+func assertCDCFixtureState(t *testing.T, conn Connection, tgt string, soft bool) {
+	t.Helper()
+	data, err := conn.Query(g.F("select id, val, _sling_synced_op from %s order by id", tgt))
+	require.NoError(t, err)
+
+	type row struct{ val, op string }
+	got := map[int]row{}
+	for _, r := range data.Rows {
+		got[cast.ToInt(r[0])] = row{cast.ToString(r[1]), cast.ToString(r[2])}
+	}
+
+	expected := map[int]row{
+		1: {"Alice Final", "U"},
+		4: {"Dave", "I"},
+		5: {"Eve Updated", "U"},
+	}
+	if soft {
+		expected[2] = row{"Bob", "D"}
+		expected[3] = row{"Charlie", "D"}
+	}
+	assert.Equal(t, expected, got)
+	assert.Len(t, data.Rows, len(expected), "no duplicate rows")
+}
+
+// runCDCMergeSQL renders the merge SQL with tmpl (the connection template when empty) and runs it.
+func runCDCMergeSQL(t *testing.T, conn Connection, tmpl string, strategy MergeStrategy) {
+	t.Helper()
+	mc, err := conn.GenerateMergeConfigWithStrategy("main.src", "main.tgt", []string{"id"}, &strategy)
+	require.NoError(t, err)
+	if tmpl == "" {
+		tmpl = mc.Template
+	}
+	sql := g.R(tmpl,
+		"src_table", "main.src",
+		"tgt_table", "main.tgt",
+		"src_tgt_pk_equal", mc.Map["src_tgt_pk_equal"],
+		"pk_fields", mc.Map["pk_fields"],
+		"set_fields", mc.Map["set_fields"],
+		"insert_fields", mc.Map["insert_fields"],
+		"src_insert_fields", mc.Map["src_insert_fields"],
+		"src_fields", mc.Map["src_fields"],
+	)
+	_, err = conn.ExecMulti(sql)
+	require.NoError(t, err)
+}
+
+func TestDuckDbConnChangeCaptureUpdateThenDelete(t *testing.T) {
+	conn, err := NewConn("duckdb://" + filepath.Join(t.TempDir(), "x.duckdb"))
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	baseTemplate, err := dbio.TypeDbMotherDuck.Template() // no override: base.yaml
+	require.NoError(t, err)
+
+	templates := map[string]string{"duckdb": ""}
+	for _, key := range []string{"merge_change_capture", "merge_change_capture_soft"} {
+		require.NotEmpty(t, baseTemplate.Core[key])
+	}
+
+	for name, soft := range map[string]bool{"hard": false, "soft": true} {
+		strategy := MergeStrategyChangeCapture
+		key := "merge_change_capture"
+		if soft {
+			strategy = MergeStrategyChangeCaptureSoft
+			key = "merge_change_capture_soft"
+		}
+		templates = map[string]string{"duckdb": "", "base": baseTemplate.Core[key]}
+		for tmplName, tmpl := range templates {
+			t.Run(tmplName+"/"+name, func(t *testing.T) {
+				for _, sql := range cdcFixtureSetup("main") {
+					_, err := conn.Exec(sql)
+					require.NoError(t, err)
+				}
+				runCDCMergeSQL(t, conn, tmpl, strategy)
+				assertCDCFixtureState(t, conn, "main.tgt", soft)
+			})
+		}
+	}
+}
+
+func TestDuckLakeConnChangeCaptureUpdateThenDelete(t *testing.T) {
+	tmp := t.TempDir()
+	conn, err := NewConn("ducklake://", "catalog_conn_string="+filepath.Join(tmp, "meta.ducklake"), "data_path="+filepath.Join(tmp, "data")+"/")
+	require.NoError(t, err)
+	if err = conn.Connect(); err != nil {
+		t.Skipf("ducklake not available: %v", err)
+	}
+	defer conn.Close()
+
+	for name, strategy := range map[string]MergeStrategy{"hard": MergeStrategyChangeCapture, "soft": MergeStrategyChangeCaptureSoft} {
+		t.Run(name, func(t *testing.T) {
+			for _, sql := range cdcFixtureSetup("main") {
+				_, err := conn.Exec(sql)
+				require.NoError(t, err)
+			}
+			_, err := conn.MergeWithStrategy("main.src", "main.tgt", []string{"id"}, &strategy)
+			require.NoError(t, err)
+			assertCDCFixtureState(t, conn, "main.tgt", strategy == MergeStrategyChangeCaptureSoft)
+		})
+	}
+}
+
+// The DuckDB merge engine of Iceberg is not routed today. Run the rendered SQL on plain tables.
+func TestIcebergDuckMergeSQLUpdateThenDelete(t *testing.T) {
+	conn, err := NewConn("duckdb://" + filepath.Join(t.TempDir(), "x.duckdb"))
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	for name, strategy := range map[string]MergeStrategy{"hard": MergeStrategyChangeCapture, "soft": MergeStrategyChangeCaptureSoft} {
+		t.Run(name, func(t *testing.T) {
+			for _, sql := range cdcFixtureSetup("main") {
+				_, err := conn.Exec(sql)
+				require.NoError(t, err)
+			}
+			cols := iop.NewColumnsFromFields("id", "val", "_sling_synced_op", "_sling_cdc_seq")
+			sqls, err := newTestIcebergConn(t).duckMergeSQL("main.tgt", "main.src", cols, []string{"id"}, strategy)
+			require.NoError(t, err)
+			for _, sql := range sqls {
+				_, err = conn.Exec(sql)
+				require.NoError(t, err, sql)
+			}
+			// the iceberg templates delete and re-insert the rows: the soft D row keeps the old values
+			assertCDCFixtureState(t, conn, "main.tgt", strategy == MergeStrategyChangeCaptureSoft)
+		})
+	}
+}
+
+// duckArrowImportFile writes a CDC cache style Arrow file (zstd, lower-case
+// names, a timestampz column) and returns a dataflow on it. The columns get
+// upper-case names, as the target typing does.
+func duckArrowImportFile(t *testing.T, dir string, rows int, expected int64) (df *iop.Dataflow, path string) {
+	t.Helper()
+
+	cols := iop.NewColumns(
+		iop.Column{Name: "id", Type: iop.IntegerType},
+		iop.Column{Name: "amount", Type: iop.IntegerType},
+		iop.Column{Name: "note", Type: iop.StringType},
+		iop.Column{Name: "_sling_synced_at", Type: iop.TimestampzType},
+	)
+
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	path = filepath.Join(dir, "cache.arrow")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	writer, err := iop.NewArrowWriter(f, cols, ipc.WithZstd())
+	require.NoError(t, err)
+	for i := 1; i <= rows; i++ {
+		require.NoError(t, writer.WriteRow([]any{i, i * 10, g.F("note %d", i), time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}))
+	}
+	require.NoError(t, writer.Close())
+	require.NoError(t, f.Close())
+
+	ds := iop.NewDatastreamContext(context.Background(), nil)
+	require.NoError(t, ds.ConsumeArrowFile(path, expected))
+	df, err = iop.MakeDataFlow(ds)
+	require.NoError(t, err)
+	for i := range df.Columns {
+		df.Columns[i].Name = strings.ToUpper(df.Columns[i].Name)
+	}
+	return df, path
+}
+
+const duckArrowImportDDL = `create table main.tmp_cdc ("ID" integer, "AMOUNT" bigint, "NOTE" varchar, "_SLING_SYNCED_AT" timestamp)`
+
+func TestDuckDbConnImportArrowFile(t *testing.T) {
+	// the quote in the directory name checks the escape in read_arrow
+	dir := filepath.Join(t.TempDir(), "it's")
+
+	newConn := func(t *testing.T) Connection {
+		dbPath := filepath.Join(t.TempDir(), "x.duckdb")
+		conn, err := NewConn("duckdb://"+dbPath, "instance="+dbPath)
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		t.Cleanup(func() { conn.Close() })
+		_, err = conn.Exec(duckArrowImportDDL)
+		require.NoError(t, err)
+		return conn
+	}
+
+	t.Run("loads the rows by position", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 25, 25)
+
+		count, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.NoError(t, err)
+		assert.EqualValues(t, 25, count)
+		assert.EqualValues(t, 25, df.Count())
+
+		data, err := conn.Query(`select count(*), sum("AMOUNT"), min("NOTE"), max("_SLING_SYNCED_AT")::varchar from main.tmp_cdc`)
+		require.NoError(t, err)
+		assert.EqualValues(t, 25, cast.ToInt(data.Rows[0][0]))
+		assert.EqualValues(t, 3250, cast.ToInt(data.Rows[0][1]))
+		assert.Equal(t, "note 1", cast.ToString(data.Rows[0][2]))
+		assert.Contains(t, cast.ToString(data.Rows[0][3]), "2026-01-02 03:04:05")
+	})
+
+	t.Run("a second load adds the rows once", func(t *testing.T) {
+		conn := newConn(t)
+		for range 2 {
+			df, _ := duckArrowImportFile(t, dir, 7, 7)
+			count, err := conn.BulkImportFlow("main.tmp_cdc", df)
+			require.NoError(t, err)
+			assert.EqualValues(t, 7, count)
+		}
+		data, err := conn.Query(`select count(*) from main.tmp_cdc`)
+		require.NoError(t, err)
+		assert.EqualValues(t, 14, cast.ToInt(data.Rows[0][0]))
+	})
+
+	t.Run("unknown row count loads", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 4, -1)
+		count, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.NoError(t, err)
+		assert.EqualValues(t, 4, count)
+	})
+
+	t.Run("a wrong row count is an error", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 5, 6)
+		_, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "loaded 5 rows, expected 6")
+	})
+
+	t.Run("fewer fields than columns is an error", func(t *testing.T) {
+		conn := newConn(t)
+		df, _ := duckArrowImportFile(t, dir, 5, 5)
+		df.Columns = append(df.Columns, iop.Column{Name: "EXTRA", Type: iop.StringType})
+		_, err := conn.BulkImportFlow("main.tmp_cdc", df)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "has 4 fields, the stream has 5")
+	})
+}
+
+func TestDuckLakeConnImportArrowFile(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "cat.ducklake"),
+		"data_path="+filepath.Join(dir, "data"),
+	)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+
+	assert.Empty(t, conn.(interface{ ArrowFileImportReason() string }).ArrowFileImportReason())
+
+	_, err = conn.Exec(`create temp table tmp_cdc ("ID" integer, "AMOUNT" bigint, "NOTE" varchar, "_SLING_SYNCED_AT" timestamp)`)
+	require.NoError(t, err)
+	_, err = conn.Exec(`create table main.tgt ("ID" integer, "AMOUNT" bigint, "NOTE" varchar, "_SLING_SYNCED_AT" timestamp)`)
+	require.NoError(t, err)
+
+	df, _ := duckArrowImportFile(t, filepath.Join(dir, "it's"), 12, 12)
+	count, err := conn.BulkImportFlow("tmp_cdc", df)
+	require.NoError(t, err)
+	assert.EqualValues(t, 12, count)
+
+	_, err = conn.Exec(`insert into main.tgt select * from tmp_cdc`)
+	require.NoError(t, err)
+	data, err := conn.Query(`select count(*), sum("AMOUNT") from main.tgt`)
+	require.NoError(t, err)
+	assert.EqualValues(t, 12, cast.ToInt(data.Rows[0][0]))
+	assert.EqualValues(t, 780, cast.ToInt(data.Rows[0][1]))
+}
+
+func TestDuckDbConnArrowFileImportReason(t *testing.T) {
+	newReason := func(t *testing.T, url string, props ...string) string {
+		conn, err := NewConn(url, props...)
+		require.NoError(t, err)
+		defer conn.Close()
+		target, ok := conn.(interface{ ArrowFileImportReason() string })
+		require.True(t, ok)
+		return target.ArrowFileImportReason()
+	}
+
+	dbURL := "duckdb://" + filepath.Join(t.TempDir(), "x.duckdb")
+
+	t.Run("duckdb loads arrow files", func(t *testing.T) {
+		assert.Empty(t, newReason(t, dbURL))
+	})
+	t.Run("copy_format csv declines", func(t *testing.T) {
+		assert.Equal(t, "copy_format is csv", newReason(t, dbURL, "copy_format=csv"))
+		assert.Equal(t, "copy_format is csv", newReason(t, dbURL, "copy_method=csv_http"))
+	})
+	t.Run("use_adbc declines", func(t *testing.T) {
+		assert.Contains(t, newReason(t, dbURL, "use_adbc=true"), "use_adbc is on")
+	})
+	t.Run("lancedb declines on the type", func(t *testing.T) {
+		assert.Contains(t, newReason(t, "lancedb://", "path="+t.TempDir()), "target type lancedb")
+	})
+}
+
+// duckLaneColumns are the columns of the arrow lane import test, in the stream
+// order. The target table has them in the reverse order.
+var duckLaneColumns = iop.Columns{
+	{Name: "c_bool", Type: iop.BoolType},
+	{Name: "c_small", Type: iop.SmallIntType},
+	{Name: "c_int", Type: iop.IntegerType},
+	{Name: "c_big", Type: iop.BigIntType},
+	{Name: "c_float", Type: iop.FloatType},
+	{Name: "c_dec", Type: iop.DecimalType, DbPrecision: 18, DbScale: 4},
+	{Name: "c_date", Type: iop.DateType},
+	{Name: "c_dt", Type: iop.DatetimeType},
+	{Name: "c_ts", Type: iop.TimestampType},
+	{Name: "c_tsz", Type: iop.TimestampzType},
+	{Name: "c_time", Type: iop.TimeType},
+	{Name: "c_str", Type: iop.StringType},
+	{Name: "c_json", Type: iop.JsonType},
+	{Name: "c_bin", Type: iop.BinaryType},
+}
+
+var duckLaneBaseTime = time.Date(2024, 3, 10, 1, 2, 3, 123456000, time.UTC)
+
+// duckLaneValue gives the Go value of row i in column k, nil for a null.
+func duckLaneValue(i, k int) any {
+	if (i+k)%11 == 0 {
+		return nil
+	}
+	switch duckLaneColumns[k].Name {
+	case "c_bool":
+		return i%3 == 0
+	case "c_small":
+		return int16(i%20000 - 10000)
+	case "c_int":
+		return int32(i*7 - 100000)
+	case "c_big":
+		return int64(i) * 1_000_000_007
+	case "c_float":
+		return float64(i) / 4
+	case "c_dec":
+		return int64(i)*12345 - 99999 // the unscaled value, scale 4
+	case "c_date":
+		return time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i%5000)
+	case "c_dt", "c_ts", "c_tsz":
+		return duckLaneBaseTime.Add(time.Duration(i) * 1000003 * time.Microsecond)
+	case "c_time":
+		return int64(i*37%86400) * 1_000_000 // microseconds of the day
+	case "c_str":
+		return fmt.Sprintf("s%05d", i)
+	case "c_json":
+		return fmt.Sprintf(`{"k": %d}`, i)
+	case "c_bin":
+		return bytes.Repeat([]byte{byte(i)}, i%5+1)
+	}
+	return nil
+}
+
+func duckLaneRecord(schema *arrow.Schema, from, rows int) arrow.RecordBatch {
+	b := array.NewRecordBuilder(memory.NewGoAllocator(), schema)
+	defer b.Release()
+	for i := from; i < from+rows; i++ {
+		for k := range duckLaneColumns {
+			val := duckLaneValue(i, k)
+			if val == nil {
+				b.Field(k).AppendNull()
+				continue
+			}
+			switch fb := b.Field(k).(type) {
+			case *array.BooleanBuilder:
+				fb.Append(val.(bool))
+			case *array.Int16Builder:
+				fb.Append(val.(int16))
+			case *array.Int32Builder:
+				fb.Append(val.(int32))
+			case *array.Int64Builder:
+				fb.Append(val.(int64))
+			case *array.Float64Builder:
+				fb.Append(val.(float64))
+			case *array.Decimal128Builder:
+				fb.Append(decimal128.FromI64(val.(int64)))
+			case *array.Date32Builder:
+				fb.Append(arrow.Date32FromTime(val.(time.Time)))
+			case *array.TimestampBuilder:
+				fb.Append(arrow.Timestamp(val.(time.Time).UnixMicro()))
+			case *array.Time64Builder:
+				fb.Append(arrow.Time64(val.(int64)))
+			case *array.StringBuilder:
+				fb.Append(val.(string))
+			case *array.BinaryBuilder:
+				fb.Append(val.([]byte))
+			default:
+				panic(fmt.Sprintf("duckLaneRecord: builder %T", fb))
+			}
+		}
+	}
+	return b.NewRecordBatch()
+}
+
+// duckLaneDataflow is an Arrow-only dataflow of rows rows, in records of 1000.
+func duckLaneDataflow(t *testing.T, rows int) *iop.Dataflow {
+	ctx := g.NewContext(context.Background())
+	t.Cleanup(ctx.Cancel) // unblocks a producer that nobody reads
+
+	schema := iop.ColumnsToArrowSchema(duckLaneColumns)
+	rs := iop.NewRecordStream(ctx, fakeArrowLane{}, schema, 0)
+	go func() {
+		for from := 0; from < rows; from += 1000 {
+			if err := rs.Push(duckLaneRecord(schema, from, min(1000, rows-from))); err != nil {
+				rs.Close(err)
+				return
+			}
+		}
+		rs.Close(nil)
+	}()
+
+	ds := iop.NewDatastreamArrow(ctx.Ctx, duckLaneColumns, rs)
+	require.NoError(t, ds.Start())
+	df, err := iop.MakeDataFlow(ds)
+	require.NoError(t, err)
+	require.True(t, df.ArrowOnly())
+	return df
+}
+
+// TestDuckDbConnImportArrowLane loads the records of the arrow lane into a
+// DuckDB temp table with each Arrow transport (SLING-799).
+func TestDuckDbConnImportArrowLane(t *testing.T) {
+	const rows = 30000
+
+	newConn := func(t *testing.T, props ...string) Connection {
+		dbPath := filepath.Join(t.TempDir(), "lane.duckdb")
+		conn, err := NewConn("duckdb://"+dbPath, append([]string{"instance=" + dbPath, "file_max_rows=7000"}, props...)...)
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		t.Cleanup(func() { conn.Close() })
+		// the reverse column order, upper-case names, and one extra column
+		_, err = conn.Exec(`create temp table tmp_lane ("C_EXTRA" varchar, "C_BIN" blob, "C_JSON" json, "C_STR" varchar, "C_TIME" time, "C_TSZ" timestamptz, "C_TS" timestamp, "C_DT" timestamp, "C_DATE" date, "C_DEC" decimal(18,4), "C_FLOAT" double, "C_BIG" bigint, "C_INT" integer, "C_SMALL" smallint, "C_BOOL" boolean)`)
+		require.NoError(t, err)
+		return conn
+	}
+
+	// the Go side of each check: null count, and an aggregate of the values
+	type colCheck struct {
+		nulls int
+		agg   string // the SQL aggregate of the column
+		want  any
+	}
+	expected := func() map[string]*colCheck {
+		checks := map[string]*colCheck{}
+		var sumBool, sumSmall, sumInt, sumDec, sumTime, sumStrLen, sumJSON, sumBin int64
+		var sumBig float64
+		var sumFloat float64
+		var minDate, maxDate, minTs, maxTs time.Time
+		for k, col := range duckLaneColumns {
+			checks[col.Name] = &colCheck{}
+			for i := 0; i < rows; i++ {
+				val := duckLaneValue(i, k)
+				if val == nil {
+					checks[col.Name].nulls++
+					continue
+				}
+				switch col.Name {
+				case "c_bool":
+					if val.(bool) {
+						sumBool++
+					}
+				case "c_small":
+					sumSmall += int64(val.(int16))
+				case "c_int":
+					sumInt += int64(val.(int32))
+				case "c_big":
+					sumBig += float64(val.(int64))
+				case "c_float":
+					sumFloat += val.(float64)
+				case "c_dec":
+					sumDec += val.(int64)
+				case "c_date":
+					if d := val.(time.Time); minDate.IsZero() || d.Before(minDate) {
+						minDate = d
+					} else if d.After(maxDate) {
+						maxDate = d
+					}
+				case "c_ts":
+					if ts := val.(time.Time); minTs.IsZero() || ts.Before(minTs) {
+						minTs = ts
+					} else if ts.After(maxTs) {
+						maxTs = ts
+					}
+				case "c_time":
+					sumTime += val.(int64)
+				case "c_str":
+					sumStrLen += int64(len(val.(string)))
+				case "c_json":
+					sumJSON += int64(i)
+				case "c_bin":
+					sumBin += int64(len(val.([]byte)))
+				}
+			}
+		}
+		set := func(col, agg string, want any) { checks[col].agg, checks[col].want = agg, want }
+		set("c_bool", `sum("C_BOOL"::int)`, sumBool)
+		set("c_small", `sum("C_SMALL")`, sumSmall)
+		set("c_int", `sum("C_INT")`, sumInt)
+		set("c_big", `sum("C_BIG")::double`, sumBig)
+		set("c_float", `sum("C_FLOAT")`, sumFloat)
+		set("c_dec", `(sum("C_DEC") * 10000)::bigint`, sumDec)
+		set("c_date", `min("C_DATE")::varchar || '/' || max("C_DATE")::varchar`, minDate.Format("2006-01-02")+"/"+maxDate.Format("2006-01-02"))
+		set("c_ts", `min(epoch_us("C_TS")) || '/' || max(epoch_us("C_TS"))`, g.F("%d/%d", minTs.UnixMicro(), maxTs.UnixMicro()))
+		// the zone-less datetime columns get the same values, shifted by none (UTC session)
+		set("c_dt", `min(epoch_us("C_DT")) || '/' || max(epoch_us("C_DT"))`, g.F("%d/%d", minTs.UnixMicro(), maxTs.UnixMicro()))
+		set("c_tsz", `min(epoch_us("C_TSZ")) || '/' || max(epoch_us("C_TSZ"))`, g.F("%d/%d", minTs.UnixMicro(), maxTs.UnixMicro()))
+		set("c_time", `sum(epoch_us('1970-01-01'::date + "C_TIME"))`, sumTime)
+		set("c_str", `sum(length("C_STR"))`, sumStrLen)
+		set("c_json", `sum(("C_JSON"->>'k')::bigint)`, sumJSON)
+		set("c_bin", `sum(octet_length("C_BIN"))`, sumBin)
+		return checks
+	}()
+
+	// the min and max of the datetime columns come from c_ts: they have the
+	// same values, but the nulls fall on other rows, so check them apart
+	for _, name := range []string{"c_dt", "c_tsz"} {
+		k := lo.IndexOf(duckLaneColumns.Names(), name)
+		var lo_, hi time.Time
+		for i := 0; i < rows; i++ {
+			if val := duckLaneValue(i, k); val != nil {
+				if ts := val.(time.Time); lo_.IsZero() || ts.Before(lo_) {
+					lo_ = ts
+				} else if ts.After(hi) {
+					hi = ts
+				}
+			}
+		}
+		expected[name].want = g.F("%d/%d", lo_.UnixMicro(), hi.UnixMicro())
+	}
+
+	noTempFiles := func(t *testing.T, dir string) {
+		t.Helper()
+		var left []string
+		filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+			if err == nil && !info.IsDir() {
+				left = append(left, path)
+			}
+			return nil
+		})
+		assert.Empty(t, left, "files left in the import temp folder")
+	}
+
+	legs := []struct {
+		name  string
+		props []string
+		part  string // the debug line of a part
+	}{
+		{"arrow_file", nil, "duckdb arrow file"},
+		{"arrow_http", []string{"copy_method=arrow_http", "http_spool=file"}, "duckdb http batch"},
+	}
+	for _, leg := range legs {
+		t.Run(leg.name, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("SLING_TEMP_DIR", tempDir)
+			conn := newConn(t, leg.props...)
+			df := duckLaneDataflow(t, rows)
+
+			count, err := conn.BulkImportFlow("tmp_lane", df)
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, count)
+			assert.EqualValues(t, rows, df.Count())
+
+			data, err := conn.Query(`select count(*) as cnt, count("C_EXTRA") as extra from tmp_lane`)
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, cast.ToInt(data.Rows[0][0]))
+			assert.EqualValues(t, 0, cast.ToInt(data.Rows[0][1]), "a column that is not in the stream stays null")
+
+			for _, col := range duckLaneColumns {
+				check := expected[col.Name]
+				upper := strings.ToUpper(col.Name)
+				data, err := conn.Query(g.F(`select count(*) - count("%s") as nulls, %s as agg from tmp_lane`, upper, check.agg))
+				require.NoError(t, err, col.Name)
+				assert.EqualValues(t, check.nulls, cast.ToInt(data.Rows[0][0]), "nulls of %s", col.Name)
+				switch want := check.want.(type) {
+				case float64:
+					assert.InDelta(t, want, cast.ToFloat64(data.Rows[0][1]), want*1e-12, col.Name)
+				case int64:
+					assert.EqualValues(t, want, cast.ToInt64(data.Rows[0][1]), col.Name)
+				default:
+					assert.Equal(t, want, cast.ToString(data.Rows[0][1]), col.Name)
+				}
+			}
+			noTempFiles(t, tempDir)
+		})
+	}
+
+	t.Run("csv transport", func(t *testing.T) {
+		conn := newConn(t, "copy_format=csv")
+		_, err := conn.BulkImportFlow("tmp_lane", duckLaneDataflow(t, 3000))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "the arrow lane needs copy_method arrow_file or arrow_http (got copy_format csv)")
+	})
+}
+
+// An Arrow import gets a default bound of bytes for each INSERT (SLING-780).
+func TestDuckDbConnImportMaxBytes(t *testing.T) {
+	t.Run("config", func(t *testing.T) {
+		cases := []struct {
+			props    []string
+			format   dbio.FileType
+			maxBytes int64
+			maxRows  int64
+		}{
+			{format: dbio.FileTypeArrow, maxBytes: iop.DuckDbArrowImportMaxBytes, maxRows: 250000},
+			{format: dbio.FileTypeCsv, maxRows: 250000},
+			{props: []string{"file_max_rows=0", "file_max_bytes=0"}, format: dbio.FileTypeArrow},
+			{props: []string{"file_max_rows=0", "file_max_bytes=1000"}, format: dbio.FileTypeArrow, maxBytes: 1000},
+			{props: []string{"file_max_rows=0", "file_max_bytes=1000"}, format: dbio.FileTypeCsv, maxBytes: 1000},
+			{props: []string{"file_max_rows=0"}, format: dbio.FileTypeArrow, maxBytes: iop.DuckDbArrowImportMaxBytes},
+			{props: []string{"file_max_rows=5"}, format: dbio.FileTypeArrow, maxBytes: iop.DuckDbArrowImportMaxBytes, maxRows: 5},
+		}
+		for _, c := range cases {
+			conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "x.duckdb"), c.props...)
+			require.NoError(t, err)
+			sc := conn.(*DuckDbConn).importConfig(c.format)
+			assert.Equal(t, c.format, sc.Format, c.props)
+			assert.Equal(t, c.maxBytes, sc.FileMaxBytes, c.props)
+			assert.Equal(t, c.maxRows, sc.FileMaxRows, c.props)
+		}
+	})
+
+	t.Run("import", func(t *testing.T) {
+		defer func(v int64) { iop.DuckDbArrowImportMaxBytes = v }(iop.DuckDbArrowImportMaxBytes)
+		iop.DuckDbArrowImportMaxBytes = 1 << 20
+
+		conn, err := NewConn("duckdb://" + filepath.Join(t.TempDir(), "x.duckdb"))
+		require.NoError(t, err)
+		require.NoError(t, conn.Connect())
+		defer conn.Close()
+		_, err = conn.Exec("create table main.t (id bigint, name varchar)")
+		require.NoError(t, err)
+
+		const rows = 200000
+		columns := iop.NewColumnsFromFields("id", "name")
+		columns[0].Type = iop.BigIntType
+		columns[1].Type = iop.StringType
+		data := iop.NewDataset(columns)
+		for i := 0; i < rows; i++ {
+			data.Rows = append(data.Rows, []any{int64(i), "name-" + cast.ToString(i)})
+		}
+		df, err := iop.MakeDataFlow(data.Stream())
+		require.NoError(t, err)
+
+		count, err := conn.BulkImportFlow("main.t", df)
+		require.NoError(t, err)
+		assert.EqualValues(t, rows, count)
+
+		res, err := conn.Query("select count(*) as cnt, count(distinct id) as ids from main.t")
+		require.NoError(t, err)
+		require.Len(t, res.Rows, 1)
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+	})
+}
+
+// TestDuckDbConnImportMethod loads with each Arrow copy_method, and checks that
+// no temp file stays after a load or a failed INSERT (SLING-778).
+func TestDuckDbConnImportMethod(t *testing.T) {
+	defer func(v int64) { iop.DuckDbArrowImportMaxBytes = v }(iop.DuckDbArrowImportMaxBytes)
+	iop.DuckDbArrowImportMaxBytes = 1 << 20
+
+	const rows = 200000
+	makeDf := func(t *testing.T) *iop.Dataflow {
+		columns := iop.NewColumnsFromFields("id", "name")
+		columns[0].Type = iop.BigIntType
+		columns[1].Type = iop.StringType
+		data := iop.NewDataset(columns)
+		for i := 0; i < rows; i++ {
+			name := any("name-" + cast.ToString(i))
+			if i == rows-1 {
+				name = nil // fails a not null column in the last part
+			}
+			data.Rows = append(data.Rows, []any{int64(i), name})
+		}
+		df, err := iop.MakeDataFlow(data.Stream())
+		require.NoError(t, err)
+		return df
+	}
+
+	for _, method := range []string{"", iop.DuckDbCopyArrowFile, iop.DuckDbCopyArrowHttp} {
+		t.Run("method="+method, func(t *testing.T) {
+			tempDir := t.TempDir()
+			t.Setenv("SLING_TEMP_DIR", tempDir)
+			conn, err := NewConn("duckdb://"+filepath.Join(t.TempDir(), "x.duckdb"), "copy_method="+method)
+			require.NoError(t, err)
+			require.NoError(t, conn.Connect())
+			defer conn.Close()
+			_, err = conn.Exec("create table main.t (id bigint, name varchar); create table main.t_nn (id bigint, name varchar not null)")
+			require.NoError(t, err)
+
+			tempFiles := func() []string {
+				files, err := filepath.Glob(filepath.Join(tempDir, "duckdb-*"))
+				require.NoError(t, err)
+				return files
+			}
+
+			count, err := conn.BulkImportFlow("main.t", makeDf(t))
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, count)
+			res, err := conn.Query("select count(*) as cnt, count(distinct id) as ids from main.t")
+			require.NoError(t, err)
+			assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+			assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+			assert.Empty(t, tempFiles(), "after a load")
+
+			_, err = conn.BulkImportFlow("main.t_nn", makeDf(t))
+			require.Error(t, err)
+			assert.Contains(t, strings.ToLower(err.Error()), "not null")
+			assert.Empty(t, tempFiles(), "after a failed insert")
+		})
+	}
+}
+
+// duckTxCount gives the row count of a table, for the transaction tests.
+func duckTxCount(t *testing.T, conn Connection, table string) int64 {
+	t.Helper()
+	data, err := conn.Query("select count(*) as cnt from " + table)
+	require.NoError(t, err)
+	require.Len(t, data.Rows, 1)
+	return cast.ToInt64(data.Rows[0][0])
+}
+
+// TestDuckDbConnTransaction checks the sidecar transactions (SLING-779).
+// newDuckTxConn connects to a new DuckDB file, for the transaction tests.
+func newDuckTxConn(t *testing.T, props ...string) Connection {
+	path := filepath.Join(t.TempDir(), "x.duckdb")
+	conn, err := NewConn("duckdb://"+path, append([]string{"instance=" + path}, props...)...)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func TestDuckDbConnTransaction(t *testing.T) {
+	conn := newDuckTxConn(t)
+	ctx := context.Background()
+
+	_, err := conn.Exec("create table main.t (id int); insert into main.t values (1), (2)")
+	require.NoError(t, err)
+
+	// rollback keeps the old rows
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("insert into main.t values (3)")
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, duckTxCount(t, conn, "main.t"))
+	require.NoError(t, conn.Rollback())
+	assert.EqualValues(t, 2, duckTxCount(t, conn, "main.t"))
+
+	// drop, create and insert commit together
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("drop table main.t; create table main.t (id int, v varchar); insert into main.t values (7, 'a'), (8, 'b'), (9, 'c')")
+	require.NoError(t, err)
+	require.NoError(t, conn.Commit())
+	require.NoError(t, conn.Rollback(), "a rollback after the commit does nothing")
+	assert.EqualValues(t, 3, duckTxCount(t, conn, "main.t"))
+
+	// a statement after the commit runs in auto-commit mode
+	_, err = conn.Exec("insert into main.t values (10, 'd')")
+	require.NoError(t, err)
+	require.NoError(t, conn.Rollback())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+
+	// the process ends in the transaction: commit fails, nothing is kept
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("delete from main.t")
+	require.NoError(t, err)
+	require.NoError(t, conn.Close())
+	err = conn.Commit()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "process ended before the commit")
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+	require.NoError(t, conn.Rollback())
+
+	// a second connection object on the same session joins the transaction
+	// and does not end it
+	dc := conn.(*DuckDbConn)
+	require.NoError(t, dc.BeginContext(ctx))
+	otherConn, err := NewConn("duckdb://"+dc.GetProp("instance"), "instance="+dc.GetProp("instance"))
+	require.NoError(t, err)
+	other := otherConn.(*DuckDbConn)
+	other.duck = dc.duck // as USE_POOL does
+	require.NoError(t, other.BeginContext(ctx))
+	assert.Zero(t, other.txID)
+	_, err = conn.Exec("delete from main.t")
+	require.NoError(t, err)
+	require.NoError(t, other.Commit())
+	require.NoError(t, dc.Rollback())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+}
+
+// TestDuckDbConnTransactionAbortedRollback checks that a rollback clears an
+// aborted transaction, and that a commit of it fails (SLING-779).
+func TestDuckDbConnTransactionAbortedRollback(t *testing.T) {
+	conn := newDuckTxConn(t)
+	dc := conn.(*DuckDbConn)
+	ctx := context.Background()
+
+	_, err := conn.Exec("create table main.t (id int check (id < 5)); insert into main.t values (1)")
+	require.NoError(t, err)
+
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("insert into main.t values (2)")
+	require.NoError(t, err)
+	_, err = conn.Exec("insert into main.t values (9)")
+	require.Error(t, err)
+	_, err = conn.Query("select 1 as a")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Current transaction is aborted")
+
+	require.NoError(t, conn.Rollback())
+	assert.Zero(t, dc.txID)
+	data, err := conn.Query("select 1 as a")
+	require.NoError(t, err)
+	assert.EqualValues(t, 1, cast.ToInt64(data.Rows[0][0]))
+	assert.EqualValues(t, 1, duckTxCount(t, conn, "main.t"))
+
+	// DuckDB rolls back an aborted transaction on COMMIT without an error
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("insert into main.t values (3)")
+	require.NoError(t, err)
+	_, err = conn.Exec("insert into main.t values (9)")
+	require.Error(t, err)
+	err = conn.Commit()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Current transaction is aborted")
+	assert.Zero(t, dc.txID)
+	assert.EqualValues(t, 1, duckTxCount(t, conn, "main.t"))
+}
+
+// TestDuckDbConnTransactionImportFails loads a dataflow in parts. Without a
+// transaction a failure leaves the parts before it in the table. In a
+// transaction the rollback keeps the old rows only (SLING-779).
+func TestDuckDbConnTransactionImportFails(t *testing.T) {
+	defer func(v int64) { iop.DuckDbArrowImportMaxBytes = v }(iop.DuckDbArrowImportMaxBytes)
+	iop.DuckDbArrowImportMaxBytes = 256 << 10
+
+	const rows, failAt = 200000, 150000
+	makeDf := func(t *testing.T, sourceFails bool) *iop.Dataflow {
+		columns := iop.NewColumnsFromFields("id", "name")
+		columns[0].Type = iop.BigIntType
+		columns[1].Type = iop.StringType
+		i := 0
+		ds := iop.NewDatastreamIt(context.Background(), columns, func(it *iop.Iterator) bool {
+			if i == failAt && sourceFails {
+				it.Context.CaptureErr(g.Error("boom after %d rows", i))
+				return false
+			} else if i >= rows {
+				return false
+			}
+			i++
+			name := any("name-" + cast.ToString(i))
+			if i == failAt && !sourceFails {
+				name = nil // fails the not null column
+			}
+			it.Row = []any{int64(i), name}
+			return true
+		})
+		require.NoError(t, ds.Start())
+		df, err := iop.MakeDataFlow(ds)
+		require.NoError(t, err)
+		return df
+	}
+
+	for _, method := range []string{iop.DuckDbCopyArrowFile, iop.DuckDbCopyArrowHttp} {
+		for _, sourceFails := range []bool{true, false} {
+			name := g.F("method=%s/source_fails=%t", method, sourceFails)
+			t.Run(name, func(t *testing.T) {
+				conn := newDuckTxConn(t, "copy_method="+method)
+				ctx := context.Background()
+
+				_, err := conn.Exec("create table main.t (id bigint, name varchar not null); insert into main.t values (-1, 'old'), (-2, 'old')")
+				require.NoError(t, err)
+
+				// without a transaction, the parts before the failure stay
+				_, err = conn.BulkImportFlow("main.t", makeDf(t, sourceFails))
+				require.Error(t, err)
+				partial := duckTxCount(t, conn, "main.t") - 2
+				assert.Greater(t, partial, int64(0), "parts before the failure are loaded")
+				_, err = conn.Exec("delete from main.t where id > 0")
+				require.NoError(t, err)
+
+				require.NoError(t, conn.BeginContext(ctx))
+				_, err = conn.BulkImportFlow("main.t", makeDf(t, sourceFails))
+				require.Error(t, err)
+				require.NoError(t, conn.Rollback())
+
+				data, err := conn.Query("select count(*) as cnt, max(name) as v from main.t")
+				require.NoError(t, err)
+				assert.EqualValues(t, 2, cast.ToInt64(data.Rows[0][0]))
+				assert.Equal(t, "old", cast.ToString(data.Rows[0][1]))
+			})
+		}
+	}
+}
+
+// TestDuckLakeConnTransaction checks that a full-refresh shape (drop, create,
+// insert) in one transaction makes one DuckLake snapshot, and that a
+// rollback makes none (SLING-779).
+func TestDuckLakeConnTransaction(t *testing.T) {
+	dir := t.TempDir()
+	conn, err := NewConn("ducklake://",
+		"catalog_conn_string="+filepath.Join(dir, "meta.ducklake"),
+		"data_path="+filepath.Join(dir, "data")+"/",
+	)
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+	ctx := context.Background()
+
+	snapshots := func() int64 {
+		return duckTxCount(t, conn, "ducklake_snapshots('ducklake')")
+	}
+
+	_, err = conn.Exec("create table main.t (id int); insert into main.t values (1), (2)")
+	require.NoError(t, err)
+
+	before := snapshots()
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("drop table main.t")
+	require.NoError(t, err)
+	table, err := ParseTableName("main.t", conn.GetType())
+	require.NoError(t, err)
+	exists, err := conn.TableExists(table)
+	require.NoError(t, err)
+	assert.False(t, exists, "the columns query sees the drop of the transaction")
+	_, err = conn.Exec("create table main.t (id int, v varchar); insert into main.t values (7, 'a'), (8, 'b'), (9, 'c')")
+	require.NoError(t, err)
+	columns, err := conn.GetColumns("main.t")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"id", "v"}, columns.Names())
+	_, err = conn.Exec("insert into main.t values (10, 'd')")
+	require.NoError(t, err)
+	require.NoError(t, conn.Commit())
+	assert.EqualValues(t, before+1, snapshots())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
+
+	before = snapshots()
+	require.NoError(t, conn.BeginContext(ctx))
+	_, err = conn.Exec("drop table main.t; create table main.t (id int); insert into main.t values (1)")
+	require.NoError(t, err)
+	require.NoError(t, conn.Rollback())
+	assert.EqualValues(t, before, snapshots())
+	assert.EqualValues(t, 4, duckTxCount(t, conn, "main.t"))
 }
 
 func TestSQLServerOrderByOffset(t *testing.T) {
@@ -5146,4 +7288,603 @@ func TestODBCSQLServerTemplateOrderByOffset(t *testing.T) {
 	tpl, err := dbio.TypeDbSQLServer.Template()
 	require.NoError(t, err)
 	assert.Empty(t, tpl.Variable["skip_order_by_offset"])
+}
+
+func TestLakeMaintenanceValidate(t *testing.T) {
+	var nilOpts *LakeMaintenance
+	assert.NoError(t, nilOpts.Validate())
+	assert.False(t, nilOpts.Enabled())
+
+	assert.ErrorContains(t, (&LakeMaintenance{MinFiles: g.Ptr(0)}).Validate(), "min_files must be >= 1")
+	assert.ErrorContains(t, (&LakeMaintenance{ExpireSnapshots: g.Ptr("7x")}).Validate(), "could not parse expire_snapshots")
+	assert.ErrorContains(t, (&LakeMaintenance{ExpireSnapshots: g.Ptr("0s")}).Validate(), "expire_snapshots must be > 0")
+	assert.ErrorContains(t, (&LakeMaintenance{CleanupFiles: g.Ptr("1x")}).Validate(), "could not parse cleanup_files")
+	assert.NoError(t, (&LakeMaintenance{CleanupFiles: g.Ptr("0s")}).Validate())
+
+	assert.False(t, (&LakeMaintenance{Compact: g.Ptr(false)}).Enabled())
+	assert.True(t, (&LakeMaintenance{Compact: g.Ptr(true)}).Enabled())
+	assert.True(t, (&LakeMaintenance{CleanupFiles: g.Ptr("0s")}).Enabled())
+	assert.Equal(t, LakeMaintenanceMinFilesDefault, nilOpts.MinFilesOrDefault())
+	assert.Equal(t, 4, (&LakeMaintenance{MinFiles: g.Ptr(4)}).MinFilesOrDefault())
+}
+
+func TestLakeMaintenanceDurations(t *testing.T) {
+	m := &LakeMaintenance{ExpireSnapshots: g.Ptr("7d"), CleanupFiles: g.Ptr("0s")}
+	d, ok, err := m.ExpireAfter()
+	assert.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, 168*time.Hour, d)
+
+	d, ok, err = m.CleanupAfter()
+	assert.NoError(t, err)
+	assert.True(t, ok)
+	assert.Equal(t, time.Duration(0), d)
+
+	for in, want := range map[string]time.Duration{"36h": 36 * time.Hour, "90m": 90 * time.Minute, "2w": 336 * time.Hour} {
+		d, ok, err = (&LakeMaintenance{ExpireSnapshots: g.Ptr(in)}).ExpireAfter()
+		assert.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, want, d, in)
+	}
+
+	_, ok, err = (&LakeMaintenance{}).ExpireAfter()
+	assert.NoError(t, err)
+	assert.False(t, ok)
+}
+
+func TestDuckLakeConnMaintenanceSQL(t *testing.T) {
+	conn := &DuckLakeConn{}
+	conn.Database = "ducklake"
+	table := Table{Schema: "main", Name: "orders"}
+
+	names := func(opts LakeMaintenance) (names []string, sqls []string) {
+		steps, err := conn.maintenanceSQL(table, opts)
+		require.NoError(t, err)
+		for _, step := range steps {
+			names = append(names, step.Name)
+			sqls = append(sqls, step.SQL)
+		}
+		return
+	}
+
+	compact := LakeMaintenance{Compact: g.Ptr(true)}
+	got, sqls := names(compact)
+	assert.Equal(t, []string{"flush_inlined_data", "rewrite_data_files", "merge_adjacent_files"}, got)
+	assert.Contains(t, sqls[1], "delete_threshold => 0.0")
+
+	all := LakeMaintenance{Compact: g.Ptr(true), ExpireSnapshots: g.Ptr("7d"), CleanupFiles: g.Ptr("1h")}
+	got, sqls = names(all)
+	assert.Equal(t, []string{"flush_inlined_data", "rewrite_data_files", "merge_adjacent_files", "expire_snapshots", "cleanup_old_files"}, got)
+	assert.Contains(t, sqls[3], "to_seconds(604800)")
+	assert.Contains(t, sqls[4], "to_seconds(3600)")
+
+	all.CleanupFiles = g.Ptr("0s")
+	_, sqls = names(all)
+	assert.Contains(t, sqls[4], "cleanup_all => true")
+
+	for _, sql := range sqls {
+		assert.True(t, strings.HasPrefix(sql, "select * from ducklake_"), sql)
+		assert.Contains(t, sql, "'ducklake'")
+		assert.NotContains(t, sql, "{")
+	}
+	assert.Contains(t, sqls[0], "schema_name => 'main'")
+	assert.Contains(t, sqls[1], "schema => 'main'")
+
+	// expire and cleanup only: no compaction steps
+	got, _ = names(LakeMaintenance{ExpireSnapshots: g.Ptr("1d")})
+	assert.Equal(t, []string{"expire_snapshots"}, got)
+
+	count := conn.lakeSQL("lake_file_count", table, 0)
+	assert.Contains(t, count, "ducklake_list_files('ducklake', 'orders', schema => 'main')")
+
+	// inlined batches count as small units
+	tables := conn.lakeSQL("lake_inlined_tables", table, 0)
+	assert.Contains(t, tables, "__ducklake_metadata_ducklake.ducklake_inlined_data_tables")
+	assert.Contains(t, tables, "s.schema_name = 'main' and ti.table_name = 'orders'")
+	assert.NotContains(t, tables, "{")
+
+	commits := conn.lakeSQL("lake_inlined_commits", table, 0, "inlined_table", "ducklake_inlined_data_3_1", "col_prefix", "")
+	assert.Contains(t, commits, `__ducklake_metadata_ducklake."ducklake_inlined_data_3_1"`)
+	assert.Contains(t, commits, "count(distinct begin_snapshot)")
+	assert.NotContains(t, commits, "{")
+
+	commits = conn.lakeSQL("lake_inlined_commits", table, 0, "inlined_table", "ducklake_inlined_data_3_1", "col_prefix", "_ducklake_")
+	assert.Contains(t, commits, "count(distinct _ducklake_begin_snapshot)")
+	assert.Contains(t, commits, "where _ducklake_end_snapshot is null")
+}
+
+func TestIcebergMaintenanceFileCount(t *testing.T) {
+	assert.Equal(t, 0, icebergFileCount(nil))
+	assert.Equal(t, 0, icebergFileCount(&icetable.Snapshot{}))
+
+	snap := &icetable.Snapshot{Summary: &icetable.Summary{
+		Operation:  icetable.OpAppend,
+		Properties: iceberg.Properties{"total-data-files": "7", "total-delete-files": "3"},
+	}}
+	assert.Equal(t, 10, icebergFileCount(snap))
+
+	snap.Summary.Properties = iceberg.Properties{"total-data-files": "2"}
+	assert.Equal(t, 2, icebergFileCount(snap))
+}
+
+func TestIcebergMaintenanceSkipsS3Tables(t *testing.T) {
+	conn := &IcebergConn{CatalogType: dbio.IcebergCatalogTypeREST}
+	conn.Warehouse = "arn:aws:s3tables:us-east-1:123456789012:bucket/lake"
+
+	// no catalog is set: any catalog call would panic
+	res, err := conn.MaintainLake(context.Background(), Table{Schema: "main", Name: "orders"}, LakeMaintenance{Compact: g.Ptr(true)})
+	require.NoError(t, err)
+	assert.Equal(t, "S3 Tables manages compaction and snapshot expiry", res.Skipped)
+
+	count, err := conn.LakeFileCount(Table{Schema: "main", Name: "orders"})
+	require.NoError(t, err)
+	assert.Equal(t, 0, count)
+}
+
+func TestIcebergMaintenanceExpiryKeepsRefs(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	meta, err := icetable.NewMetadata(schema, iceberg.UnpartitionedSpec, icetable.UnsortedSortOrder,
+		"file:///tmp/sling-maintenance-test", iceberg.Properties{icetable.PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	// five snapshots from 50s to 10s old. The builder refuses older ones.
+	builder, err := icetable.MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+	now := time.Now().UnixMilli()
+	var parent *int64
+	for i := int64(1); i <= 5; i++ {
+		snap := &icetable.Snapshot{
+			SnapshotID:       i,
+			ParentSnapshotID: parent,
+			SequenceNumber:   i,
+			TimestampMs:      now - (6-i)*10_000,
+			ManifestList:     g.F("file:///tmp/sling-maintenance-test/snap-%d.avro", i),
+			Summary:          &icetable.Summary{Operation: icetable.OpAppend},
+		}
+		require.NoError(t, builder.AddSnapshot(snap))
+		parent = g.Ptr(i)
+	}
+	require.NoError(t, builder.SetSnapshotRef(icetable.MainBranch, 5, icetable.BranchRef))
+	require.NoError(t, builder.SetSnapshotRef("audit", 1, icetable.TagRef))
+	require.NoError(t, builder.SetSnapshotRef("dev", 2, icetable.BranchRef))
+	meta, err = builder.Build()
+	require.NoError(t, err)
+
+	fsF := func(ctx context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	tbl := icetable.New(icetable.Identifier{"main", "orders"}, meta, "file:///tmp/sling-maintenance-test/metadata/v1.json", fsF, nil)
+
+	tx, err := icebergExpiryTx(tbl, nil, 15*time.Second, false)
+	require.NoError(t, err)
+	staged, err := tx.StagedTable()
+	require.NoError(t, err)
+
+	// the old tag and branch stay, the old snapshots of main go
+	refs := map[string]int64{}
+	for name, ref := range staged.Metadata().Refs() {
+		refs[name] = ref.SnapshotID
+	}
+	assert.Equal(t, map[string]int64{icetable.MainBranch: 5, "audit": 1, "dev": 2}, refs)
+
+	var kept []int64
+	for _, snap := range staged.Metadata().Snapshots() {
+		kept = append(kept, snap.SnapshotID)
+	}
+	assert.ElementsMatch(t, []int64{1, 2, 5}, kept)
+
+	// the age is set on the copy only: the original table keeps its properties
+	assert.Empty(t, tbl.Properties()[icetable.MaxSnapshotAgeMsKey])
+}
+
+// icebergStubCatalog serves one loaded table; the other methods are not used.
+type icebergStubCatalog struct {
+	icecatalog.Catalog
+	tbl *icetable.Table
+}
+
+func (c *icebergStubCatalog) LoadTable(context.Context, icetable.Identifier) (*icetable.Table, error) {
+	return c.tbl, nil
+}
+
+func TestIcebergEmptyTableNoSnapshot(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64})
+	meta, err := icetable.NewMetadata(schema, iceberg.UnpartitionedSpec, icetable.UnsortedSortOrder,
+		"file:///tmp/sling-empty-test", iceberg.Properties{icetable.PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	fsF := func(ctx context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	tbl := icetable.New(icetable.Identifier{"main", "orders"}, meta, "file:///tmp/sling-empty-test/metadata/v1.json", fsF, nil)
+	require.Nil(t, tbl.CurrentSnapshot())
+
+	conn := newTestIcebergConn(t)
+	conn.Catalog = &icebergStubCatalog{tbl: tbl}
+	conn.SetProp("connected", "true")
+	table := Table{Schema: "main", Name: "orders"}
+
+	files, err := conn.GetDataFiles(table)
+	require.NoError(t, err)
+	assert.Empty(t, files)
+
+	count, err := conn.GetCount(table.FullName())
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), count)
+
+	value, _, err := conn.GetMaxValue(table, "id")
+	require.NoError(t, err)
+	assert.Nil(t, value)
+}
+
+// fakeGlueServer answers the AWS Glue JSON 1.1 API from memory.
+type fakeGlueServer struct {
+	mu      sync.Mutex
+	dbs     map[string]map[string]any
+	tables  map[string]map[string]any // "db.name" -> table input
+	version int
+}
+
+func (f *fakeGlueServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	op := strings.TrimPrefix(r.Header.Get("X-Amz-Target"), "AWSGlue.")
+	body, _ := io.ReadAll(r.Body)
+	in := map[string]any{}
+	_ = json.Unmarshal(body, &in)
+
+	w.Header().Set("Content-Type", "application/x-amz-json-1.1")
+	reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	fail := func(errType string) {
+		w.Header().Set("X-Amzn-ErrorType", errType)
+		w.WriteHeader(http.StatusBadRequest)
+		reply(map[string]any{"__type": errType, "Message": errType})
+	}
+	key := func(db, name any) string { return cast.ToString(db) + "." + cast.ToString(name) }
+
+	switch op {
+	case "GetDatabase":
+		db, ok := f.dbs[cast.ToString(in["Name"])]
+		if !ok {
+			fail("EntityNotFoundException")
+			return
+		}
+		reply(map[string]any{"Database": db})
+	case "CreateDatabase":
+		input, _ := in["DatabaseInput"].(map[string]any)
+		f.dbs[cast.ToString(input["Name"])] = input
+		reply(map[string]any{})
+	case "CreateTable", "UpdateTable":
+		input, _ := in["TableInput"].(map[string]any)
+		f.version++
+		input["DatabaseName"] = in["DatabaseName"]
+		input["VersionId"] = strconv.Itoa(f.version)
+		input["CreateTime"] = float64(time.Now().Unix())
+		f.tables[key(in["DatabaseName"], input["Name"])] = input
+		reply(map[string]any{})
+	case "GetTable":
+		tbl, ok := f.tables[key(in["DatabaseName"], in["Name"])]
+		if !ok {
+			fail("EntityNotFoundException")
+			return
+		}
+		reply(map[string]any{"Table": tbl})
+	case "GetTables":
+		list := []any{}
+		for k, tbl := range f.tables {
+			if strings.HasPrefix(k, cast.ToString(in["DatabaseName"])+".") {
+				list = append(list, tbl)
+			}
+		}
+		reply(map[string]any{"TableList": list})
+	case "DeleteTable":
+		delete(f.tables, key(in["DatabaseName"], in["Name"]))
+		reply(map[string]any{})
+	default:
+		fail("InvalidInputException")
+	}
+}
+
+func (f *fakeGlueServer) setTableParam(db, name, key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	params, _ := f.tables[db+"."+name]["Parameters"].(map[string]any)
+	params[key] = value
+}
+
+func (f *fakeGlueServer) tableParam(db, name, key string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	params, _ := f.tables[db+"."+name]["Parameters"].(map[string]any)
+	return cast.ToString(params[key])
+}
+
+// newFakeGlueIcebergConn connects an Iceberg Glue connection to a fake Glue server.
+func newFakeGlueIcebergConn(t *testing.T) (*IcebergConn, *fakeGlueServer) {
+	t.Helper()
+	fake := &fakeGlueServer{dbs: map[string]map[string]any{}, tables: map[string]map[string]any{}}
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	t.Setenv("AWS_ENDPOINT_URL_GLUE", srv.URL)
+
+	c, err := NewConn("iceberg://",
+		"catalog_type=glue",
+		"glue_warehouse=file://"+t.TempDir(),
+		"s3_region=us-east-1",
+		"s3_access_key_id=key",
+		"s3_secret_access_key=secret",
+	)
+	require.NoError(t, err)
+	require.NoError(t, c.Connect())
+	t.Cleanup(func() { c.Close() })
+	return c.(*IcebergConn), fake
+}
+
+func icebergGlueTestColumns() iop.Columns {
+	cols := iop.NewColumnsFromFields("id", "name", "amount")
+	cols[0].Type = iop.BigIntType
+	cols[0].SetMetadata(iop.ColMetaIsPrimaryKey.String(), "true")
+	cols[1].Type = iop.StringType
+	cols[2].Type = iop.DecimalType
+	cols[2].DbPrecision, cols[2].DbScale = 24, 6
+	return cols
+}
+
+func icebergGlueTestStream(cols iop.Columns, rows ...[]any) *iop.Datastream {
+	data := iop.NewDataset(cols)
+	data.Rows = rows
+	return data.Stream()
+}
+
+func icebergReadAll(t *testing.T, conn *IcebergConn, schema, name string) iop.Dataset {
+	t.Helper()
+	ds, err := conn.StreamRowsContext(context.Background(), "select * from "+schema+"."+name,
+		map[string]any{"table_schema": schema, "table_name": name})
+	require.NoError(t, err)
+	data, err := ds.Collect(0)
+	require.NoError(t, err)
+	return data
+}
+
+func TestIcebergGlueLowercaseTableType(t *testing.T) {
+	conn, fake := newFakeGlueIcebergConn(t)
+	cols := icebergGlueTestColumns()
+
+	require.NoError(t, conn.CreateTable("db.t", cols, ""))
+	_, err := conn.BulkImportStream("db.t", icebergGlueTestStream(cols,
+		[]any{int64(1), "a", "1.5"}, []any{int64(2), "b", "2.5"}, []any{int64(3), "c", "3.5"}))
+	require.NoError(t, err)
+	assert.Equal(t, "ICEBERG", fake.tableParam("db", "t", "table_type"))
+
+	// DuckDB writes the marker in lowercase
+	fake.setTableParam("db", "t", "table_type", "iceberg")
+
+	exists, err := conn.TableExists(Table{Schema: "db", Name: "t"})
+	require.NoError(t, err)
+	assert.True(t, exists)
+
+	got, err := conn.GetColumns("db.t")
+	require.NoError(t, err)
+	assert.Len(t, got, 3)
+
+	_, err = conn.MergeStream("db.t", icebergGlueTestStream(cols,
+		[]any{int64(2), "b2", "20.5"}, []any{int64(4), "d", "4.5"}),
+		IcebergMergeOptions{PKFields: []string{"id"}})
+	require.NoError(t, err)
+	assert.Equal(t, "ICEBERG", fake.tableParam("db", "t", "table_type"))
+
+	data := icebergReadAll(t, conn, "db", "t")
+	names := map[int64]string{}
+	for _, row := range data.Rows {
+		names[cast.ToInt64(row[0])] = cast.ToString(row[1])
+	}
+	assert.Equal(t, map[int64]string{1: "a", 2: "b2", 3: "c", 4: "d"}, names)
+}
+
+func TestIcebergBulkImportDecimalWider(t *testing.T) {
+	conn, _ := newFakeGlueIcebergConn(t)
+
+	// the table column is wider (24,6) than the stream column (4,2)
+	cols := iop.NewColumnsFromFields("id", "amount")
+	cols[0].Type = iop.BigIntType
+	cols[1].Type = iop.DecimalType
+	cols[1].DbPrecision, cols[1].DbScale = 24, 6
+	require.NoError(t, conn.CreateTable("db.d", cols, ""))
+
+	streamCols := iop.NewColumnsFromFields("id", "amount")
+	streamCols[0].Type = iop.BigIntType
+	streamCols[1].Type = iop.DecimalType
+	streamCols[1].DbPrecision, streamCols[1].DbScale = 4, 2
+	_, err := conn.BulkImportStream("db.d", icebergGlueTestStream(streamCols,
+		[]any{int64(1), "3.5"}, []any{int64(2), "20.25"}))
+	require.NoError(t, err)
+
+	data := icebergReadAll(t, conn, "db", "d")
+	require.Len(t, data.Rows, 2)
+}
+
+func TestIcebergArrowWriteSchemaUsesTableTypes(t *testing.T) {
+	conn := newTestIcebergConn(t)
+
+	cols := iop.NewColumnsFromFields("amount", "id", "extra")
+	cols[0].Type = iop.DecimalType
+	cols[0].DbPrecision, cols[0].DbScale = 3, 1
+	cols[1].Type = iop.BigIntType
+	cols[1].SetMetadata(iop.ColMetaIsPrimaryKey.String(), "true")
+	cols[2].Type = iop.StringType
+
+	iceSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "amount", Type: iceberg.DecimalTypeOf(24, 6)},
+	)
+
+	sc, err := conn.arrowWriteSchema(cols, iceSchema)
+	require.NoError(t, err)
+	require.Equal(t, 3, sc.NumFields())
+
+	fieldID := func(f arrow.Field) string {
+		v, _ := f.Metadata.GetValue(icetable.ArrowParquetFieldIDKey)
+		return v
+	}
+	assert.Equal(t, "amount", sc.Field(0).Name)
+	assert.True(t, arrow.TypeEqual(&arrow.Decimal128Type{Precision: 24, Scale: 6}, sc.Field(0).Type))
+	assert.Equal(t, "2", fieldID(sc.Field(0)))
+
+	assert.Equal(t, "id", sc.Field(1).Name)
+	assert.Equal(t, arrow.INT64, sc.Field(1).Type.ID())
+	assert.False(t, sc.Field(1).Nullable)
+	assert.Equal(t, "1", fieldID(sc.Field(1)))
+
+	assert.Equal(t, "extra", sc.Field(2).Name)
+	assert.Equal(t, conn.icebergArrowSchema(cols).Field(2).Type, sc.Field(2).Type)
+	assert.Empty(t, fieldID(sc.Field(2)))
+
+	// no table schema: the stream schema
+	sc, err = conn.arrowWriteSchema(cols, nil)
+	require.NoError(t, err)
+	assert.True(t, sc.Equal(conn.icebergArrowSchema(cols)))
+}
+
+func TestIcebergMissingColumns(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+	)
+
+	cols := iop.NewColumnsFromFields("id", "NAME", "notes", "_sling_synced_at")
+	assert.Equal(t, []string{"notes", "_sling_synced_at"}, icebergMissingColumns(schema, cols).Names())
+	assert.Empty(t, icebergMissingColumns(schema, cols[:2]))
+	assert.Nil(t, icebergMissingColumns(nil, cols))
+}
+
+func TestIcebergColumnsInSchemaDropped(t *testing.T) {
+	conn := newTestIcebergConn(t)
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+	)
+
+	kept, dropped := conn.columnsInSchema(iop.NewColumnsFromFields("id", "name", "notes"), schema)
+	assert.Equal(t, []string{"id", "name"}, kept.Names())
+	assert.Equal(t, []string{"notes"}, dropped)
+
+	// no matching column: keep all, as before
+	kept, dropped = conn.columnsInSchema(iop.NewColumnsFromFields("a", "b"), schema)
+	assert.Equal(t, []string{"a", "b"}, kept.Names())
+	assert.Nil(t, dropped)
+
+	kept, dropped = conn.columnsInSchema(iop.NewColumnsFromFields("a"), nil)
+	assert.Equal(t, []string{"a"}, kept.Names())
+	assert.Nil(t, dropped)
+}
+
+func TestIcebergAddMissingColumns(t *testing.T) {
+	conn, _ := newFakeGlueIcebergConn(t)
+	conn.SetProp("connected", "true")
+	tbl := Table{Schema: "db", Name: "addcol"}
+
+	cols := icebergGlueTestColumns()[:2]
+	require.NoError(t, conn.CreateTable(tbl.FullName(), cols, ""))
+
+	newCols := append(iop.Columns{}, cols...)
+	newCols = append(newCols, iop.Column{Name: "notes", Type: iop.StringType})
+	newCols = append(newCols, iop.Column{Name: "priority", Type: iop.IntegerType, Constraint: &iop.ColumnConstraint{Expression: "not null"}})
+
+	ok, err := conn.AddMissingColumns(tbl, newCols)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	loaded, err := conn.Catalog.LoadTable(context.Background(), icetable.Identifier{"db", "addcol"})
+	require.NoError(t, err)
+	schema := loaded.Schema()
+	require.Equal(t, 4, len(schema.Fields()))
+
+	notes, found := schema.FindFieldByName("notes")
+	require.True(t, found)
+	assert.Equal(t, iceberg.PrimitiveTypes.String, notes.Type)
+	assert.False(t, notes.Required)
+
+	priority, found := schema.FindFieldByName("priority")
+	require.True(t, found)
+	assert.Equal(t, iceberg.PrimitiveTypes.Int32, priority.Type)
+	assert.False(t, priority.Required)
+	assert.Greater(t, priority.ID, notes.ID)
+
+	idField, _ := schema.FindFieldByName("id")
+	assert.Equal(t, []int{idField.ID}, schema.IdentifierFieldIDs)
+
+	// a second call changes nothing
+	schemaID := schema.ID
+	ok, err = conn.AddMissingColumns(tbl, newCols)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	loaded, err = conn.Catalog.LoadTable(context.Background(), icetable.Identifier{"db", "addcol"})
+	require.NoError(t, err)
+	assert.Equal(t, schemaID, loaded.Schema().ID)
+}
+
+func TestIcebergMergeWritesNewColumn(t *testing.T) {
+	conn, _ := newFakeGlueIcebergConn(t)
+	conn.SetProp("connected", "true")
+	tbl := Table{Schema: "db", Name: "newcol"}
+	opts := IcebergMergeOptions{PKFields: []string{"id"}}
+
+	cols := icebergGlueTestColumns()[:2]
+	require.NoError(t, conn.CreateTable(tbl.FullName(), cols, ""))
+	_, err := conn.MergeStream(tbl.FullName(), icebergGlueTestStream(cols,
+		[]any{int64(1), "a"}, []any{int64(2), "b"}), opts)
+	require.NoError(t, err)
+
+	newCols := append(iop.Columns{}, cols...)
+	newCols = append(newCols, iop.Column{Name: "notes", Type: iop.StringType})
+	ok, err := conn.AddMissingColumns(tbl, newCols)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	_, err = conn.MergeStream(tbl.FullName(), icebergGlueTestStream(newCols,
+		[]any{int64(2), "b", "note-2"}, []any{int64(3), "c", "note-3"}), opts)
+	require.NoError(t, err)
+
+	data := icebergReadAll(t, conn, "db", "newcol")
+	require.Equal(t, []string{"id", "name", "notes"}, data.Columns.Names())
+	notes := map[int64]any{}
+	for _, row := range data.Rows {
+		notes[cast.ToInt64(row[0])] = row[2]
+	}
+	require.Len(t, notes, 3)
+	assert.Nil(t, notes[1])
+	assert.Equal(t, "note-2", notes[2])
+	assert.Equal(t, "note-3", notes[3])
+}
+
+func TestIcebergReadManifestListWithoutFormatVersion(t *testing.T) {
+	snapID := int64(100)
+	dataMf := iceberg.NewManifestFile(2, "s3://b/data.avro", 1000, 0, snapID).
+		SequenceNum(1, 1).Content(iceberg.ManifestContentData).AddedFiles(1).AddedRows(3).Build()
+	delMf := iceberg.NewManifestFile(2, "s3://b/delete.avro", 500, 0, snapID).
+		SequenceNum(2, 2).Content(iceberg.ManifestContentDeletes).AddedFiles(1).AddedRows(1).Build()
+
+	var v2 bytes.Buffer
+	seq := int64(2)
+	require.NoError(t, iceberg.WriteManifestList(2, &v2, snapID, nil, &seq, 0, []iceberg.ManifestFile{dataMf, delMf}))
+
+	// copy the file without the format-version key: the DuckDB form
+	rd, err := goavro.NewOCFReader(bytes.NewReader(v2.Bytes()))
+	require.NoError(t, err)
+	var records []any
+	for rd.Scan() {
+		rec, err := rd.Read()
+		require.NoError(t, err)
+		records = append(records, rec)
+	}
+	require.NoError(t, rd.Err())
+
+	var duck bytes.Buffer
+	wr, err := goavro.NewOCFWriter(goavro.OCFConfig{W: &duck, Schema: rd.Codec().Schema()})
+	require.NoError(t, err)
+	require.NoError(t, wr.Append(records))
+
+	got, err := iceberg.ReadManifestList(bytes.NewReader(duck.Bytes()))
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	assert.Equal(t, iceberg.ManifestContentData, got[0].ManifestContent())
+	assert.Equal(t, iceberg.ManifestContentDeletes, got[1].ManifestContent())
+	assert.Equal(t, int64(2), got[1].SequenceNum())
 }

@@ -75,15 +75,15 @@ core:
     ALTER TABLE {tgt_table} UPDATE _sling_synced_at = now64(6), _sling_synced_op = 'D'
     WHERE COALESCE(_sling_synced_op, '') != 'D'
     AND ({tgt_pk_fields}) IN (
-      SELECT {src_pk_fields_casted} FROM (
-        SELECT *, row_number() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
-        FROM {src_table}
-      ) WHERE _rn = 1 AND _sling_synced_op = 'D'
+      SELECT {src_pk_fields_casted} FROM {src_table}
+      GROUP BY {pk_fields}
+      HAVING argMax(_sling_synced_op, _sling_cdc_seq) = 'D'
     ) SETTINGS mutations_sync = 1;
     ALTER TABLE {tgt_table} DELETE
     WHERE ({tgt_pk_fields}) IN (
       SELECT {src_pk_fields_casted} FROM {src_table}
-      WHERE _sling_synced_op != 'D'
+      GROUP BY {pk_fields}
+      HAVING argMax(_sling_synced_op, _sling_cdc_seq) != 'D'
     ) SETTINGS mutations_sync = 1;
     INSERT INTO {tgt_table} ({insert_fields})
     SELECT {src_fields} FROM (

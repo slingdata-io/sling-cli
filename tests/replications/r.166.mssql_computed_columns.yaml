@@ -1,0 +1,118 @@
+# SQL Server computed column in the target table (SLING-770)
+# Streams 1 and 2 stop with a clear error before any data loads.
+# Streams 3 and 4 exclude the column, and SQL Server computes the value.
+
+source: mssql
+target: mssql
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        drop table if exists dbo.cc_src;
+        drop table if exists dbo.cc_src2;
+        drop table if exists dbo.cc_tgt1;
+        drop table if exists dbo.cc_tgt2;
+        drop table if exists dbo.cc_tgt3;
+        drop table if exists dbo.cc_tgt4;
+
+    - type: query
+      connection: '{source.name}'
+      query: |
+        create table dbo.cc_src (id int primary key, name varchar(50), dtx_id int, NameAndDtxID as (name + '-' + cast(dtx_id as varchar(10))), amount decimal(10,2));
+        create table dbo.cc_src2 (id int primary key, name varchar(50), dtx_id int, NameAndDtxID as (name + '-' + cast(dtx_id as varchar(10))), amount decimal(10,2));
+        create table dbo.cc_tgt1 (id int primary key, name varchar(50), dtx_id int, NameAndDtxID as (name + '-' + cast(dtx_id as varchar(10))), amount decimal(10,2));
+        create table dbo.cc_tgt2 (id int primary key, name varchar(50), dtx_id int, NameAndDtxID as (name + '-' + cast(dtx_id as varchar(10))), amount decimal(10,2));
+        create table dbo.cc_tgt3 (id int primary key, name varchar(50), dtx_id int, NameAndDtxID as (name + '-' + cast(dtx_id as varchar(10))), amount decimal(10,2));
+        create table dbo.cc_tgt4 (id int primary key, name varchar(50), dtx_id int, NameAndDtxID as (name + '-' + cast(dtx_id as varchar(10))), amount decimal(10,2));
+        insert into dbo.cc_src (id, name, dtx_id, amount) values (1, 'a', 10, 1.50), (2, 'b', 20, 2.50);
+        insert into dbo.cc_src2 (id, name, dtx_id, amount) values (1, 'a', 10, 1.50), (2, 'b', 20, 2.50);
+        insert into dbo.cc_tgt1 (id, name, dtx_id, amount) values (9, 'seed', 90, 9.00);
+        insert into dbo.cc_tgt2 (id, name, dtx_id, amount) values (9, 'seed', 90, 9.00);
+        insert into dbo.cc_tgt4 (id, name, dtx_id, amount) values (1, 'old', 99, 9.00);
+
+  end:
+    - type: query
+      connection: '{target.name}'
+      query: |
+        select
+          (select count(*) from dbo.cc_tgt1) as c1,
+          (select count(*) from dbo.cc_tgt2) as c2,
+          (select count(*) from dbo.cc_tgt3) as c3,
+          (select count(*) from dbo.cc_tgt4) as c4,
+          (select max(name) from dbo.cc_tgt1) as n1,
+          (select max(name) from dbo.cc_tgt2) as n2,
+          (select NameAndDtxID from dbo.cc_tgt3 where id = 1) as v3,
+          (select NameAndDtxID from dbo.cc_tgt4 where id = 1) as v4
+      into: result
+
+    - type: log
+      message: 'result => {store.result}'
+
+    - type: check
+      check: int_parse(store.result[0].c3) == 2 && int_parse(store.result[0].c4) == 2
+      failure_message: 'streams 3 and 4 must load 2 rows'
+
+    - type: check
+      check: int_parse(store.result[0].c1) == 1 && store.result[0].n1 == "seed" && int_parse(store.result[0].c2) == 1 && store.result[0].n2 == "seed"
+      failure_message: 'targets 1 and 2 must keep the seed row'
+
+    - type: check
+      check: store.result[0].v3 == "a-10" && store.result[0].v4 == "a-10"
+      failure_message: 'the database must compute the value'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        select count(*) as n
+        from sys.columns
+        where is_computed = 1
+          and name = 'NameAndDtxID'
+          and object_id in (object_id('dbo.cc_tgt1'), object_id('dbo.cc_tgt2'), object_id('dbo.cc_tgt3'), object_id('dbo.cc_tgt4'))
+      into: catalog
+
+    - type: check
+      check: int_parse(store.catalog[0].n) == 4
+      failure_message: 'the target tables lost their computed column'
+
+    - type: log
+      message: 'sqlserver computed columns PASSED'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        drop table if exists dbo.cc_src;
+        drop table if exists dbo.cc_src2;
+        drop table if exists dbo.cc_tgt1;
+        drop table if exists dbo.cc_tgt2;
+        drop table if exists dbo.cc_tgt3;
+        drop table if exists dbo.cc_tgt4;
+
+streams:
+  # 1: stops before data loads, the seed row stays
+  s1_truncate:
+    sql: select * from dbo.cc_src
+    object: dbo.cc_tgt1
+    mode: truncate
+
+  # 2: same with direct insert
+  s2_truncate_direct:
+    sql: select * from dbo.cc_src
+    object: dbo.cc_tgt2
+    mode: truncate
+    target_options:
+      direct_insert: true
+
+  # 3: column excluded, SQL Server computes the value
+  dbo.cc_src:
+    object: dbo.cc_tgt3
+    mode: truncate
+    select: [-NameAndDtxID]
+
+  # 4: merge with column excluded, row 1 is updated
+  dbo.cc_src2:
+    object: dbo.cc_tgt4
+    mode: incremental
+    primary_key: [id]
+    select: [-NameAndDtxID]

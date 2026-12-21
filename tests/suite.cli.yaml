@@ -1988,18 +1988,21 @@
   run: 'sling run -d -p tests/pipelines/cdc/p.32.cdc_merge_snowflake.yaml'
   output_contains:
     - 'CDC merge_cdc Snowflake test PASSED'
+    - 'CDC change_capture_soft Snowflake test PASSED'
 
 - id: 203
   name: CDC merge_cdc strategy - BigQuery target
   run: 'sling run -d -p tests/pipelines/cdc/p.33.cdc_merge_bigquery.yaml'
   output_contains:
     - 'CDC merge_cdc BigQuery test PASSED'
+    - 'CDC change_capture_soft BigQuery test PASSED'
 
 - id: 204
   name: CDC merge_cdc strategy - SQL Server target
   run: 'sling run -d -p tests/pipelines/cdc/p.34.cdc_merge_sqlserver.yaml'
   output_contains:
     - 'CDC merge_cdc SQL Server test PASSED'
+    - 'CDC change_capture_soft SQL Server test PASSED'
 
 - id: 205
   name: CDC merge_cdc strategy - SQLite target
@@ -2007,6 +2010,7 @@
   run: 'sling run -d -p tests/pipelines/cdc/p.39.cdc_merge_sqlite.yaml'
   output_contains:
     - 'CDC merge_cdc SQLite test PASSED'
+    - 'CDC change_capture_soft SQLite test PASSED'
 
 - id: 206
   name: CDC merge_cdc strategy - Postgres target
@@ -2045,6 +2049,7 @@
     TARGET: clickhouse
   output_contains:
     - 'CDC merge_cdc ClickHouse test PASSED'
+    - 'CDC change_capture_soft ClickHouse test PASSED'
 
 - id: 939
   name: CDC merge_cdc strategy - ClickHouse target (25.x)
@@ -2053,6 +2058,7 @@
     TARGET: clickhouse_top
   output_contains:
     - 'CDC merge_cdc ClickHouse test PASSED'
+    - 'CDC change_capture_soft ClickHouse test PASSED'
 
 # A parent whose sling binary is gone cannot start its children. The error shows
 # with the stream name, and the run fails (exec on staging: streams stuck in created).
@@ -3706,6 +3712,8 @@
 
 - id: 833
   name: 'insert_concurrency: postgres → clickhouse native, ADBC row path and arrow lane'
+  env:
+    SLING_ARROW_LANE: 'true'
   # Needs a ClickHouse with system.columns.numeric_precision (CLICKHOUSE_MINI).
   # The pipeline exits 1 by design: its failure cases end in a failed task.
   run: |
@@ -3728,6 +3736,7 @@
 - suite: suite.cli.secrets.yaml
 - suite: suite.cli.arrow.yaml
 - suite: suite.cli.project.yaml
+- suite: suite.cli.auth.yaml
 
 # An unconstrained Postgres numeric has no precision from the source: the row
 # path gave it decimal(24,15) from the first rows, and a wider value overflowed
@@ -4155,13 +4164,13 @@
     cp "$HOME/.sling/env.yaml" /tmp/sling_864/home/env.yaml
     sling run --src-conn MOTHERDUCK --src-stream 'select 1 as a' --tgt-object file:///tmp/sling_864/out.csv
     ls /tmp/sling_864/home/bin/duckdb
-    test -d /tmp/sling_864/home/bin/duckdb/2.0.0 && echo 'UNEXPECTED duckdb 2.0.0 download'
+    test -d /tmp/sling_864/home/bin/duckdb/2.0.1 && echo 'UNEXPECTED duckdb 2.0.1 download'
     echo 'done 864'
   output_contains:
     - 'execution succeeded'
     - 'done 864'
   output_does_not_contain:
-    - 'UNEXPECTED duckdb 2.0.0 download'
+    - 'UNEXPECTED duckdb 2.0.1 download'
 
 # SLING-237: a custom table_ddl without a metadata column (_sling_*) fails early with a clear message.
 - id: 865
@@ -4340,6 +4349,29 @@
   output_contains:
     - 'threaded rows a=2018 b=2018'
     - 'SUCCESS: threaded replication step reports rows'
+
+# API engine is free; only official specs need CLI Pro (SLING-491).
+- id: 943
+  name: 'Custom API spec runs without CLI Pro'
+  run: |
+    cd tests/specs/api_select_columns
+    SLING_CLI_TOKEN='' SLING_PROJECT_TOKEN='' sling run --src-conn API_SELECT_TEST --src-stream repo --tgt-object file:///tmp/api_free_test/repo.json
+  output_contains:
+    - 'wrote 1 rows'
+    - 'execution succeeded'
+  output_does_not_contain:
+    - 'to enable apis'
+
+# Needs the worker deploy of SLING-492 (the worker text "needs CLI Pro").
+- id: 944
+  name: 'Official API spec needs CLI Pro'
+  err: true
+  run: |
+    STRIPE_FREE_TEST='{type: api, spec: stripe, secrets: {api_key: sk_test_fake}}' LICENSING_ADMIN_KEY='' SLING_CLI_TOKEN='' SLING_PROJECT_TOKEN='' sling conns test STRIPE_FREE_TEST
+  output_contains:
+    - 'needs CLI Pro'
+  output_does_not_contain:
+    - 'to enable apis'
 
 # `sling platform login` (SLING-533). The three cases need no server: they
 # check that the command fails fast and never prints or writes a token.
@@ -4898,3 +4930,897 @@
     - 'duckdb extensions PASSED'
     - 'invalid duckdb extension name in the ''extensions'' property: "spatial; select 1"'
     - 'invalid extension name failed'
+
+# Computed/generated target columns: stop with a clear error and name the columns (SLING-770).
+- id: 1152
+  name: 'SQL Server computed column in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.166.mssql_computed_columns.yaml'
+  err: true
+  conns:
+    - mssql
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: NameAndDtxID. Sling cannot write to them.'
+    - 'sqlserver computed columns PASSED'
+  output_does_not_contain:
+    - 'cannot be modified because it is either a computed column'
+
+- id: 1153
+  name: 'Postgres generated column in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.167.postgres_generated_columns.yaml'
+  err: true
+  conns:
+    - postgres
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: name_and_dtx. Sling cannot write to them.'
+    - 'postgres generated columns PASSED'
+  output_does_not_contain:
+    - 'cannot insert a non-DEFAULT value into column'
+
+- id: 1154
+  name: 'MySQL generated columns in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.168.mysql_generated_columns.yaml'
+  err: true
+  conns:
+    - mysql
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: name_v, name_s. Sling cannot write to them.'
+    - 'mysql generated columns PASSED'
+  output_does_not_contain:
+    - 'is not allowed for generated column'
+
+- id: 1155
+  name: 'MariaDB generated columns in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.169.mariadb_generated_columns.yaml'
+  err: true
+  conns:
+    - MARIADB
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: name_v, name_s. Sling cannot write to them.'
+    - 'mariadb generated columns PASSED'
+  output_does_not_contain:
+    - 'is not allowed for generated column'
+
+- id: 1156
+  name: 'Oracle virtual column in the target stops with a clear error (SLING-770)'
+  run: 'sling run -d -r tests/replications/r.170.oracle_generated_columns.yaml'
+  err: true
+  conns:
+    - oracle
+  output_contains:
+    - 'has computed/generated column(s) that the database fills itself: NAME_AND_DTX. Sling cannot write to them.'
+    - 'oracle generated columns PASSED'
+  output_does_not_contain:
+    - 'ORA-54013'
+
+# bcp wrote datetimeoffset values without the offset: 10:00 +05:00 arrived as 10:00 +00:00.
+# The two bcp streams must match the cursor stream.
+- id: 1157
+  name: 'SQL Server bcp keeps the datetimeoffset offset (SLING-771)'
+  run: 'sling run -d -r tests/replications/r.171.sqlserver_bcp_datetimeoffset.yaml'
+  group: mssql
+  streams: 3
+  conns:
+    - mssql
+  output_contains:
+    - 'sqlserver bcp datetimeoffset PASSED'
+    - 'execution succeeded'
+    - "dbo.bcp_dto_tgt_tmp' in"
+    - "dbo.bcp_dto_tgt_di' in"
+  output_does_not_contain:
+    - 'Invalid character value for cast specification'
+
+# Guards the Postgres timestamptz path of the bcp offset fix (SLING-771).
+- id: 1158
+  name: 'Postgres timestamptz into SQL Server with bcp stays correct (SLING-771)'
+  run: 'sling run -d -r tests/replications/r.172.postgres_timestamptz_sqlserver_bcp.yaml'
+  group: mssql
+  streams: 1
+  conns:
+    - postgres
+    - mssql
+  output_contains:
+    - 'postgres timestamptz to sqlserver bcp PASSED'
+    - 'execution succeeded'
+    - "dbo.bcp_tstz_tgt_tmp' in"
+
+# A Postgres DO $$ ... $$ hook was split on ";" in the $$ body:
+# "unterminated dollar-quoted string" (SQLSTATE 42601).
+- id: 1159
+  name: 'Postgres DO $$ block in a post hook runs as one statement'
+  run: 'sling run -d -r tests/replications/r.173.postgres_do_dollar_hook.yaml'
+  streams: 1
+  conns:
+    - postgres
+  output_contains:
+    - 'postgres DO dollar hook PASSED'
+    - 'execution succeeded'
+  output_does_not_contain:
+    - 'unterminated dollar-quoted string'
+
+# Procedural blocks in query steps stay whole on each dialect:
+# MySQL DELIMITER, T-SQL GO and batches, Oracle / and headers, Snowflake DECLARE and $$.
+- id: 1160
+  name: 'Procedural blocks run as whole statements (mysql, mssql, oracle, snowflake)'
+  run: 'sling run -d -p tests/pipelines/p.137.procedural_blocks.yaml'
+  conns:
+    - mysql
+    - mssql
+    - oracle
+    - snowflake
+  output_contains:
+    - 'OK mysql procedural blocks'
+    - 'OK mssql procedural blocks'
+    - 'OK oracle procedural blocks'
+    - 'OK snowflake procedural blocks'
+    - 'procedural blocks PASSED'
+
+# Infinity dates fail on a target that cannot load them. The task error has a
+# hint with the columns and a nullif transform (SLING-189). The cases share
+# source table names, so they run one at a time (group).
+- id: 1182
+  name: 'infinity dates give a hint on ClickHouse (SLING-189)'
+  group: infinity_189
+  run: 'TARGET=clickhouse OBJECT=default.inf_189 sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml'
+  err: true
+  conns:
+    - postgres
+    - clickhouse
+  output_contains:
+    - 'Sling cannot load them into clickhouse'
+    - 'column "d": 2 values'
+    - 'nullif(value, "infinity", "-infinity")'
+
+- id: 1183
+  name: 'infinity transform and use_bulk false on ClickHouse (SLING-189)'
+  group: infinity_189
+  run: |
+    TARGET=clickhouse sling run -d -r tests/replications/r.178.clickhouse_infinity_transform.yaml
+    TARGET=clickhouse_http sling run -d -r tests/replications/r.178.clickhouse_infinity_transform.yaml
+    TARGET=CLICKHOUSE_ADBC sling run -d -r tests/replications/r.178.clickhouse_infinity_transform.yaml --streams public.inf_189_valid
+  conns:
+    - postgres
+    - clickhouse
+    - clickhouse_http
+    - clickhouse_adbc
+  output_contains:
+    - 'SUCCESS infinity transform for [clickhouse]'
+    - 'SUCCESS use_bulk false for [clickhouse]'
+    - 'SUCCESS infinity transform for [clickhouse_http]'
+    - 'SUCCESS use_bulk false for [clickhouse_http]'
+    - 'SUCCESS use_bulk false for [CLICKHOUSE_ADBC]'
+
+- id: 1184
+  name: 'infinity timestamps give a warning on success (SLING-189)'
+  group: infinity_189
+  run: |
+    TARGET=CLICKHOUSE_ADBC OBJECT=default.inf_189_warn sling run -d -r tests/replications/r.179.infinity_warning.yaml
+    TARGET=duckdb OBJECT=main.inf_189_warn sling run -d -r tests/replications/r.179.infinity_warning.yaml
+  conns:
+    - postgres
+    - clickhouse_adbc
+    - duckdb
+  output_contains:
+    - 'Sling cannot load them into clickhouse. The target may keep wrong dates'
+    - 'Sling cannot load them into duckdb. The target may keep wrong dates'
+    - 'column "ts": 2 values'
+    - 'execution succeeded (with warnings)'
+
+- id: 1185
+  name: 'infinity dates give a hint on MySQL (SLING-189)'
+  group: infinity_189
+  run: 'TARGET=mysql OBJECT=mysql.inf_189 sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml'
+  err: true
+  conns:
+    - postgres
+    - mysql
+  output_contains:
+    - 'Sling cannot load them into mysql'
+    - 'column "d": 2 values'
+    - 'nullif(value, "infinity", "-infinity")'
+
+- id: 1186
+  name: 'infinity dates give a hint on Postgres (SLING-189)'
+  group: infinity_189
+  run: 'TARGET=postgres OBJECT=public.inf_189 sling run -d -r tests/replications/r.177.clickhouse_infinity_dates.yaml'
+  err: true
+  conns:
+    - postgres
+  output_contains:
+    - 'Sling cannot load them into postgres'
+    - 'column "d": 2 values'
+    - 'nullif(value, "infinity", "-infinity")'
+# A key with U then D in one batch must not come back (hard) or lose its D mark (soft).
+- id: 1161
+  name: 'CDC change_capture - DuckDB target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: duckdb
+    SCHEMA: main
+  group: duckdb
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (duckdb)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (duckdb)'
+
+- id: 1162
+  name: 'CDC change_capture - DuckLake local target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: ducklake
+    SCHEMA: main
+  group: duckdb
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (ducklake)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (ducklake)'
+
+- id: 1163
+  name: 'CDC change_capture - DuckLake R2 target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: ducklake_r2
+    SCHEMA: main
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (ducklake_r2)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (ducklake_r2)'
+
+- id: 1164
+  name: 'CDC change_capture - MotherDuck target (update then delete)'
+  run: 'sling run -d -p tests/pipelines/cdc/p.35.cdc_merge_duckdb.yaml'
+  env:
+    TARGET: motherduck
+    SCHEMA: main
+  output_contains:
+    - 'CDC merge_cdc DuckDB-family test PASSED (motherduck)'
+    - 'CDC change_capture_soft DuckDB-family test PASSED (motherduck)'
+
+- id: 1165
+  name: CDC merge_cdc strategy - Databricks target
+  run: 'sling run -d -p tests/pipelines/cdc/p.37.cdc_merge_databricks.yaml'
+  output_contains:
+    - 'CDC merge_cdc Databricks test PASSED'
+    - 'CDC change_capture_soft Databricks test PASSED'
+
+- id: 1166
+  name: Run sling iceberg_s3 synthetic CDC merge (update then delete)
+  run: |
+    sling run -d -r tests/replications/r.127.iceberg_cdc.yaml
+  env:
+    TARGET: iceberg_s3
+  after: [605]
+  output_contains:
+    - iceberg merge engine=go
+    - committed iceberg snapshot
+    - iceberg cdc counts
+    - execution succeeded
+# DuckDB-family imports use temp Arrow files by default (copy_method arrow_file,
+# SLING-778). arrow_http stays selectable. No temp file stays after a load or
+# after a failed INSERT.
+- id: 1168
+  name: 'DuckDB, DuckLake and MotherDuck imports with arrow_file and arrow_http leave no temp file'
+  group: duckdb
+  run: |
+    set -e
+    tmp="$PWD/temp/duckdb_import_1161/tmp"
+    rm -rf temp/duckdb_import_1161 && mkdir -p "$tmp" temp/duckdb_import_1161/ducklake_data
+    export SLING_TEMP_DIR="$tmp"
+    no_temp_files() { if ls "$tmp" | grep -q '^duckdb-'; then echo "FAIL: temp files left after $1"; exit 1; fi; echo "SUCCESS: no temp file left after $1"; }
+    for m in arrow_file arrow_http; do
+      export DUCK_IMPORT="{type: duckdb, instance: temp/duckdb_import_1161/$m.duckdb, copy_method: $m}"
+      sling run -d -r tests/replications/r.174.duckdb_import_method.yaml
+      no_temp_files "$m load"
+      sling conns exec DUCK_IMPORT "create or replace table main.import_method_fail (id bigint check (id < 500), first_name varchar)"
+      if sling run -d --src-stream file://tests/files/test1.csv --tgt-conn DUCK_IMPORT --tgt-object main.import_method_fail --mode truncate --select id,first_name --tgt-options '{direct_insert: true, file_max_rows: 250}'; then
+        echo "FAIL: the $m insert must fail on the check constraint"; exit 1
+      fi
+      no_temp_files "$m failed insert"
+    done
+    export DUCK_IMPORT='{type: ducklake, catalog_conn_string: "temp/duckdb_import_1161/meta.sqlite", data_path: "temp/duckdb_import_1161/ducklake_data/"}'
+    sling run -d -r tests/replications/r.174.duckdb_import_method.yaml
+    no_temp_files "ducklake load"
+    sling run -d --src-stream file://tests/files/test1.csv --tgt-conn MOTHERDUCK --tgt-object main.import_method_1161 --mode full-refresh --tgt-options '{file_max_rows: 250}'
+    sling conns exec MOTHERDUCK "drop table if exists main.import_method_1161"
+    no_temp_files "motherduck load"
+  output_contains:
+    - 'duckdb arrow file 3:'
+    - 'duckdb http batch 3: sent'
+    - 'replay=memory'
+    - 'CHECK constraint failed'
+    - 'SUCCESS: no temp file left after arrow_file load'
+    - 'SUCCESS: no temp file left after arrow_file failed insert'
+    - 'SUCCESS: no temp file left after arrow_http load'
+    - 'SUCCESS: no temp file left after arrow_http failed insert'
+    - 'SUCCESS: no temp file left after ducklake load'
+    - 'SUCCESS: no temp file left after motherduck load'
+  output_does_not_contain:
+    - 'duckdb reads the http batch again'
+    - 'is deprecated'
+
+- id: 1169
+  name: 'DuckDB, DuckLake and MotherDuck load directly into the final table in one transaction'
+  group: duckdb
+  run: |
+    set -e
+    d="$PWD/temp/duckdb_direct_1162"
+    rm -rf "$d" && mkdir -p "$d/ducklake_data"
+    export DUCK_DIRECT_SRC="{type: duckdb, instance: $d/src.duckdb}"
+    sed 's/^target: DUCK_DIRECT$/target: MOTHERDUCK/' tests/replications/r.175.duckdb_direct_load.yaml > "$d/r.175.motherduck.yaml"
+    drop_tables() { sling conns exec $1 "drop table if exists main.direct_load_fr; drop table if exists main.direct_load_tr; drop table if exists main.direct_load_snap; drop table if exists main.direct_load_inc; drop table if exists main.direct_load_empty"; }
+    load_twice() {
+      for r in 1 2; do
+        n=$([ $r = 1 ] && echo 1000 || echo 0)
+        sling conns exec DUCK_DIRECT_SRC "create or replace table main.direct_src as select range::int as id, 'v' || range as v, $r as run from range(1000); create or replace table main.direct_src_empty as select range::int as id from range($n)"
+        DIRECT_RUN=$r sling run -d -r $1
+      done
+    }
+    export DUCK_DIRECT="{type: duckdb, instance: $d/t.duckdb}"
+    load_twice tests/replications/r.175.duckdb_direct_load.yaml
+    export DUCK_DIRECT="{type: ducklake, catalog_conn_string: \"$d/meta.sqlite\", data_path: \"$d/ducklake_data/\"}"
+    load_twice tests/replications/r.175.duckdb_direct_load.yaml
+    drop_tables MOTHERDUCK
+    load_twice "$d/r.175.motherduck.yaml" || { drop_tables MOTHERDUCK; exit 1; }
+    drop_tables MOTHERDUCK
+  output_contains:
+    - 'streaming data (direct insert)'
+    - 'SUCCESS: one ducklake snapshot for the full-refresh'
+    - 'SUCCESS: DUCK_DIRECT direct load run 1'
+    - 'SUCCESS: DUCK_DIRECT direct load run 2'
+    - 'SUCCESS: MOTHERDUCK direct load run 1'
+    - 'SUCCESS: MOTHERDUCK direct load run 2'
+  output_does_not_contain:
+    - 'from temp table'
+    - 'create temp table'
+    - 'wrong row counts'
+    - 'expected one snapshot'
+
+- id: 1170
+  name: 'A failed multi-part load into DuckDB and DuckLake keeps the old rows (arrow_file and arrow_http)'
+  group: duckdb
+  run: |
+    set -e
+    d="$PWD/temp/duckdb_direct_1163"
+    rm -rf "$d" && mkdir -p "$d"
+    # On the arrow lane, the DuckDB source stops at the error before its first
+    # batch, so no part is loaded. The row path loads parts first. Case
+    # arrow.804 has a failed load on the lane.
+    export SLING_ARROW_LANE=false
+    export DUCK_FAIL_SRC="{type: duckdb, instance: $d/src.duckdb}"
+    for m in arrow_file arrow_http; do
+      for kind in duckdb ducklake; do
+        l="$d/$kind.$m" && mkdir -p "$l/data"
+        if [ $kind = duckdb ]; then
+          export DUCK_FAIL="{type: duckdb, instance: $l/t.duckdb, copy_method: $m}"
+        else
+          export DUCK_FAIL="{type: ducklake, catalog_conn_string: \"$l/meta.sqlite\", data_path: \"$l/data/\", copy_method: $m}"
+        fi
+        sling run -d -p tests/pipelines/p.138.duckdb_direct_load_failure.yaml > "$l.log" 2>&1 || { cat "$l.log"; exit 1; }
+        cat "$l.log"
+        if [ "$(grep -c 'SUCCESS: old rows kept' "$l.log")" != 3 ]; then echo "FAIL: $kind $m did not keep the old rows"; exit 1; fi
+        echo "SUCCESS: $kind $m kept the old rows"
+      done
+    done
+  output_contains:
+    - 'duckdb arrow file 2:'
+    - 'duckdb http batch 2:'
+    - 'boom'
+    - 'SUCCESS: duckdb arrow_file kept the old rows'
+    - 'SUCCESS: ducklake arrow_file kept the old rows'
+    - 'SUCCESS: duckdb arrow_http kept the old rows'
+    - 'SUCCESS: ducklake arrow_http kept the old rows'
+
+- id: 1171
+  name: 'DuckDB direct_insert false keeps the temp table load'
+  group: duckdb
+  run: |
+    set -e
+    d="$PWD/temp/duckdb_direct_1164"
+    rm -rf "$d" && mkdir -p "$d"
+    export DUCK_TMP="{type: duckdb, instance: $d/t.duckdb}"
+    sling run -d --src-stream file://tests/files/test1.csv --tgt-conn DUCK_TMP --tgt-object main.direct_opt_out --mode full-refresh --tgt-options '{direct_insert: false}'
+    sling conns exec DUCK_TMP "select count(*) as cnt from main.direct_opt_out"
+  output_contains:
+    - '_sling_duckdb_tmp'
+    - 'from temp table'
+  output_does_not_contain:
+    - 'streaming data (direct insert)'
+# SLING-782: CDC Phase B loads the Arrow cache file into the DuckDB-family temp
+# table with read_arrow, with no Go rows and no HTTP import.
+- id: 1178
+  name: 'CDC Phase B MySQL -> DUCKDB loads the Arrow cache file with read_arrow'
+  group: cdc_arrow_duckdb_family
+  run: |
+    set -e
+    P=tests/pipelines/cdc/p.43.cdc_arrow_duckdb.yaml
+    LOG=$(mktemp -d)
+    PHASE=setup sling run -d -p $P
+    PHASE=run sling run -d -p $P 2>&1 | tee $LOG/run.log
+    ! grep -q 'started http://127.0.0.1' $LOG/run.log || { echo 'FAIL: HTTP import in the CDC run'; exit 1; }
+    PHASE=check sling run -d -p $P
+  env:
+    TARGET: DUCKDB
+    SCHEMA: main
+    NAME: duckdb
+    SLING_STATE: POSTGRES/sling_state_cdc_arrow_duckdb
+  output_contains:
+    - 'arrow lane: enabled (arrow file -> duckdb/read_arrow)'
+    - 'duckdb: loaded arrow file'
+    - 'CDC arrow DUCKDB PASSED'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'FAIL: HTTP import in the CDC run'
+
+- id: 1179
+  name: 'CDC Phase B MySQL -> DUCKLAKE loads the Arrow cache file with read_arrow'
+  group: cdc_arrow_duckdb_family
+  run: |
+    set -e
+    P=tests/pipelines/cdc/p.43.cdc_arrow_duckdb.yaml
+    LOG=$(mktemp -d)
+    PHASE=setup sling run -d -p $P
+    PHASE=run sling run -d -p $P 2>&1 | tee $LOG/run.log
+    ! grep -q 'started http://127.0.0.1' $LOG/run.log || { echo 'FAIL: HTTP import in the CDC run'; exit 1; }
+    PHASE=check sling run -d -p $P
+  env:
+    TARGET: DUCKLAKE
+    SCHEMA: main
+    NAME: ducklake
+    SLING_STATE: POSTGRES/sling_state_cdc_arrow_ducklake
+  output_contains:
+    - 'arrow lane: enabled (arrow file -> ducklake/read_arrow)'
+    - 'duckdb: loaded arrow file'
+    - 'CDC arrow DUCKLAKE PASSED'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'FAIL: HTTP import in the CDC run'
+
+# SLING-783: a continuous CDC run keeps one warm target connection for the
+# hard and the soft stream across the write cycles.
+- id: 1180
+  name: 'CDC continuous MySQL -> DUCKDB keeps one warm target session'
+  group: cdc_arrow_duckdb_family
+  run: 'bash tests/pipelines/cdc/p.44.cdc_arrow_continuous.sh'
+  env:
+    TARGET: DUCKDB
+  output_contains:
+    - 'CDC arrow continuous DUCKDB PASSED'
+  output_does_not_contain:
+    - 'FAIL:'
+
+- id: 1181
+  name: 'CDC continuous MySQL -> DUCKLAKE keeps one warm target session'
+  group: cdc_arrow_duckdb_family
+  run: 'bash tests/pipelines/cdc/p.44.cdc_arrow_continuous.sh'
+  env:
+    TARGET: DUCKLAKE
+  output_contains:
+    - 'CDC arrow continuous DUCKLAKE PASSED'
+  output_does_not_contain:
+    - 'FAIL:'
+# SLING-802: use_adbc loads libduckdb of the CLI version from the CLI folder, not a dbc install.
+- id: 1172
+  name: 'DuckDB use_adbc: libduckdb pinned to the CLI version'
+  group: duckdb
+  env:
+    SLING_HOME_DIR: /tmp/sling_1161/home
+    DUCK_1161: 'duckdb:///tmp/sling_1161/t.duckdb'
+  run: |
+    /bin/rm -rf /tmp/sling_1161 && mkdir -p /tmp/sling_1161/home
+    /bin/cp -f "$HOME/.sling/env.yaml" /tmp/sling_1161/home/env.yaml
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn "duckdb:///tmp/sling_1161/t.duckdb?use_adbc=true" --tgt-object main.t
+    SLING_ROW_CNT= sling conns exec DUCK_1161 "select 'cnt=' || count(*) as res from main.t"
+    vers=$(ls /tmp/sling_1161/home/bin/duckdb)
+    echo "versions=[$vers]"
+    test -x "/tmp/sling_1161/home/bin/duckdb/$vers/duckdb" && ls /tmp/sling_1161/home/bin/duckdb/$vers/ | grep -q '^libduckdb\.' && echo "lib next to cli $vers"
+    /bin/rm -rf /tmp/sling_1161
+  output_contains:
+    - 'execution succeeded'
+    - 'using libduckdb'
+    - 'cnt=1000'
+    - 'lib next to cli'
+  output_does_not_contain:
+    - 'installing ADBC driver duckdb via dbc'
+
+# SLING-803: DuckDB 2.0.1 is the default. An existing 1.x file stays on DuckDB 1.5.5 (no upgrade).
+- id: 1173
+  name: 'DuckDB file version: a 1.x file stays on DuckDB 1.5.5'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    DUCK_1162: 'duckdb:///tmp/sling_1162/v1.duckdb'
+  run: |
+    /bin/rm -rf /tmp/sling_1162 && mkdir -p /tmp/sling_1162
+    DUCKDB_VERSION=1.5.5 sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1162 --tgt-object main.t
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1162 --tgt-object main.t2
+    sling conns exec DUCK_1162 "select 'ver=' || version() as res"
+    DUCKDB_VERSION=1.5.5 sling conns exec DUCK_1162 "select 'cnt=' || ((select count(*) from main.t) + (select count(*) from main.t2)) as res"
+    /bin/rm -rf /tmp/sling_1162
+  output_contains:
+    - 'has storage 64/1 (written by v1.5.5), using DuckDB 1.5.5'
+    - 'ver=v1.5.5'
+    - 'cnt=2000'
+
+# SLING-803: a new file gets DuckDB 2.0.1. DuckDB 1.5.5 cannot open it, and the hint says why.
+- id: 1174
+  name: 'DuckDB file version: a new file gets DuckDB 2.0.1'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    DUCK_1163: 'duckdb:///tmp/sling_1163/v2.duckdb'
+  run: |
+    /bin/rm -rf /tmp/sling_1163 && mkdir -p /tmp/sling_1163
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1163 --tgt-object main.t
+    sling conns exec DUCK_1163 "select 'ver=' || version() as res"
+    DUCKDB_VERSION=1.5.5 sling run --src-conn DUCK_1163 --src-stream main.t --tgt-object file:///tmp/sling_1163/out.csv || echo 'old read failed 1163'
+    /bin/rm -rf /tmp/sling_1163
+  output_contains:
+    - 'ver=v2.0.1'
+    - 'created with an newer version of DuckDB'
+    - 'Sling picks the DuckDB version from the file'
+    - 'old read failed 1163'
+
+# SLING-803: storage_version v1.5.0 makes a 2.0.1 file that DuckDB 1.5.5 can open.
+- id: 1175
+  name: 'DuckDB file version: storage_version v1.5.0 stays readable by 1.5.5'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    DUCK_1164: 'duckdb:///tmp/sling_1164/sv.duckdb?storage_version=v1.5.0'
+  run: |
+    /bin/rm -rf /tmp/sling_1164 && mkdir -p /tmp/sling_1164
+    sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn DUCK_1164 --tgt-object main.t
+    sling conns exec DUCK_1164 "select 'ver=' || version() as res"
+    DUCKDB_VERSION=1.5.5 sling conns exec DUCK_1164 "select 'cnt=' || count(*) as res from main.t"
+    /bin/rm -rf /tmp/sling_1164
+  output_contains:
+    - 'ver=v2.0.1'
+    - 'cnt=1000'
+
+# SLING-803: a DuckLake duckdb catalog made by 1.5.5 stays on 1.5.5, so a default run does not upgrade it.
+- id: 1176
+  name: 'DuckLake file version: a 1.x duckdb catalog stays readable by 1.5.5'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    LAKE_1165: '{type: ducklake, catalog_conn_string: "/tmp/sling_1165/meta.ducklake", data_path: "/tmp/sling_1165/data/"}'
+  run: |
+    /bin/rm -rf /tmp/sling_1165 && mkdir -p /tmp/sling_1165/data
+    DUCKDB_VERSION=1.5.5 sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1165 --tgt-object main.t
+    sling run -d --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1165 --tgt-object main.t2
+    DUCKDB_VERSION=1.5.5 sling conns exec LAKE_1165 "select 'cnt=' || ((select count(*) from main.t) + (select count(*) from main.t2)) as res"
+    /bin/rm -rf /tmp/sling_1165
+  output_contains:
+    - 'meta.ducklake has storage 68/7 (written by v1.5.5), using DuckDB 1.5.5'
+    - 'cnt=2000'
+
+# SLING-803: a DuckLake sqlite catalog made by 1.5.5 gets the default (2.0.1). The 2.0.1 write does not migrate the catalog, so DuckDB 1.5.5 still reads it.
+- id: 1177
+  name: 'DuckLake file version: a 1.x sqlite catalog stays readable by 1.5.5 after a 2.0.1 write'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    LAKE_1166: '{type: ducklake, catalog_type: sqlite, catalog_conn_string: "/tmp/sling_1166/meta.sqlite", data_path: "/tmp/sling_1166/data/"}'
+  run: |
+    /bin/rm -rf /tmp/sling_1166 && mkdir -p /tmp/sling_1166/data
+    DUCKDB_VERSION=1.5.5 sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1166 --tgt-object main.t
+    sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1166 --tgt-object main.t2
+    sling conns exec LAKE_1166 "select 'ver=' || version() || ' catalog=' || value as res from __ducklake_metadata_ducklake.ducklake_metadata where key = 'version'"
+    DUCKDB_VERSION=1.5.5 sling conns exec LAKE_1166 "select 'cnt=' || ((select count(*) from main.t) + (select count(*) from main.t2)) as res"
+    /bin/rm -rf /tmp/sling_1166
+  output_contains:
+    - 'ver=v2.0.1 catalog=1.0'
+    - 'cnt=2000'
+
+# SLING-803: a new DuckLake catalog made by the default (2.0.1) is version 1.1. DuckDB 1.5.5 cannot read it, and the hint says why.
+- id: 1167
+  name: 'DuckLake file version: a new sqlite catalog is DuckLake 1.1'
+  group: duckdb
+  env:
+    DUCKDB_VERSION: ''
+    LAKE_1167: '{type: ducklake, catalog_type: sqlite, catalog_conn_string: "/tmp/sling_1167/meta.sqlite", data_path: "/tmp/sling_1167/data/"}'
+  run: |
+    /bin/rm -rf /tmp/sling_1167 && mkdir -p /tmp/sling_1167/data
+    sling run --src-stream 'file://tests/files/test1.csv' --tgt-conn LAKE_1167 --tgt-object main.t
+    sling conns exec LAKE_1167 "select 'ver=' || version() || ' catalog=' || value as res from __ducklake_metadata_ducklake.ducklake_metadata where key = 'version'"
+    DUCKDB_VERSION=1.5.5 sling run --src-conn LAKE_1167 --src-stream main.t --tgt-object file:///tmp/sling_1167/out.csv || echo 'old read failed 1167'
+    /bin/rm -rf /tmp/sling_1167
+  output_contains:
+    - 'ver=v2.0.1 catalog=1.1'
+    - 'catalog version is 1.1, but the extension requires version 1.0'
+    - 'A DuckDB 2.x made or migrated this DuckLake catalog'
+    - 'old read failed 1167'
+# A table made by full-refresh (optional columns, no identifier fields) merges on R2.
+- id: 1187
+  name: Run sling iceberg_r2 full-refresh then CDC (no identifier fields)
+  run: |
+    sling run -d -r tests/replications/r.180.iceberg_fullrefresh_then_cdc.yaml
+  env:
+    TARGET: iceberg_r2
+  after: [604]
+  output_contains:
+    - format_version=2
+    - iceberg identifier fields not set
+    - iceberg merge engine=go
+    - committed iceberg snapshot
+    - iceberg fr cdc counts
+    - execution succeeded
+  output_does_not_contain:
+    - could not set Iceberg identifier fields
+
+- id: 1188
+  name: Run sling iceberg_s3 full-refresh then CDC
+  run: |
+    sling run -d -r tests/replications/r.180.iceberg_fullrefresh_then_cdc.yaml
+  env:
+    TARGET: iceberg_s3
+  after: [1161]
+  output_contains:
+    - committed iceberg snapshot
+    - execution succeeded
+
+# CDC larger than batch_limit: staged snapshots in one transaction.
+- id: 1189
+  name: Run sling iceberg_r2 CDC larger than batch_limit
+  run: |
+    sling run -d -r tests/replications/r.181.iceberg_cdc_batches.yaml
+  env:
+    TARGET: iceberg_r2
+  after: [1161]
+  output_contains:
+    - 'iceberg merge batch 5:'
+    - iceberg cdc batch merge OK
+    - execution succeeded
+
+- id: 1190
+  name: Run sling iceberg_s3 CDC larger than batch_limit
+  run: |
+    sling run -d -r tests/replications/r.181.iceberg_cdc_batches.yaml
+  env:
+    TARGET: iceberg_s3
+  after: [1163]
+  output_contains:
+    - iceberg cdc batch merge OK
+    - execution succeeded
+
+# Opt-in DuckDB merge engine with a typed (Arrow) temp load.
+- id: 1191
+  name: Run sling iceberg_r2 typed merge with the DuckDB engine
+  run: |
+    sling run -d -r tests/replications/r.176.iceberg_merge_typed_duckdb.yaml
+  env:
+    TARGET: iceberg_r2
+    SLING_ICEBERG_MERGE_ENGINE: duckdb
+  after: [1163]
+  output_contains:
+    - iceberg merge engine=duckdb
+    - iceberg typed merge OK
+    - execution succeeded
+# Athena Iceberg merge strategies (update_insert, delete_insert, update) and truncate mode.
+- id: 1192
+  name: 'Athena Iceberg upsert: merge strategies and truncate mode'
+  run: 'sling run -d -p tests/pipelines/p.139.athena_iceberg_upsert.yaml'
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'Athena Iceberg upsert test PASSED'
+    - 'execution succeeded'
+
+# Athena CDC change_capture and change_capture_soft (one MERGE, rank-first form).
+- id: 1193
+  name: 'CDC merge_cdc strategy - Athena target'
+  run: 'sling run -d -p tests/pipelines/cdc/p.45.cdc_merge_athena.yaml'
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'CDC merge_cdc Athena test PASSED'
+
+# Athena Hive target with a primary key: fail fast, before the temp table and the staging.
+# output_does_not_contain is case-sensitive: the check on 'create table' works only while
+# step 1 (the Hive CTAS) of the pipeline stays in upper case.
+- id: 1194
+  name: 'Athena Hive target fails fast for incremental with primary key'
+  run: 'sling run -d -p tests/pipelines/p.140.athena_hive_fail_fast.yaml'
+  err: true
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'is a Hive table'
+    - 'only on Iceberg tables'
+  output_does_not_contain:
+    - 'streaming data'
+    - 'create table'
+
+# Append into the same Hive table still works (incremental without primary key).
+- id: 1195
+  name: 'Athena Hive target accepts incremental append'
+  after: [1163]
+  run: 'sling run -d --src-conn POSTGRES --src-stream "select * from (select 3::bigint as id, ''c''::text as name, timestamp ''2026-01-03 00:00:00'' as updated_at) t where {incremental_where_cond}" --tgt-conn ATHENA --tgt-object sling_test.t6_hive --mode incremental --update-key updated_at'
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'execution succeeded'
+
+# Cleanup of the Hive table (its S3 files stay, see SLING-376).
+- id: 1196
+  name: 'Athena Hive target cleanup'
+  after: [1164]
+  run: 'sling conns exec ATHENA "drop table if exists sling_test.t6_hive"'
+  conns:
+    - athena
+
+# Athena Iceberg DDL: partition transforms, bucket cluster key, smallint, full-refresh over an existing table, add column.
+- id: 1197
+  name: 'Athena Iceberg DDL: partitions, bucket, full-refresh and add column'
+  run: 'sling run -d -p tests/pipelines/p.141.athena_iceberg_ddl.yaml'
+  conns:
+    - postgres
+    - athena
+  output_contains:
+    - 'Athena Iceberg DDL test PASSED'
+    - 'execution succeeded'
+# target_options.maintenance on DuckLake: compaction, snapshot expiry and file cleanup
+# after change-capture cycles keep the rows and cut the files.
+- id: 1198
+  name: 'ducklake target maintenance compacts files and keeps rows'
+  run: |
+    rm -rf temp/ducklake_maint
+    mkdir -p temp/ducklake_maint
+    LAKE_MAINT='{type: ducklake, catalog_conn_string: "temp/ducklake_maint/meta.sqlite", data_path: "temp/ducklake_maint/data/"}' sling run -d -p tests/pipelines/p.142.ducklake_maintenance.yaml
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: main.lake_maint compacted'
+    - 'SUCCESS: ducklake maintenance kept rows and cut files'
+  output_does_not_contain:
+    - 'lake maintenance of'
+
+# target_options.maintenance on Iceberg (iceberg-go): compaction and snapshot expiry
+# after change-capture cycles keep the rows and cut the files.
+- id: 1199
+  name: 'iceberg_sql target maintenance compacts files and keeps rows'
+  run: |
+    sling conns exec ICEBERG_SQL "drop table if exists public.lake_maint_iceberg"
+    sling run -d -p tests/pipelines/p.143.iceberg_maintenance.yaml; rc=$?
+    sling conns exec ICEBERG_SQL "drop table if exists public.lake_maint_iceberg"
+    exit $rc
+  env:
+    TARGET: ICEBERG_SQL
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: public.lake_maint_iceberg compacted'
+    - 'SUCCESS: iceberg maintenance kept rows'
+  output_does_not_contain:
+    - 'lake maintenance of'
+
+- id: 1200
+  name: 'iceberg_r2 target maintenance compacts files and keeps rows'
+  run: |
+    sling conns exec ICEBERG_R2 "drop table if exists public.lake_maint_iceberg"
+    sling run -d -p tests/pipelines/p.143.iceberg_maintenance.yaml; rc=$?
+    sling conns exec ICEBERG_R2 "drop table if exists public.lake_maint_iceberg"
+    exit $rc
+  env:
+    TARGET: ICEBERG_R2
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: public.lake_maint_iceberg compacted'
+    - 'SUCCESS: iceberg maintenance kept rows'
+  output_does_not_contain:
+    - 'lake maintenance of'
+
+- id: 1201
+  name: 'iceberg_s3 (S3 Tables) target maintenance is skipped'
+  run: |
+    sling conns exec ICEBERG_S3 "drop table if exists public.lake_maint_iceberg"
+    sling run -d -p tests/pipelines/p.143.iceberg_maintenance.yaml; rc=$?
+    sling conns exec ICEBERG_S3 "drop table if exists public.lake_maint_iceberg"
+    exit $rc
+  env:
+    TARGET: ICEBERG_S3
+  conns:
+    - postgres
+  output_contains:
+    - 'skipped (S3 Tables manages compaction and snapshot expiry)'
+    - 'SUCCESS: iceberg maintenance kept rows'
+  output_does_not_contain:
+    - 'lake maintenance of'
+
+# DuckLake data inlining default for change-capture with maintenance compact:
+# micro-batches stay inlined until the gate flushes them. Rows and sums stay right.
+- id: 1202
+  name: 'ducklake change-capture inlines micro-batches and flushes them'
+  run: |
+    rm -rf temp/ducklake_inline
+    mkdir -p temp/ducklake_inline
+    LAKE_INLINE='{type: ducklake, catalog_conn_string: "temp/ducklake_inline/meta.sqlite", data_path: "temp/ducklake_inline/data/"}' sling run -d -p tests/pipelines/p.144.ducklake_inlining.yaml
+  conns:
+    - postgres
+  output_contains:
+    - 'lake maintenance: main.lake_inline compacted'
+    - 'flushed 7500 rows' # DuckLake 1.1 inlines 1500 rows a cycle, 5 cycles a flush
+    - 'SUCCESS: ducklake inlined micro-batches flushed'
+  output_does_not_contain:
+    - 'lake maintenance of'
+
+# CDC initial snapshot: a failed first chunk runs again on the next run, a failed snapshot
+# does not stop the other streams of the group, and an empty source table loads.
+- id: 1203
+  name: 'CDC snapshot resume and empty table, MySQL to iceberg_sql'
+  group: cdc_iceberg_snapshot
+  run: |
+    for t in one multi str empty; do sling conns exec ICEBERG_SQL "drop table if exists public.cdc_snap_$t"; done
+    sling run -d -p tests/pipelines/cdc/p.46.cdc_iceberg_snapshot.yaml; rc=$?
+    for t in one multi str empty; do sling conns exec ICEBERG_SQL "drop table if exists public.cdc_snap_$t"; done
+    exit $rc
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice
+    TARGET: ICEBERG_SQL
+    SCHEMA: public
+  output_contains:
+    - 'CDC iceberg snapshot test PASSED'
+  output_does_not_contain:
+    - 'already completed'
+    - 'no current snapshot found'
+
+- id: 1204
+  name: 'CDC snapshot resume and empty table, MySQL to DuckDB'
+  group: cdc_iceberg_snapshot,duckdb
+  run: 'sling run -d -p tests/pipelines/cdc/p.46.cdc_iceberg_snapshot.yaml'
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice_duck
+    TARGET: DUCKDB
+    SCHEMA: main
+  output_contains:
+    - 'CDC iceberg snapshot test PASSED'
+  output_does_not_contain:
+    - 'already completed'
+
+# SLING-822: a new source column is added to the Iceberg table. Merge and append
+# write it, and add_new_columns: false warns and skips it.
+- id: 1205
+  name: 'iceberg_sql merge and append write a new source column'
+  run: |
+    for t in merge append; do sling conns exec ICEBERG_SQL "drop table if exists public.iceberg_newcol_$t"; done
+    sling run -d -p tests/pipelines/p.145.iceberg_new_column.yaml; rc=$?
+    for t in merge append; do sling conns exec ICEBERG_SQL "drop table if exists public.iceberg_newcol_$t"; done
+    exit $rc
+  env:
+    TARGET: ICEBERG_SQL
+  conns:
+    - postgres
+  output_contains:
+    - 'adding new column: notes'
+    - 'are not in Iceberg table'
+    - 'SUCCESS: iceberg new column'
+
+- id: 1206
+  name: 'CDC add column, MySQL to iceberg_sql'
+  group: cdc_iceberg_add_column
+  run: |
+    sling conns exec ICEBERG_SQL "drop table if exists public.cdc_addcol"
+    sling run -d -p tests/pipelines/cdc/p.47.cdc_iceberg_add_column.yaml; rc=$?
+    sling conns exec ICEBERG_SQL "drop table if exists public.cdc_addcol"
+    exit $rc
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice_col
+    STATE_SCHEMA: sling_state_cdc_ice_col
+    TARGET: ICEBERG_SQL
+    SCHEMA: public
+  output_contains:
+    - 'adding new column: notes'
+    - 'CDC iceberg add column test PASSED'
+
+- id: 1207
+  name: 'CDC add column, MySQL to DuckDB'
+  group: cdc_iceberg_add_column,duckdb
+  run: 'sling run -d -p tests/pipelines/cdc/p.47.cdc_iceberg_add_column.yaml'
+  env:
+    SLING_STATE: POSTGRES/sling_state_cdc_ice_col_duck
+    STATE_SCHEMA: sling_state_cdc_ice_col_duck
+    TARGET: DUCKDB
+    SCHEMA: main
+  output_contains:
+    - 'CDC iceberg add column test PASSED'

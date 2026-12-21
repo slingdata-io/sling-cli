@@ -361,8 +361,6 @@ func InsertBatchStream(conn Connection, tx Transaction, tableFName string, ds *i
 		vals := []interface{}{}
 		for _, row := range rows {
 			switch {
-			case conn.GetType() == dbio.TypeDbClickhouse:
-				row = processClickhouseInsertRow(bColumns, row)
 			case conn.GetType() == dbio.TypeDbTrino:
 				row = processTrinoInsertRow(bColumns, row)
 			case conn.GetType() == dbio.TypeDbProton:

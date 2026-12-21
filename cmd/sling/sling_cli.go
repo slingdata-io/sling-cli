@@ -209,6 +209,11 @@ var cliRunFlags = []g.Flag{
 		Description: "Shows some examples.",
 	},
 	{
+		Name:        "no-input",
+		Type:        "bool",
+		Description: "Do not ask questions (same as SLING_NO_INPUT=true).",
+	},
+	{
 		Name:        "home-dir",
 		Type:        "string",
 		Description: "Specify the sling home directory to use.",
@@ -652,7 +657,7 @@ func cliInit(done chan struct{}) int {
 			err = g.Error(cast.ToString(env.GetTelVal("error")))
 		}
 
-		if g.In(g.CliObj.Name, "conns", "update", "build", "assist", "validate", "skills") || env.GetTelVal("error") == nil {
+		if g.In(g.CliObj.Name, "conns", "update", "build", "assist", "validate", "skills", "auth") || env.GetTelVal("error") == nil {
 			env.SetTelVal("error", getErrString(err))
 
 			eventName := g.CliObj.Name
@@ -664,6 +669,9 @@ func cliInit(done chan struct{}) int {
 
 		// print main error
 		env.PrintFatal(err)
+		if hint := proErrorHint(); hint != "" {
+			env.Println(hint)
+		}
 
 		// append failure hint
 		if g.CliObj != nil && (g.In(g.CliObj.Name, "run", "build") || g.In(g.CliObj.UsedSC(), "test", "discover")) {
@@ -703,7 +711,7 @@ func cliInit(done chan struct{}) int {
 		Track("conns_" + g.CliObj.UsedSC())
 	case g.CliObj.Name == "update":
 		Track("update")
-	case g.In(g.CliObj.Name, "build", "assist", "validate", "skills"):
+	case g.In(g.CliObj.Name, "build", "assist", "validate", "skills", "auth"):
 		eventName := g.CliObj.Name
 		if g.CliObj.UsedSC() != "" {
 			eventName = g.CliObj.Name + "_" + g.CliObj.UsedSC()

@@ -31,6 +31,12 @@ type createTableConn struct {
 	props      map[string]string
 	getSchemas atomic.Int32
 	execs      atomic.Int32
+	drops      atomic.Int32
+}
+
+func (c *createTableConn) DropTable(names ...string) error {
+	c.drops.Add(int32(len(names)))
+	return nil
 }
 
 func (c *createTableConn) GetType() dbio.Type {
@@ -172,4 +178,22 @@ func TestCreateSchemaIfNotExists_Schemaless(t *testing.T) {
 	_, err = createSchemaIfNotExists(pg, "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "did not specify schema")
+}
+
+func TestPrepareFinalKeepsNewTable(t *testing.T) {
+	table := database.Table{Name: "snap", Schema: "main", Dialect: dbio.TypeDbClickhouse}
+	run := func(mode Mode, createdNow bool) *createTableConn {
+		conn := &createTableConn{tables: map[string]bool{table.FullName(): true}}
+		cfg := &Config{Mode: mode, Source: Source{Options: &SourceOptions{}}}
+		cfg.Target.Options = &TargetOptions{}
+		df := &iop.Dataflow{Columns: iop.NewColumnsFromFields("id")}
+		err := prepareFinal(&TaskExecution{Config: cfg}, cfg, conn, table, df, createdNow)
+		require.NoError(t, err)
+		return conn
+	}
+
+	assert.Zero(t, run(FullRefreshMode, true).drops.Load(), "a table made in this run stays")
+	assert.Equal(t, int32(1), run(FullRefreshMode, false).drops.Load(), "an old table is dropped")
+	assert.Zero(t, run(TruncateMode, false).drops.Load(), "truncate does not drop")
+	assert.Equal(t, int32(1), run(TruncateMode, false).execs.Load(), "truncate runs the truncate SQL")
 }

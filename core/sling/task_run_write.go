@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
@@ -166,12 +167,163 @@ func (t *TaskExecution) WriteToFile(cfg *Config, df *iop.Dataflow) (cnt uint64, 
 	return
 }
 
+// checkGeneratedColumns stops the run if the stream has a column that
+// the existing target table computes itself (the write would fail)
+func checkGeneratedColumns(cfg *Config, df *iop.Dataflow, tgtConn database.Connection) error {
+	if g.In(cfg.Mode, FullRefreshMode, DefinitionOnlyMode) {
+		return nil
+	}
+
+	// table may not exist yet
+	tgtCols, err := tgtConn.GetColumns(cfg.Target.Object)
+	if err != nil {
+		return nil
+	}
+
+	gen := tgtCols.GeneratedMatches(df.Columns)
+	if len(gen) == 0 {
+		return nil
+	}
+
+	names := make([]string, len(gen))
+	excludes := make([]string, len(gen))
+	for i, col := range gen {
+		name := df.Columns.GetColumn(col.Name).Name
+		names[i] = name
+		excludes[i] = "-" + name
+	}
+
+	return g.Error(
+		"target table %s has computed/generated column(s) that the database fills itself: %s. Sling cannot write to them. Exclude them from the stream with `select: [%s]`.",
+		cfg.Target.Object, strings.Join(names, ", "), strings.Join(excludes, ", "),
+	)
+}
+
+// rowLevelDMLChecker is a target whose existing tables may not accept DELETE, UPDATE or MERGE.
+type rowLevelDMLChecker interface {
+	CheckRowLevelDML(ctx context.Context, table database.Table, operation string) error
+}
+
+// checkRowLevelDML fails early when the target table cannot take the DML of the run.
+func checkRowLevelDML(cfg *Config, df *iop.Dataflow, tgtConn database.Connection) error {
+	if !cfg.needsRowLevelDML() {
+		return nil
+	}
+	checker, ok := tgtConn.Self().(rowLevelDMLChecker)
+	if !ok {
+		return nil
+	}
+
+	table, err := database.ParseTableName(cfg.Target.Object, tgtConn.GetType())
+	if err != nil {
+		return g.Error(err, "could not parse object table name")
+	}
+
+	operation := cfg.rowLevelDMLOperation(tgtConn.GetTemplateValue("variable.default_merge_strategy"))
+	return checker.CheckRowLevelDML(df.Context.Ctx, table, operation)
+}
+
+// lakeMaintainer is implemented by lake targets that can compact and expire a table
+type lakeMaintainer interface {
+	MaintainLake(ctx context.Context, table database.Table, opts database.LakeMaintenance) (database.LakeMaintenanceResult, error)
+}
+
+// lakeFileCounter is implemented by lake targets that can count the files of a table
+type lakeFileCounter interface {
+	LakeFileCount(table database.Table) (int, error)
+}
+
+// lakeHintedTables holds the tables that already got the maintenance hint
+var lakeHintedTables sync.Map
+
+// maintainLake runs the opt-in maintenance of the target table. It never fails the stream.
+func (t *TaskExecution) maintainLake(cfg *Config, tgtConn database.Connection) {
+	if cfg.Target.Options == nil || t.Context.Ctx.Err() != nil {
+		return
+	}
+
+	maintainer, ok := tgtConn.Self().(lakeMaintainer)
+	if !ok {
+		return
+	}
+
+	table, err := database.ParseTableName(cfg.Target.Object, tgtConn.GetType())
+	if err != nil {
+		g.Warn("lake maintenance of %s failed: %s", cfg.Target.Object, err)
+		return
+	}
+
+	opts := cfg.Target.Options.Maintenance
+	if !opts.Enabled() {
+		t.hintLakeMaintenance(tgtConn, table)
+		return
+	}
+
+	name := table.Schema + "." + table.Name
+	res, err := maintainer.MaintainLake(t.Context.Ctx, table, *opts)
+	switch {
+	case err != nil:
+		g.Warn("lake maintenance of %s failed: %s", name, err)
+	case res.Skipped != "":
+		g.Debug("lake maintenance: %s skipped (%s)", name, res.Skipped)
+	default:
+		lo.Ternary(IsContinuousRunMode(), g.Debug, g.Info)("lake maintenance: %s %s", name, res)
+	}
+}
+
+// hintLakeMaintenance logs one hint per table when it has many files and maintenance is off
+func (t *TaskExecution) hintLakeMaintenance(tgtConn database.Connection, table database.Table) {
+	counter, ok := tgtConn.Self().(lakeFileCounter)
+	if !ok {
+		return
+	}
+
+	key := tgtConn.GetType().String() + ":" + table.FullName()
+	if _, hinted := lakeHintedTables.Load(key); hinted {
+		return
+	}
+
+	count, err := counter.LakeFileCount(table)
+	if err != nil {
+		g.Debug("could not count files of %s: %s", table.FullName(), err)
+		return
+	}
+
+	if count > database.LakeMaintenanceHintFiles {
+		lakeHintedTables.Store(key, true)
+		g.Info("table %s has %d files. Set target option 'maintenance' to compact it and expire old snapshots.", table.FullName(), count)
+	}
+}
+
+// mergeTxChecker is a target that cannot always merge in one transaction
+type mergeTxChecker interface {
+	MergeInTx() bool
+}
+
+// mergeInTx reports whether the final write of the temp table path opens a
+// transaction. A merge by primary key into DuckDB 1.x runs without one.
+func mergeInTx(cfg *Config, tgtConn database.Connection) bool {
+	merge := len(cfg.Source.PrimaryKey()) > 0 &&
+		g.In(cfg.Mode, IncrementalMode, BackfillMode, ChangeCaptureMode)
+	if checker, ok := tgtConn.Self().(mergeTxChecker); ok && merge {
+		return checker.MergeInTx()
+	}
+	return true
+}
+
 // WriteToDb writes to a target DB
 // create temp table
 // load into temp table
 // insert / incremental / replace into target table
 func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn database.Connection) (cnt uint64, err error) {
 	defer t.PBar.Finish()
+
+	// runs after the final commit of every write path
+	defer func() {
+		if err == nil && cnt > 0 && !t.skipLakeMaintenance {
+			t.maintainLake(cfg, tgtConn)
+		}
+	}()
 
 	// Detect empty columns
 	if len(df.Columns) == 0 {
@@ -226,8 +378,22 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 		return t.writeToIcebergMerge(cfg, df, tgtConn)
 	}
 
+	if err = checkRowLevelDML(cfg, df, tgtConn); err != nil {
+		return 0, err
+	}
+
+	if !writeDirectly {
+		if err = checkGeneratedColumns(cfg, df, tgtConn); err != nil {
+			return 0, err
+		}
+	}
+
 	// set direct insert mode
 	directInsert := cfg.Target.Options.IsDirectInsert()
+	if !directInsert && cfg.duckDirectLoad(tgtConn) {
+		directInsert = true
+		g.Debug("loading %s directly in one transaction (no temp table)", cfg.Target.Object)
+	}
 
 	// write directly to the final table (no temp table)
 	if directInsert || writeDirectly {
@@ -346,7 +512,9 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 		}
 		t.Context.Map.Set(tmpDroppedKey, true)
 		g.LogError(conn.DropTable(tableTmp.FullName()))
-		conn.Close()
+		if conn != tgtConn || !t.keepTgtOpen {
+			conn.Close()
+		}
 	})
 
 	if err := t.checkTableDDLColumns(cfg, tgtConn, tableTmp, sampleData.Columns); err != nil {
@@ -465,9 +633,13 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 
 	// need to contain the final write in a transcation after data is loaded
 	txOptions = determineTxOptions(cfg, tgtConn.GetType())
-	if err := tgtConn.BeginContext(df.Context.Ctx, &txOptions); err != nil {
-		err = g.Error(err, "could not open transaction to write to final table")
-		return 0, err
+	if mergeInTx(cfg, tgtConn) {
+		if err := tgtConn.BeginContext(df.Context.Ctx, &txOptions); err != nil {
+			err = g.Error(err, "could not open transaction to write to final table")
+			return 0, err
+		}
+	} else {
+		g.Debug("merging into %s without a transaction (DuckDB 1.x)", targetTable.FullName())
 	}
 
 	defer tgtConn.Rollback() // rollback in case of error
@@ -475,7 +647,7 @@ func (t *TaskExecution) WriteToDb(cfg *Config, df *iop.Dataflow, tgtConn databas
 	setStage("5 - prepare-final")
 
 	// Prepare final table operations
-	if err = prepareFinal(t, cfg, tgtConn, targetTable, df); err != nil {
+	if err = prepareFinal(t, cfg, tgtConn, targetTable, df, false); err != nil {
 		err = g.Error(err, "error preparing final table")
 		return 0, err
 	}
@@ -608,9 +780,16 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 		return 0, err
 	}
 
+	// The DuckDB family loads in one sidecar transaction: prepareFinal creates
+	// the table in it, so a rollback leaves no new table.
+	duckTx := cfg.duckSidecarTarget(tgtConn)
+
 	// Create final table
-	if _, err := createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
-		return 0, err
+	createdNow := false
+	if !duckTx {
+		if createdNow, err = createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
+			return 0, err
+		}
 	}
 
 	df.Columns = sampleData.Columns
@@ -626,9 +805,17 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 	defer tgtConn.Rollback()
 
 	// Prepare final table operations & handlers
-	if err = prepareFinal(t, cfg, tgtConn, targetTable, df); err != nil {
+	if err = prepareFinal(t, cfg, tgtConn, targetTable, df, createdNow); err != nil {
 		err = g.Error(err, "error preparing final table")
 		return 0, err
+	}
+
+	// an append cannot compare the stream count with the table count
+	countBefore := int64(-1)
+	if duckTx && g.In(cfg.Mode, IncrementalMode, SnapshotMode) {
+		if countBefore, err = tgtConn.GetCount(targetTable.FullName()); err != nil {
+			return 0, g.Error(err, "could not get count from final table %s", targetTable.FullName())
+		}
 	}
 
 	if err := t.checkTableDDLColumns(cfg, tgtConn, targetTable, df.Columns); err != nil {
@@ -662,6 +849,31 @@ func (t *TaskExecution) writeToDbDirectly(cfg *Config, df *iop.Dataflow, tgtConn
 		tgtConn.Rollback()
 		err = g.Error(err, "could not insert into "+targetTable.FullName())
 		return 0, err
+	}
+
+	if duckTx {
+		if err = df.Err(); err != nil {
+			return 0, g.Error(err, "could not insert into "+targetTable.FullName())
+		}
+
+		// as the temp table path: no data leaves the final table as it was
+		if cnt == 0 && !cast.ToBool(os.Getenv("SLING_ALLOW_EMPTY_TABLES")) && !cast.ToBool(os.Getenv("SLING_ALLOW_EMPTY")) {
+			if err = tgtConn.Rollback(); err != nil {
+				return 0, g.Error(err, "could not roll back the load of "+targetTable.FullName())
+			}
+			g.Warn("no data or records found in stream. Nothing to do. To allow Sling to create empty tables, set SLING_ALLOW_EMPTY=TRUE")
+			return 0, nil
+		}
+
+		if countBefore >= 0 {
+			countAfter, err := tgtConn.GetCount(targetTable.FullName())
+			if err != nil {
+				return 0, g.Error(err, "could not get count from final table %s", targetTable.FullName())
+			} else if countAfter >= 0 && cast.ToUint64(countAfter-countBefore) != cnt {
+				err = g.Error("post-load row count check returned a mismatch on table %s: inserted (%d) != stream count (%d). Aborting", targetTable.FullName(), countAfter-countBefore, cnt)
+				return 0, err
+			}
+		}
 	}
 
 	// Sync columns and stats from stream processors (needed for incremental state)
@@ -774,8 +986,24 @@ func (t *TaskExecution) writeToIcebergMerge(cfg *Config, df *iop.Dataflow, tgtCo
 		return 0, g.Error(err, "could not set keys for "+targetTable.FullName())
 	}
 
-	if _, err := createTable(t, tgtConn, targetTable, sampleData, false); err != nil {
+	created, err := createTable(t, tgtConn, targetTable, sampleData, false)
+	if err != nil {
 		return 0, err
+	}
+
+	if !created {
+		if addNew := cfg.Target.Options.AddNewColumns; addNew != nil && *addNew {
+			if _, err := icebergConn.AddMissingColumns(targetTable, sampleData.Columns); err != nil {
+				return 0, g.Error(err, "could not add missing columns")
+			}
+		} else if missing, err := icebergConn.MissingColumns(targetTable, sampleData.Columns); err != nil {
+			g.Debug("could not check missing columns: %s", err.Error())
+		} else if len(missing) > 0 {
+			g.Warn(
+				"source columns %s are not in Iceberg table %s. Sling does not write them, because target_options.add_new_columns is false.",
+				strings.Join(missing.Names(), ", "), targetTable.FullName(),
+			)
+		}
 	}
 
 	df.Columns = sampleData.Columns
@@ -788,13 +1016,7 @@ func (t *TaskExecution) writeToIcebergMerge(cfg *Config, df *iop.Dataflow, tgtCo
 	df.Unpause()
 	t.SetProgress("streaming data (iceberg merge)")
 
-	data, err := df.Collect()
-	if err != nil {
-		return 0, g.Error(err, "could not collect Iceberg merge rows")
-	}
-	cnt = uint64(len(data.Rows))
-
-	ds := data.Stream()
+	ds := iop.MergeDataflow(df)
 	pk := cfg.Source.PrimaryKey()
 	if casing := cfg.Target.Options.ColumnCasing; casing != nil {
 		for i, col := range pk {
@@ -802,12 +1024,18 @@ func (t *TaskExecution) writeToIcebergMerge(cfg *Config, df *iop.Dataflow, tgtCo
 		}
 	}
 
-	merged, err := icebergConn.MergeStream(targetTable.FullName(), ds, pk, cfg.Target.Options.MergeStrategy)
+	batchRows := database.IcebergMergeBatchRowsDefault
+	if bl := cfg.Target.Options.BatchLimit; bl != nil {
+		batchRows = *bl
+	}
+
+	cnt, err = icebergConn.MergeStream(targetTable.FullName(), ds, database.IcebergMergeOptions{
+		PKFields:  pk,
+		Strategy:  cfg.Target.Options.MergeStrategy,
+		BatchRows: batchRows,
+	})
 	if err != nil {
 		return 0, g.Error(err, "could not merge into "+targetTable.FullName())
-	}
-	if merged > 0 {
-		cnt = merged
 	}
 
 	df.SyncColumns()
@@ -1156,11 +1384,13 @@ func prepareFinal(
 	tgtConn database.Connection,
 	targetTable database.Table,
 	df *iop.Dataflow,
+	createdNow bool,
 ) error {
 
 	// Handle Full Refresh Mode: Drop the target table if it exists
 	// Don't drop if full refreshing with range, will already have been dropped
-	if cfg.Mode == FullRefreshMode && !t.Config.IsFullRefreshWithChunking() {
+	// Don't drop a table that this run just made (a drop can be denied)
+	if cfg.Mode == FullRefreshMode && !createdNow && !t.Config.IsFullRefreshWithChunking() {
 		if err := tgtConn.DropTable(targetTable.FullName()); err != nil {
 			return g.Error(err, "could not drop table "+targetTable.FullName())
 		}

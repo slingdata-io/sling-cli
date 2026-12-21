@@ -218,8 +218,8 @@
         },
         "duckdb_version": {
           "type": "string",
-          "description": "DuckDB CLI version to use",
-          "examples": ["2.0.0", "1.5.5"]
+          "description": "DuckDB CLI version. Default: from an existing file (1.5.5 for a 1.x file, 2.0.1 for a 2.x file), else 2.0.1. MotherDuck default: 1.5.5.",
+          "examples": ["2.0.1", "1.5.5"]
         },
         "extensions": {
           "type": "array",
@@ -249,8 +249,13 @@
         },
         "copy_method": {
           "type": "string",
-          "description": "Deprecated: use copy_format",
-          "enum": ["csv_files", "csv_http", "arrow_http", "named_pipes"]
+          "description": "How an Arrow import reaches DuckDB: arrow_file (temp Arrow files, the default) or arrow_http (a local HTTP server). csv_files, csv_http and named_pipes are deprecated: use copy_format",
+          "enum": ["arrow_file", "arrow_http", "csv_files", "csv_http", "named_pipes"]
+        },
+        "http_spool": {
+          "type": "string",
+          "description": "Bytes of an HTTP import batch that Sling keeps for a second read: file (all, the default for MotherDuck and csv) or memory (the first 16 MB)",
+          "enum": ["file", "memory"]
         }
       }
     },
@@ -1684,7 +1689,7 @@
         },
         "data_inlining_limit": {
           "type": "number",
-          "description": "Row limit for DATA_INLINING_ROW_LIMIT"
+          "description": "Row limit for DATA_INLINING_ROW_LIMIT. DuckLake inlines below 10 rows by default. For change-capture streams with maintenance compact, Sling uses 10000 when not set."
         },
         "copy_format": {
           "type": "string",
@@ -1694,11 +1699,17 @@
         },
         "copy_method": {
           "type": "string",
-          "description": "Deprecated: use copy_format",
+          "description": "How an Arrow import reaches DuckDB: arrow_file (temp Arrow files, the default) or arrow_http (a local HTTP server). csv_http is deprecated: use copy_format",
           "enum": [
-            "csv_http",
-            "arrow_http"
+            "arrow_file",
+            "arrow_http",
+            "csv_http"
           ]
+        },
+        "http_spool": {
+          "type": "string",
+          "description": "Bytes of an HTTP import batch that Sling keeps for a second read: file (all, the default for csv) or memory (the first 16 MB)",
+          "enum": ["file", "memory"]
         },
         "schema": {
           "type": "string",
@@ -1719,7 +1730,8 @@
         },
         "duckdb_version": {
           "type": "string",
-          "description": "DuckDB CLI version to use"
+          "description": "DuckDB CLI version. Default: from an existing duckdb catalog file (1.5.5 for a 1.x file, 2.0.1 for a 2.x file), else 2.0.1.",
+          "examples": ["2.0.1", "1.5.5"]
         },
         "extensions": {
           "type": "array",
@@ -1835,6 +1847,24 @@
           "type": "string",
           "description": "Default schema",
           "default": "main"
+        },
+        "format_version": {
+          "type": "integer",
+          "description": "Iceberg table format version for tables that sling creates. Athena engine v3 cannot read v3 tables.",
+          "default": 2,
+          "enum": [
+            2,
+            3
+          ]
+        },
+        "merge_engine": {
+          "type": "string",
+          "description": "Engine for incremental and CDC merges. duckdb: REST and S3 Tables only; writes positional deletes through the DuckDB iceberg extension",
+          "default": "go",
+          "enum": [
+            "go",
+            "duckdb"
+          ]
         },
         "rest_uri": {
           "type": "string",

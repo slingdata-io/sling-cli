@@ -479,6 +479,12 @@ func (conn *ClickhouseConn) BulkImportStream(tableFName string, ds *iop.Datastre
 		return conn.adbc.BulkImportStream(tableFName, ds)
 	}
 
+	return conn.InsertBatchStream(tableFName, ds)
+}
+
+// InsertBatchStream inserts a stream through the native driver. The
+// use_bulk: false load shares this row loop with the bulk load.
+func (conn *ClickhouseConn) InsertBatchStream(tableFName string, ds *iop.Datastream) (count uint64, err error) {
 	var columns iop.Columns
 
 	table, err := ParseTableName(tableFName, conn.GetType())
@@ -925,39 +931,6 @@ func (conn *ClickhouseConn) GenerateMergeSQL(srcTable string, tgtTable string, p
 // ClickHouse only supports insert and delete_insert strategies (no native MERGE support).
 func (conn *ClickhouseConn) GenerateMergeSQLWithStrategy(srcTable string, tgtTable string, pkFields []string, strategy *MergeStrategy) (sql string, err error) {
 	return conn.BaseConn.GenerateMergeSQLWithStrategy(srcTable, tgtTable, pkFields, strategy)
-}
-
-var count = 0
-
-func processClickhouseInsertRow(columns iop.Columns, row []any) []any {
-	for i := range row {
-		col := columns[i]
-		switch {
-		case col.Type == iop.DecimalType:
-			sVal := cast.ToString(row[i])
-			if sVal != "" {
-				val, err := decimal.NewFromString(sVal)
-				if !g.LogError(err, "could not convert value `%s` for clickhouse decimal", sVal) {
-					row[i] = val
-				}
-			} else {
-				row[i] = nil
-			}
-		// case col.Type == iop.JsonType:
-		// 	sVal := cast.ToString(row[i])
-		// 	val := chcol.NewJSON()
-		// 	err := val.Scan(sVal)
-		// 	if !g.LogError(err, "could not convert value `%s` for clickhouse JSON", sVal) {
-		// 		row[i] = val
-		// 	} else {
-		// 		row[i] = nil
-		// 	}
-		case col.Type == iop.FloatType:
-			row[i] = cast.ToFloat64(row[i])
-		}
-	}
-	count++
-	return row
 }
 
 func (conn *ClickhouseConn) GetNativeType(col iop.Column) (nativeType string, err error) {

@@ -555,6 +555,7 @@ func (c *Connection) setUseADBC() {
 		dbio.TypeDbSnowflake,
 		dbio.TypeDbSQLite,
 		dbio.TypeDbDuckDb,
+		dbio.TypeDbDuckLake,
 		dbio.TypeDbBigQuery,
 		dbio.TypeDbMySQL,
 		dbio.TypeDbTrino,
@@ -1659,6 +1660,16 @@ func ParseLocation(location string) (conn Connection, objectExpr string, err err
 }
 
 // LoadAPISpec loads the spec from the spec location
+// APISpecName gives the lower case name of an official spec, or `custom`
+// for a file, URL, location or inline spec. It never gives a path or a URL.
+func APISpecName(specIdentifier string) string {
+	specIdentifier = strings.TrimSpace(specIdentifier)
+	if specIdentifier == "" || strings.ContainsAny(specIdentifier, "/\\:\n") {
+		return "custom"
+	}
+	return strings.ToLower(specIdentifier)
+}
+
 func LoadAPISpec(specIdentifier string) (spec api.Spec, err error) {
 
 	if specIdentifier == "" {

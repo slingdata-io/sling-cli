@@ -1,12 +1,14 @@
 package env
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/flarco/g"
+	"github.com/slingdata-io/sling-cli/core/secrets"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1204,6 +1206,99 @@ connections:
 	_ = loc
 }
 
+func TestEnvFileEditorGetSkipsEnvKeys(t *testing.T) {
+	path := editTestPath(t, []byte(`connections:
+  PG_PROD:
+    type: postgres
+    password: ${PG_PROD_PASSWORD}
+env:
+  PG_PROD_PASSWORD: secret
+`))
+	e, err := LoadEnvEditor(path)
+	require.NoError(t, err)
+	_, loc, found := e.Get("PG_PROD")
+	require.True(t, found)
+	assert.Empty(t, loc.Missing)
+}
+
+func TestEnvFileEditorEnv(t *testing.T) {
+	path := editTestPath(t, []byte(`connections:
+  PG_PROD:
+    type: postgres
+env:
+  A: one
+  B: ${A}
+`))
+	e, err := LoadEnvEditor(path)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"A": "one", "B": "${A}"}, e.Env())
+
+	path = editTestPath(t, []byte("variables:\n  V: legacy\n"))
+	e, err = LoadEnvEditor(path)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"V": "legacy"}, e.Env())
+}
+
+func TestLookupConnectionSkipsEnvBlockRefs(t *testing.T) {
+	body := `connections:
+  PG:
+    type: postgres
+    host: ${A}
+    user: ${B}
+    password: ${C}
+    database: ${E}
+    port: ${F}
+env:
+  A: plain
+  C: ${D}
+  E: ""
+variables:
+  F: legacy
+`
+	loc, err := LookupConnectionBody(body, "PG", "env.yaml")
+	require.NoError(t, err)
+	got := map[string]int{}
+	for _, m := range loc.Missing {
+		got[m.Var] = m.Line
+	}
+	assert.Equal(t, map[string]int{"B": 5, "C": 6, "E": 7, "F": 8}, got)
+
+	// no env block: the legacy variables block counts
+	body = `connections:
+  PG:
+    type: postgres
+    port: ${F}
+variables:
+  F: legacy
+`
+	loc, err = LookupConnectionBody(body, "PG", "env.yaml")
+	require.NoError(t, err)
+	assert.Empty(t, loc.Missing)
+}
+
+func TestOAuthAppsFor(t *testing.T) {
+	apps := OAuthApps{
+		"gmail":       {"client_id": "g"},
+		"hubspot":     {"client_id": "h"},
+		"hubspot-dev": {"client_id": "hd"},
+	}
+	for spec, want := range map[string]string{
+		"gmail":       "g",
+		"GMAIL":       "g",
+		"gmail-dev":   "g",
+		"hubspot-dev": "hd",
+		"hubspot":     "h",
+	} {
+		app, ok := apps.For(spec)
+		require.True(t, ok, spec)
+		assert.Equal(t, want, app["client_id"], spec)
+	}
+	for _, spec := range []string{"", "stripe-dev", "https://example.com/gmail.yaml"} {
+		_, ok := apps.For(spec)
+		assert.False(t, ok, spec)
+	}
+}
+
 func TestWriteRefusesInvalidEnvFile(t *testing.T) {
 	cases := map[string]string{
 		"tab":        "connections:\n  PG1:\n\t host: h\n    type: postgres\n",
@@ -1522,4 +1617,41 @@ func TestChildEnv(t *testing.T) {
 
 	SetFrozenPythonSettingsForTest("")
 	assert.NotContains(t, ChildEnv(nil), "SLING_PYTHON_SETTINGS")
+}
+
+func TestResolveSecretEnvHostIsolated(t *testing.T) {
+	SetHostIsolated(true, "test")
+	t.Cleanup(func() { SetHostIsolated(false, "") })
+
+	secretFile := filepath.Join(t.TempDir(), "secret.txt")
+	require.NoError(t, os.WriteFile(secretFile, []byte("top-secret"), 0600))
+
+	got, err := ResolveSecretEnv(context.Background(), map[string]any{"K": "ref+file://" + secretFile})
+	require.NoError(t, err)
+	assert.Equal(t, "ref+file://"+secretFile, got["K"])
+
+	got = ExpandConfigEnv(map[string]any{"H": "${HOME}"})
+	assert.Equal(t, "${HOME}", got["H"])
+	assert.True(t, secrets.CurrentPolicy().DenyAll)
+
+	SetHostIsolated(false, "")
+	assert.False(t, secrets.CurrentPolicy().DenyAll)
+	t.Setenv("ZZ_EXPAND_TEST", "val")
+	got = ExpandConfigEnv(map[string]any{"H": "${ZZ_EXPAND_TEST}"})
+	assert.Equal(t, "val", got["H"])
+}
+
+func TestLoadSlingEnvFileBodyHostIsolated(t *testing.T) {
+	SetHostIsolated(true, "test")
+	t.Cleanup(func() {
+		SetHostIsolated(false, "")
+		os.Unsetenv("ZZ_TEST_ISOLATED")
+	})
+
+	ef, err := LoadSlingEnvFileBody("env:\n  ZZ_TEST_ISOLATED: x\n  Q: ${HOME}\n")
+	require.NoError(t, err)
+	_, set := os.LookupEnv("ZZ_TEST_ISOLATED")
+	assert.False(t, set)
+	assert.Equal(t, "${HOME}", ef.Env["Q"])
+	assert.Equal(t, "x", ef.Env["ZZ_TEST_ISOLATED"])
 }

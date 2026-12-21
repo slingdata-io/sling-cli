@@ -12,6 +12,7 @@ import (
 	"github.com/flarco/g"
 	"github.com/samber/lo"
 	"github.com/slingdata-io/sling-cli/core/env"
+	"github.com/slingdata-io/sling-cli/core/secrets"
 	"github.com/spf13/cast"
 	"gopkg.in/yaml.v3"
 )
@@ -73,14 +74,14 @@ func LoadPipelineConfig(content string, overlay ...map[string]string) (pipeline 
 		return
 	}
 
+	if err = secrets.CheckInvalidRefs(m); err != nil {
+		return
+	}
+
 	// parse env & expand variables
 	var Env map[string]any
 	g.Unmarshal(g.Marshal(m["env"]), &Env)
-	for k, v := range Env {
-		if s, ok := v.(string); ok {
-			Env[k] = os.ExpandEnv(s)
-		}
-	}
+	Env = env.ExpandConfigEnv(Env)
 
 	// overlay values (job variables / --env) win over the file env
 	Env = lo.Ternary(Env == nil, map[string]any{}, Env)

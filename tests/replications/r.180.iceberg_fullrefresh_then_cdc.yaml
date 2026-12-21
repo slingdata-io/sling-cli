@@ -1,0 +1,93 @@
+# A table made by full-refresh (no primary_key) has optional columns and no
+# identifier fields. The next incremental+PK run must merge into it on R2.
+source: postgres
+target: '{target}'
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        DROP TABLE IF EXISTS public.iceberg_fr_cdc_src;
+        CREATE TABLE public.iceberg_fr_cdc_src (
+          id int,
+          name text,
+          amount int,
+          updated_at timestamp
+        );
+        INSERT INTO public.iceberg_fr_cdc_src (id, name, amount, updated_at) VALUES
+          (1, 'Alice', 100, '2020-01-01 00:00:00'),
+          (2, 'Bob', 200, '2020-01-01 00:00:00'),
+          (3, 'Carol', 300, '2020-01-01 00:00:00'),
+          (4, 'Dave', 400, '2020-01-01 00:00:00'),
+          (5, 'Erin', 500, '2020-01-01 00:00:00');
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: check
+      id: target_check
+      check: lower(target.name) != "iceberg_gcp" && lower(target.name) != "iceberg_sql" && lower(target.name) != "iceberg_glue"
+      failure_message: skipping duckdb verify for {target.name}
+      on_failure: break
+
+    - type: query
+      connection: '{target}'
+      query: |
+        select count(*) as cnt, count(distinct id) as did,
+               count(*) filter (where id = 1) as id1,
+               count(*) filter (where id = 6) as id6,
+               count(*) filter (where id = 4) as id4,
+               count(*) filter (where id = 3 and name = 'Carol Again') as id3,
+               count(*) filter (where id = 2 and name = 'Bob Updated') as id2
+        from iceberg_catalog.public.iceberg_fr_cdc
+      into: counts
+
+    - type: log
+      message: 'iceberg fr cdc counts => { store.counts[0] }'
+
+    - type: check
+      check: int_parse(store.counts[0].cnt) == 5 && int_parse(store.counts[0].did) == 5
+      message: 'expected 5 distinct rows, got {store.counts[0]}'
+
+    - type: check
+      check: int_parse(store.counts[0].id1) == 0 && int_parse(store.counts[0].id6) == 1
+      message: 'id=1 should be deleted and id=6 inserted, got {store.counts[0]}'
+
+    - type: check
+      check: int_parse(store.counts[0].id3) == 1 && int_parse(store.counts[0].id2) == 1
+      message: 'id=3 should be deleted then inserted once and id=2 should be updated, got {store.counts[0]}'
+
+    - type: check
+      check: int_parse(store.counts[0].id4) == 1
+      message: 'id=4 was in the seed and is replayed as an insert, it must stay one row, got {store.counts[0]}'
+
+streams:
+  seed:
+    sql: select id, name, amount, updated_at from public.iceberg_fr_cdc_src
+    object: public.iceberg_fr_cdc
+    mode: full-refresh
+
+  cdc_events:
+    sql: |
+      SELECT * FROM (
+        SELECT 1 as id, 'Alice Updated' as name, 150 as amount, now() as updated_at, 'U' as _sling_synced_op, 1::bigint as _sling_cdc_seq
+        UNION ALL SELECT 1, 'Alice Updated', 150, now(), 'D', 2
+        UNION ALL SELECT 2, 'Bob Updated', 250, now(), 'U', 3
+        UNION ALL SELECT 3, 'Carol', 300, now(), 'D', 4
+        UNION ALL SELECT 3, 'Carol Again', 300, now(), 'I', 5
+        UNION ALL SELECT 6, 'Frank', 600, now(), 'I', 6
+        UNION ALL SELECT 4, 'Dave', 400, now(), 'I', 7
+      ) e
+      where {incremental_where_cond}
+    object: public.iceberg_fr_cdc
+    mode: incremental
+    primary_key: [id]
+    update_key: updated_at
+    target_options:
+      merge_strategy: change_capture
+
+env:
+  target: ${TARGET}

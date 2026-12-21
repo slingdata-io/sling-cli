@@ -216,6 +216,12 @@ func TestSecretRefEmbeddedURL(t *testing.T) {
 }
 
 func TestSecretRefSlingProvider(t *testing.T) {
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "pw.txt")
+	keyFile := filepath.Join(dir, "key.txt")
+	require.NoError(t, os.WriteFile(pwFile, []byte("pw-sling-1\n"), 0600))
+	require.NoError(t, os.WriteFile(keyFile, []byte("env-val-1\n"), 0600))
+
 	t.Setenv("ENV_YAML", `
 connections:
   SLING_SRC_PG:
@@ -223,7 +229,7 @@ connections:
     host: h1
     user: u1
     database: d1
-    password: ref+exec://echo?arg=pw-sling-1
+    password: ref+file://`+pwFile+`
     options:
       nested:
         key: deep-value
@@ -238,7 +244,7 @@ connections:
     database: d
     password: ref+sling://connections/sling_self/host
 `)
-	t.Setenv("SLING_T_KEY", "ref+exec://echo?arg=env-val-1")
+	t.Setenv("SLING_T_KEY", "ref+file://"+keyFile)
 	t.Setenv("SLING_T_LOOP", "ref+sling://env/SLING_T_LOOP")
 	GetLocalConns(true)
 

@@ -24,6 +24,7 @@ import (
 	"github.com/slingdata-io/sling-cli/core/dbio/filesys"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
 	"github.com/slingdata-io/sling-cli/core/env"
+	"github.com/slingdata-io/sling-cli/core/secrets"
 	"github.com/spf13/cast"
 	"gopkg.in/yaml.v2"
 )
@@ -1934,14 +1935,14 @@ func UnmarshalReplication(replicYAML string) (config ReplicationConfig, err erro
 		return
 	}
 
+	if err = secrets.CheckInvalidRefs(m); err != nil {
+		return
+	}
+
 	// parse env & expand variables
 	var Env map[string]any
 	g.Unmarshal(g.Marshal(m["env"]), &Env)
-	for k, v := range Env {
-		if s, ok := v.(string); ok {
-			Env[k] = os.ExpandEnv(s)
-		}
-	}
+	Env = env.ExpandConfigEnv(Env)
 
 	// replace variables across the yaml file
 	Env = lo.Ternary(Env == nil, map[string]any{}, Env)

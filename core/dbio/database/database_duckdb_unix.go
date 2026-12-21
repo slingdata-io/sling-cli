@@ -20,7 +20,16 @@ func (conn *DuckDbConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (cou
 	if conn.useADBC() {
 		// the CLI import paths below read the CSV through the CLI session,
 		// which cannot share the instance file with the ADBC handle
+		if err = conn.applyADBCSession(conn.Context().Ctx); err != nil {
+			return 0, err
+		}
 		return conn.adbc.BulkImportFlow(tableFName, df)
+	}
+	if files := df.ArrowFiles(); len(files) > 0 {
+		return conn.importArrowFiles(tableFName, df, files)
+	}
+	if df.ArrowOnly() {
+		return conn.importArrowLane(tableFName, df)
 	}
 	// the deprecated copy_method values csv_files and named_pipes select a
 	// csv transport of their own
@@ -37,7 +46,7 @@ func (conn *DuckDbConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (cou
 	if err != nil {
 		return 0, err
 	}
-	return conn.importViaHTTP(tableFName, df, format)
+	return conn.importViaStream(tableFName, df, format)
 }
 
 func (conn *DuckDbConn) importViaNamedPipe(tableFName string, df *iop.Dataflow) (count uint64, err error) {

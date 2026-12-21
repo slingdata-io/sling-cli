@@ -18,6 +18,95 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInfinityHint(t *testing.T) {
+	counts := map[string]int64{"tgl": 2, "d": 1}
+	chErr := `clickhouse [AppendRow]: d parsing time "infinity" as "2006-01-02": cannot parse "infinity" as "2006"`
+
+	t.Run("failure on clickhouse names target, columns and transform", func(t *testing.T) {
+		hint := infinityHint(counts, dbio.TypeDbClickhouse, chErr)
+		assert.Contains(t, hint, "Sling cannot load them into clickhouse")
+		assert.Contains(t, hint, "This may be the cause of the error")
+		assert.Contains(t, hint, `column "d": 1 value`)
+		assert.Contains(t, hint, `column "tgl": 2 values`)
+		assert.Less(t, strings.Index(hint, `column "d"`), strings.Index(hint, `column "tgl"`))
+		assert.Contains(t, hint, `- d: 'nullif(value, "infinity", "-infinity")'`)
+		assert.Contains(t, hint, `- tgl: 'nullif(value, "infinity", "-infinity")'`)
+		assert.Equal(t, 2, strings.Count(hint, "nullif(value, \"infinity\", \"-infinity\")'"))
+		assert.Contains(t, hint, "2099-12-31")
+		assert.Contains(t, hint, "https://docs.slingdata.io/concepts/replication/transforms")
+	})
+
+	t.Run("known date errors give a hint", func(t *testing.T) {
+		for tgt, errText := range map[dbio.Type]string{
+			dbio.TypeDbMySQL:     "Error 1292 (22007): Incorrect date value: '0000-00-00' for column 'd' at row 1",
+			dbio.TypeDbSQLServer: "Invalid character value for cast specification",
+			dbio.TypeDbPostgres:  `COPY from stdin failed: unable to encode "infinity" into binary format for date (OID 1082)`,
+		} {
+			hint := infinityHint(counts, tgt, errText)
+			assert.Contains(t, hint, "Sling cannot load them into "+tgt.String(), errText)
+			assert.Contains(t, hint, "nullif(value", errText)
+		}
+	})
+
+	t.Run("unrelated error gives no hint", func(t *testing.T) {
+		assert.Empty(t, infinityHint(counts, dbio.TypeDbClickhouse, "dial tcp 127.0.0.1:9000: connect: connection refused"))
+		assert.Empty(t, infinityHint(nil, dbio.TypeDbClickhouse, "dial tcp 127.0.0.1:9000: connect: connection refused"))
+	})
+
+	t.Run("sqlite, d1 and non-database targets give no hint", func(t *testing.T) {
+		assert.Empty(t, infinityHint(counts, dbio.TypeDbSQLite, chErr))
+		assert.Empty(t, infinityHint(counts, dbio.TypeDbD1, ""))
+		assert.Empty(t, infinityHint(counts, dbio.TypeFileS3, ""))
+	})
+
+	t.Run("success gives the warning wording", func(t *testing.T) {
+		for _, tgt := range []dbio.Type{dbio.TypeDbDuckDb, dbio.TypeDbClickhouse} {
+			hint := infinityHint(counts, tgt, "")
+			assert.Contains(t, hint, "The target may keep wrong dates")
+			assert.NotContains(t, hint, "cause of the error")
+			assert.Contains(t, hint, `column "tgl": 2 values`)
+		}
+		assert.Empty(t, infinityHint(nil, dbio.TypeDbDuckDb, ""))
+	})
+
+	t.Run("arrow sentinel gives a general hint", func(t *testing.T) {
+		for _, errText := range []string{
+			`Input value -2147472692 of a column "d" is out of allowed Date32 range`,
+			`Input value 2147483647 of a column "d" is out of allowed Date32 range`,
+		} {
+			hint := infinityHint(nil, dbio.TypeDbClickhouse, errText)
+			assert.Contains(t, hint, "Sling cannot load them into clickhouse")
+			assert.NotContains(t, hint, "column ")
+			assert.NotContains(t, hint, "nullif")
+		}
+		assert.Empty(t, infinityHint(nil, dbio.TypeDbClickhouse, "Input value 5 of a column is out of allowed Date32 range"))
+		assert.Empty(t, infinityHint(nil, dbio.TypeDbClickhouse, "connection error 2147483647"))
+	})
+
+	t.Run("task without a dataflow uses the error text", func(t *testing.T) {
+		task := &TaskExecution{Config: &Config{}, Err: g.Error("Input value -2147472692 is out of allowed Date32 range")}
+		task.Config.TgtConn.Type = dbio.TypeDbClickhouse
+		assert.Contains(t, task.infinityHint(), "Sling cannot load them into clickhouse")
+
+		task.Err = nil
+		assert.Empty(t, task.infinityHint())
+	})
+
+	t.Run("hint shows in every error text", func(t *testing.T) {
+		hint := infinityHint(counts, dbio.TypeDbClickhouse, chErr)
+
+		err := appendErrHint(g.Error(g.Error(chErr), "could not load"), hint)
+		assert.Contains(t, err.Error(), hint)
+		assert.Contains(t, g.ErrMsgSimple(err), hint)
+		assert.Contains(t, err.(*g.ErrType).Debug(), hint)
+		assert.Contains(t, err.Error(), "could not load")
+
+		err = appendErrHint(assert.AnError, hint)
+		assert.Contains(t, err.Error(), assert.AnError.Error())
+		assert.Contains(t, g.ErrMsgSimple(err), hint)
+	})
+}
+
 func TestErrorHelper(t *testing.T) {
 	maxLineSizeErr := g.Error("Invalid Input Error: CSV Error on Line: 2\nMaximum line size of 2000000 bytes exceeded. Actual Size:5022477 bytes.")
 	csvErr := g.Error("Invalid Input Error: CSV Error on Line: 2\nsome other serialization error")
@@ -50,15 +139,18 @@ func TestErrorHelper(t *testing.T) {
 
 	t.Run("duckdb 2.0 hints", func(t *testing.T) {
 		cases := map[string]string{
-			"IO Error: Trying to read a database file with version number 999, but we can only read versions between 64 and 68.\nThe database file was created with an newer version of DuckDB.": "storage_version",
-			"Binder Error: Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax":                                                                                    "lambda x: x + 1",
-			"Invalid Input Error: MERGE INTO command cannot affect the same target row more than once.":                                                                                          "duplicate primary key",
-			"Not implemented Error: Only DuckLake versions 0.1 to 1.0 are supported":                                                                                                             "migrate the DuckLake catalog",
-			`Error opening "c.ducklake": file was written with a storage version greater than the latest version supported by this DuckDB instance.`:                                             "writes to a catalog that is a DuckDB file",
+			"IO Error: Trying to read a database file with version number 999, but we can only read versions between 64 and 68.\nThe database file was created with an newer version of DuckDB.":                "Sling picks the DuckDB version from the file",
+			"Binder Error: Deprecated lambda arrow (->) detected. Please transition to the new lambda syntax":                                                                                                   "lambda x: x + 1",
+			"Invalid Input Error: MERGE INTO command cannot affect the same target row more than once.":                                                                                                         "duplicate primary key",
+			"Not implemented Error: Only DuckLake versions 0.1 to 1.0 are supported":                                                                                                                            "migrate the DuckLake catalog",
+			`Error opening "c.ducklake": file was written with a storage version greater than the latest version supported by this DuckDB instance.`:                                                            "DuckDB 1.x cannot open a DuckLake catalog that is a DuckDB file",
+			"Invalid Input Error: DuckLake catalog version mismatch: catalog version is 1.1, but the extension requires version 1.0. To automatically migrate, set AUTOMATIC_MIGRATION to TRUE when attaching.": "made or migrated this DuckLake catalog",
+			"cannot initialize database with storage version 7 - which is lower than what the database itself uses (69)":                                                                                        "Remove `storage_version`",
 		}
 		for msg, want := range cases {
 			assert.Contains(t, ErrorHelper(g.Error(msg), dbio.TypeDbDuckDb), want, msg)
 		}
+		assert.Contains(t, ErrorHelper(g.Error("IO Error: Trying to read a database file with version number 999, but we can only read versions between 64 and 68.\nThe database file was created with an newer version of DuckDB."), dbio.TypeDbDuckDb), "storage_version: v1.5.0")
 	})
 }
 
@@ -248,10 +340,18 @@ func TestCDCTruncateSQL(t *testing.T) {
 	})
 
 	t.Run("unsupported_targets_have_no_template", func(t *testing.T) {
-		for _, ty := range []dbio.Type{dbio.TypeDbProton, dbio.TypeDbAthena} {
+		for _, ty := range []dbio.Type{dbio.TypeDbProton} {
 			assert.Empty(t, tmplOf(ty, "core.cdc_truncate"), ty)
 			assert.Empty(t, tmplOf(ty, "core.cdc_truncate_soft"), ty)
 		}
+	})
+
+	t.Run("athena_deletes_with_dml", func(t *testing.T) {
+		assert.Equal(t, "delete from s.t", g.R(tmplOf(dbio.TypeDbAthena, "core.cdc_truncate"), "table", "s.t"))
+		soft := g.R(tmplOf(dbio.TypeDbAthena, "core.cdc_truncate_soft"), "table", "s.t")
+		assert.True(t, strings.HasPrefix(soft, "update s.t set "))
+		assert.Contains(t, soft, "cast(current_timestamp as timestamp(6))")
+		assert.NotContains(t, soft, "{")
 	})
 
 	t.Run("sqlite_empties_the_table", func(t *testing.T) {

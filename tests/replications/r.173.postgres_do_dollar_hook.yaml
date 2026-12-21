@@ -1,0 +1,72 @@
+# Postgres DO $$ ... $$ block in a post hook
+# ParseSQLMultiStatements splits on ";" in the $$ body, and Postgres
+# answers "unterminated dollar-quoted string" (SQLSTATE 42601).
+
+source: POSTGRES
+target: POSTGRES
+
+hooks:
+  start:
+    - type: query
+      connection: '{source.name}'
+      query: |
+        drop table if exists public.do_dollar_src;
+        drop table if exists public.do_dollar_tgt;
+        drop table if exists public.do_dollar_log;
+        create table public.do_dollar_src (id int, name text);
+        insert into public.do_dollar_src values (1, 'a'), (2, 'b');
+        create table public.do_dollar_log (step text);
+
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: select step from public.do_dollar_log order by step
+      into: result
+
+    - type: log
+      message: 'result => {store.result}'
+
+    - type: check
+      check: length(store.result) == 2 && store.result[0].step == "analyzed" && store.result[1].step == "tagged"
+      failure_message: 'both DO blocks must run, got {store.result}'
+
+    - type: query
+      connection: '{target.name}'
+      query: |
+        drop table if exists public.do_dollar_src;
+        drop table if exists public.do_dollar_tgt;
+        drop table if exists public.do_dollar_log;
+
+    - type: log
+      message: 'postgres DO dollar hook PASSED'
+
+streams:
+  public.do_dollar_src:
+    object: public.do_dollar_tgt
+    mode: full-refresh
+    hooks:
+      post:
+        # the shape from the customer report
+        - type: query
+          connection: '{target.name}'
+          query: |
+            DO $$
+            BEGIN
+              IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'do_dollar_tgt') THEN
+                ANALYZE "public"."do_dollar_tgt";
+                INSERT INTO public.do_dollar_log VALUES ('analyzed');
+              END IF;
+            END $$;
+
+        # tagged dollar quote
+        - type: query
+          connection: '{target.name}'
+          query: |
+            DO $body$
+            BEGIN
+              INSERT INTO public.do_dollar_log VALUES ('tagged');
+            END $body$;

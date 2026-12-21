@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/segmentio/ksuid"
 	"github.com/spf13/cast"
+	"golang.org/x/term"
 )
 
 var (
@@ -143,6 +144,59 @@ func HomeBinDir() string {
 // IsInteractiveTerminal checks if the current process is running in an interactive terminal
 func IsInteractiveTerminal() bool {
 	return isatty.IsTerminal(os.Stderr.Fd()) || isatty.IsCygwinTerminal(os.Stderr.Fd())
+}
+
+// AgentEnvVars are the variables that AI coding agents set in their shell.
+var AgentEnvVars = []string{"CLAUDECODE", "AI_AGENT", "OPENCODE", "OPENCODE_SESSION"}
+
+// InputPolicy decides if the CLI may ask a person a question.
+type InputPolicy struct {
+	stdinTTY, stderrTTY, runner bool
+	getenv                      func(string) string
+}
+
+// NewInputPolicy reads the terminal and the process state.
+func NewInputPolicy() InputPolicy {
+	return InputPolicy{
+		stdinTTY:  term.IsTerminal(int(os.Stdin.Fd())),
+		stderrTTY: IsInteractiveTerminal(),
+		runner:    IsRunnerMode || IsThreadChild,
+		getenv:    os.Getenv,
+	}
+}
+
+// CanPrompt is true when a person can answer. Otherwise reason says why not.
+func (p InputPolicy) CanPrompt() (ok bool, reason string) {
+	switch {
+	case cast.ToBool(p.getenv("SLING_NO_INPUT")):
+		return false, "no_input"
+	case p.runner:
+		return false, "runner"
+	case p.getenv("CI") != "" && !strings.EqualFold(p.getenv("CI"), "false") && p.getenv("CI") != "0":
+		return false, "ci"
+	case p.Agent() != "":
+		return false, "agent"
+	case !p.stdinTTY || !p.stderrTTY:
+		return false, "no_tty"
+	}
+	return true, ""
+}
+
+// WithTTY returns a copy that sees stdin and stderr as terminals (or not).
+// Tests use it.
+func (p InputPolicy) WithTTY(on bool) InputPolicy {
+	p.stdinTTY, p.stderrTTY = on, on
+	return p
+}
+
+// Agent returns the first agent variable that has a value, or "".
+func (p InputPolicy) Agent() string {
+	for _, k := range AgentEnvVars {
+		if p.getenv(k) != "" {
+			return k
+		}
+	}
+	return ""
 }
 
 func SetTelVal(key string, value any) {
@@ -586,4 +640,31 @@ func CleanConnData(data map[string]any, line string) string {
 		line = strings.ReplaceAll(line, val, "***")
 	}
 	return line
+}
+
+// OAuthApps holds the OAuth app secrets, keyed by connector name.
+type OAuthApps map[string]map[string]any
+
+// For returns the app of a spec name. It tries the exact name (no case), then
+// the name without a "-dev" suffix. A URL spec has no app.
+func (a OAuthApps) For(spec string) (app map[string]any, ok bool) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || strings.Contains(spec, "/") {
+		return nil, false
+	}
+	find := func(name string) (map[string]any, bool) {
+		for key, app := range a {
+			if strings.EqualFold(key, name) {
+				return app, true
+			}
+		}
+		return nil, false
+	}
+	if app, ok = find(spec); ok {
+		return app, true
+	}
+	if base, found := strings.CutSuffix(strings.ToLower(spec), "-dev"); found && base != "" {
+		return find(base)
+	}
+	return nil, false
 }

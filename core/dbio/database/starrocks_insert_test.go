@@ -41,7 +41,6 @@ func TestStarRocksInsertBatchStreamBatchLimit(t *testing.T) {
 			sr.setTx(tx)
 
 			ds := iop.NewDatastream(columns)
-			ds.StartBwProcessor()
 			ds.Sp.Config.BatchLimit = test.limit
 			for range test.rows {
 				batch := ds.NewBatch(columns)

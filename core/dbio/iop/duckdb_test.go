@@ -19,9 +19,11 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/flarco/g"
 	"github.com/flarco/g/process"
+	"github.com/samber/lo"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/spf13/cast"
@@ -1487,6 +1489,7 @@ func TestDuckDbCopyFormat(t *testing.T) {
 		{props: []string{"duckdb_copy_format=csv"}, format: dbio.FileTypeCsv, explicit: true},
 		{props: []string{"copy_format=parquet"}, err: true},
 		{props: []string{"copy_method=arrow_http"}, format: dbio.FileTypeArrow, explicit: true},
+		{props: []string{"copy_method=arrow_file"}, format: dbio.FileTypeArrow, explicit: true},
 		{props: []string{"copy_method=csv_http"}, format: dbio.FileTypeCsv, explicit: true},
 		{props: []string{"copy_method=named_pipes"}, format: dbio.FileTypeCsv, explicit: true},
 		{props: []string{"duckdb_copy_method=csv_files"}, format: dbio.FileTypeCsv, explicit: true},
@@ -1505,6 +1508,19 @@ func TestDuckDbCopyFormat(t *testing.T) {
 			assert.Equal(t, c.explicit, explicit)
 		})
 	}
+
+	t.Run("arrow copy method", func(t *testing.T) {
+		for props, method := range map[string]string{
+			"":                              DuckDbCopyArrowFile,
+			"copy_method=arrow_file":        DuckDbCopyArrowFile,
+			"copy_method=ARROW_HTTP":        DuckDbCopyArrowHttp,
+			"duckdb_copy_method=arrow_http": DuckDbCopyArrowHttp,
+			"copy_method=csv_http":          DuckDbCopyArrowFile,
+		} {
+			duck := NewDuckDb(context.Background(), strings.Fields(props)...)
+			assert.Equal(t, method, duck.ArrowCopyMethod(), props)
+		}
+	})
 
 	t.Run("invalid format fails stream", func(t *testing.T) {
 		duck := NewDuckDb(context.Background(), "copy_format=parquet")
@@ -1636,16 +1652,389 @@ func TestDuckDbHttpStreamListenerReady(t *testing.T) {
 	assert.Zero(t, failures, "requests failed in %d of %d iterations", failures, iterations)
 }
 
+// httpStreamTest gives one CSV part of an http import with rows rows.
+func httpStreamTest(t *testing.T, rows int, props ...string) (HttpStreamPart, chan HttpStreamPart, *Dataflow, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	columns := NewColumnsFromFields("id", "name")
+	columns[0].Type = IntegerType
+	columns[1].Type = StringType
+	data := NewDataset(columns)
+	for i := 0; i < rows; i++ {
+		data.Rows = append(data.Rows, []any{int64(i), "name-" + cast.ToString(i)})
+	}
+	df, err := MakeDataFlow(data.Stream())
+	require.NoError(t, err)
+
+	duck := NewDuckDb(ctx, props...)
+	parts, err := duck.DataflowToHttpStream(df, StreamConfig{Format: dbio.FileTypeCsv})
+	require.NoError(t, err)
+	return <-parts, parts, df, cancel
+}
+
+var httpURLRe = regexp.MustCompile(`http://[^']+`)
+
+// httpGet reads at most limit bytes of the body.
+func httpGet(t *testing.T, url string, limit int64) (int, string) {
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	require.NoError(t, err)
+	return resp.StatusCode, string(body)
+}
+
+// httpFinish calls Done and checks that the producer ends.
+func httpFinish(t *testing.T, part HttpStreamPart, parts chan HttpStreamPart) {
+	part.Done()
+	select {
+	case _, ok := <-parts:
+		assert.False(t, ok, "expected one part only")
+	case <-time.After(10 * time.Second):
+		t.Fatal("producer did not finish after Done")
+	}
+}
+
 // TestDuckDbHttpStreamReread checks that duckdb can read the source of one
-// query again (MotherDuck does), also after it dropped the first response.
+// query again (MotherDuck does), also after it dropped the first response,
+// with each http_spool.
 func TestDuckDbHttpStreamReread(t *testing.T) {
 	const rows = 50000
-	urlRe := regexp.MustCompile(`http://[^']+`)
 
-	stream := func(t *testing.T) (HttpStreamPart, chan HttpStreamPart, context.CancelFunc) {
-		ctx, cancel := context.WithCancel(context.Background())
+	get := func(t *testing.T, url string, limit int64) string {
+		code, body := httpGet(t, url, limit)
+		require.Equal(t, http.StatusOK, code, body)
+		return body
+	}
+
+	for _, spool := range []HttpSpool{HttpSpoolFile, HttpSpoolMemory} {
+		t.Run(string(spool), func(t *testing.T) {
+			t.Run("read again after a full read", func(t *testing.T) {
+				part, parts, df, cancel := httpStreamTest(t, rows, "http_spool="+string(spool))
+				defer cancel()
+				url := httpURLRe.FindString(part.FromExpr)
+
+				first := get(t, url, math.MaxInt64)
+				assert.Equal(t, rows, strings.Count(first, "\n"))
+
+				resp, err := http.Head(url)
+				require.NoError(t, err)
+				resp.Body.Close()
+				assert.Equal(t, first, get(t, url, math.MaxInt64))
+
+				// a full replay serves a range, as the file spool did
+				req, err := http.NewRequest(http.MethodGet, url, nil)
+				require.NoError(t, err)
+				req.Header.Set("Range", "bytes=10-19")
+				resp, err = http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusPartialContent, resp.StatusCode)
+				assert.Equal(t, first[10:20], string(body))
+
+				httpFinish(t, part, parts)
+				assert.NoError(t, df.Err())
+			})
+
+			t.Run("read again after a dropped response", func(t *testing.T) {
+				part, parts, df, cancel := httpStreamTest(t, rows, "http_spool="+string(spool))
+				defer cancel()
+				url := httpURLRe.FindString(part.FromExpr)
+
+				assert.Len(t, get(t, url, 100), 100)
+				again := get(t, url, math.MaxInt64)
+				assert.Equal(t, rows, strings.Count(again, "\n"))
+				assert.True(t, strings.HasSuffix(again, "name-"+cast.ToString(rows-1)+"\n"), again[len(again)-50:])
+
+				httpFinish(t, part, parts)
+				assert.NoError(t, df.Err())
+			})
+		})
+	}
+}
+
+// A second read that the memory replay cannot serve fails with a clear error.
+func TestDuckDbHttpStreamReplayLost(t *testing.T) {
+	defer func(v int64) { HttpReplayMemMax = v }(HttpReplayMemMax)
+	HttpReplayMemMax = 1024
+
+	part, parts, df, cancel := httpStreamTest(t, 50000, "http_spool=memory")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	code, body := httpGet(t, url, math.MaxInt64)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, 50000, strings.Count(body, "\n"))
+
+	code, body = httpGet(t, url, math.MaxInt64)
+	assert.Equal(t, http.StatusInternalServerError, code)
+	assert.Contains(t, body, "http_spool: file")
+	require.Error(t, df.Err())
+	assert.Contains(t, df.Err().Error(), "http_spool: file")
+	assert.Contains(t, df.Err().Error(), "sling kept only 1014 B (http_spool=memory)")
+
+	httpFinish(t, part, parts)
+}
+
+// A dropped response leaves the rest of the batch in the pipe: no spool file.
+func TestDuckDbHttpStreamDroppedNoDrain(t *testing.T) {
+	tempDir := t.TempDir()
+	t.Setenv("SLING_TEMP_DIR", tempDir)
+
+	part, parts, df, cancel := httpStreamTest(t, 50000, "http_spool=memory")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	code, body := httpGet(t, url, 100)
+	require.Equal(t, http.StatusOK, code)
+	assert.Len(t, body, 100)
+
+	code, body = httpGet(t, url, math.MaxInt64)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, 50000, strings.Count(body, "\n"))
+	assert.True(t, strings.HasPrefix(body, "0,name-0\n"), body[:20])
+	assert.True(t, strings.HasSuffix(body, "name-49999\n"), body[len(body)-20:])
+
+	httpFinish(t, part, parts)
+	assert.NoError(t, df.Err())
+
+	files, err := filepath.Glob(filepath.Join(tempDir, "duckdb-http-*"))
+	require.NoError(t, err)
+	assert.Empty(t, files)
+}
+
+// The file spool keeps all bytes past the memory limit, and removes its file.
+func TestDuckDbHttpStreamSpoolFile(t *testing.T) {
+	defer func(v int64) { HttpReplayMemMax = v }(HttpReplayMemMax)
+	HttpReplayMemMax = 1024
+	tempDir := t.TempDir()
+	t.Setenv("SLING_TEMP_DIR", tempDir)
+
+	part, parts, df, cancel := httpStreamTest(t, 50000, "http_spool=file")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	_, first := httpGet(t, url, math.MaxInt64)
+	files, err := filepath.Glob(filepath.Join(tempDir, "duckdb-http-*"))
+	require.NoError(t, err)
+	assert.Len(t, files, 1)
+
+	code, again := httpGet(t, url, math.MaxInt64)
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, first, again)
+
+	httpFinish(t, part, parts)
+	assert.NoError(t, df.Err())
+
+	files, err = filepath.Glob(filepath.Join(tempDir, "duckdb-http-*"))
+	require.NoError(t, err)
+	assert.Empty(t, files)
+}
+
+func TestDuckDbHttpSpoolPolicy(t *testing.T) {
+	cases := []struct {
+		props  []string
+		format dbio.FileType
+		spool  HttpSpool
+	}{
+		{format: dbio.FileTypeArrow, spool: HttpSpoolMemory},
+		{format: dbio.FileTypeCsv, spool: HttpSpoolFile},
+		{props: []string{"motherduck_token=x"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"type=motherduck"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"instance=md:my_db"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"http_spool=file"}, format: dbio.FileTypeArrow, spool: HttpSpoolFile},
+		{props: []string{"http_spool=MEMORY"}, format: dbio.FileTypeCsv, spool: HttpSpoolMemory},
+		{props: []string{"motherduck_token=x", "http_spool=memory"}, format: dbio.FileTypeArrow, spool: HttpSpoolMemory},
+		{props: []string{"http_spool=bad"}, format: dbio.FileTypeArrow, spool: HttpSpoolMemory},
+	}
+	for _, c := range cases {
+		duck := NewDuckDb(context.Background(), c.props...)
+		assert.Equal(t, c.spool, duck.httpSpool(c.format), c.props, c.format)
+	}
+}
+
+// A query that returns before it reads to the end ends the batch, and the
+// writer does not block on the rest.
+func TestDuckDbHttpStreamQueryDoneWithoutEOF(t *testing.T) {
+	part, parts, _, cancel := httpStreamTest(t, 200000, "http_spool=memory")
+	defer cancel()
+	url := httpURLRe.FindString(part.FromExpr)
+
+	code, body := httpGet(t, url, 1<<20)
+	require.Equal(t, http.StatusOK, code)
+	assert.Len(t, body, 1<<20)
+
+	httpFinish(t, part, parts)
+}
+
+// TestDuckDbArrowFiles checks the arrow_file import: each part is one file in
+// the temp folder, and no file stays after a load, a failed INSERT or a cancel.
+func TestDuckDbArrowFiles(t *testing.T) {
+	const rows = 200000
+
+	makeDf := func(t *testing.T) *Dataflow {
 		columns := NewColumnsFromFields("id", "name")
-		columns[0].Type = IntegerType
+		columns[0].Type = BigIntType
+		columns[1].Type = StringType
+		data := NewDataset(columns)
+		for i := 0; i < rows; i++ {
+			data.Rows = append(data.Rows, []any{int64(i), "name-" + cast.ToString(i)})
+		}
+		df, err := MakeDataFlow(data.Stream())
+		require.NoError(t, err)
+		return df
+	}
+
+	setup := func(t *testing.T) (*DuckDb, string) {
+		tempDir := filepath.Join(t.TempDir(), "key=value") // not a hive partition
+		t.Setenv("SLING_TEMP_DIR", tempDir)
+		duck := NewDuckDb(context.Background())
+		t.Cleanup(func() { duck.Close() })
+		format, err := duck.SessionFormat()
+		require.NoError(t, err)
+		require.Equal(t, dbio.FileTypeArrow, format)
+		_, err = duck.Exec("create table t (id bigint not null, name varchar)")
+		require.NoError(t, err)
+		return duck, tempDir
+	}
+
+	tempFiles := func(t *testing.T, dir string) []string {
+		files, err := filepath.Glob(filepath.Join(dir, "*"))
+		require.NoError(t, err)
+		return files
+	}
+
+	t.Run("load", func(t *testing.T) {
+		duck, tempDir := setup(t)
+		df := makeDf(t)
+
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: 1 << 20})
+		require.NoError(t, err)
+		parts := 0
+		for part := range partChn {
+			assert.Contains(t, part.FromExpr, "read_arrow('"+tempDir+"/duckdb-import-")
+			// at most the part of this query and the next part are on disk
+			assert.LessOrEqual(t, len(tempFiles(t, tempDir)), 2)
+			_, err := duck.Exec(g.F("insert into t select * from %s", part.FromExpr))
+			part.Done()
+			require.NoError(t, err)
+			parts++
+		}
+		require.NoError(t, df.Err())
+		assert.Greater(t, parts, 1)
+		assert.Empty(t, tempFiles(t, tempDir))
+
+		res, err := duck.Query("select count(*) as cnt, count(distinct id) as ids, max(id) as mx from t")
+		require.NoError(t, err)
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+		assert.EqualValues(t, rows-1, cast.ToInt64(res.Rows[0][2]))
+	})
+
+	t.Run("failed insert", func(t *testing.T) {
+		duck, tempDir := setup(t)
+		df := makeDf(t)
+
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: 1 << 20})
+		require.NoError(t, err)
+		part := <-partChn
+		_, err = duck.Exec(g.F("insert into t select null, name from %s", part.FromExpr))
+		part.Done()
+		require.Error(t, err)
+		part.Cancel() // the consumer leaves the loop
+
+		select {
+		case <-waitClosed(partChn):
+		case <-time.After(10 * time.Second):
+			t.Fatal("producer did not finish after Cancel")
+		}
+		assert.Empty(t, tempFiles(t, tempDir))
+	})
+
+	t.Run("cancel", func(t *testing.T) {
+		duck, tempDir := setup(t)
+		df := makeDf(t)
+
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: 1 << 20})
+		require.NoError(t, err)
+		part := <-partChn
+		// the next part is written while this one is not loaded
+		require.Eventually(t, func() bool { return len(tempFiles(t, tempDir)) == 2 }, 10*time.Second, 10*time.Millisecond)
+		df.Context.Cancel()
+
+		select {
+		case <-waitClosed(partChn):
+		case <-time.After(10 * time.Second):
+			t.Fatal("producer did not finish after the dataflow cancel")
+		}
+		part.Done()
+		assert.Empty(t, tempFiles(t, tempDir))
+	})
+
+	t.Run("source error", func(t *testing.T) {
+		duck, tempDir := setup(t)
+
+		columns := NewColumnsFromFields("id")
+		columns[0].Type = BigIntType
+		i := 0
+		ds := NewDatastreamIt(context.Background(), columns, func(it *Iterator) bool {
+			if i == 50000 {
+				it.Context.CaptureErr(g.Error("boom"))
+				return false
+			}
+			it.Row = []any{int64(i)}
+			i++
+			return true
+		})
+		require.NoError(t, ds.Start())
+		df, err := MakeDataFlow(ds)
+		require.NoError(t, err)
+
+		partChn, err := duck.DataflowToArrowFiles(df, StreamConfig{Format: dbio.FileTypeArrow})
+		require.NoError(t, err)
+		loaded := 0
+		for part := range partChn {
+			loaded++
+			part.Done()
+		}
+		assert.Zero(t, loaded, "no part of a failed stream is loaded")
+		require.Error(t, df.Err())
+		assert.Contains(t, df.Err().Error(), "boom")
+		assert.Empty(t, tempFiles(t, tempDir))
+	})
+}
+
+// waitClosed drains ch and closes the returned channel when ch is closed.
+func waitClosed[T any](ch chan T) chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		for range ch {
+		}
+		close(done)
+	}()
+	return done
+}
+
+// TestDuckDbHttpStreamFileMaxBytes checks that FileMaxBytes splits an Arrow
+// import into more than one part (one INSERT each), and that no row is lost.
+func TestDuckDbHttpStreamFileMaxBytes(t *testing.T) {
+	const rows = 200000
+
+	load := func(t *testing.T, maxBytes int64) (parts int) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		duck := NewDuckDb(ctx)
+		defer duck.Close()
+		format, err := duck.SessionFormat()
+		require.NoError(t, err)
+		require.Equal(t, dbio.FileTypeArrow, format)
+		_, err = duck.Exec("create table t (id bigint, name varchar)")
+		require.NoError(t, err)
+
+		columns := NewColumnsFromFields("id", "name")
+		columns[0].Type = BigIntType
 		columns[1].Type = StringType
 		data := NewDataset(columns)
 		for i := 0; i < rows; i++ {
@@ -1654,59 +2043,33 @@ func TestDuckDbHttpStreamReread(t *testing.T) {
 		df, err := MakeDataFlow(data.Stream())
 		require.NoError(t, err)
 
-		duck := NewDuckDb(ctx)
-		parts, err := duck.DataflowToHttpStream(df, StreamConfig{Format: dbio.FileTypeCsv})
+		partChn, err := duck.DataflowToHttpStream(df, StreamConfig{Format: dbio.FileTypeArrow, FileMaxBytes: maxBytes})
 		require.NoError(t, err)
-		return <-parts, parts, cancel
-	}
-
-	get := func(t *testing.T, url string, limit int64) string {
-		resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		body, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-		require.NoError(t, err)
-		return string(body)
-	}
-
-	finish := func(t *testing.T, part HttpStreamPart, parts chan HttpStreamPart) {
-		part.Done()
-		select {
-		case _, ok := <-parts:
-			assert.False(t, ok, "expected one part only")
-		case <-time.After(10 * time.Second):
-			t.Fatal("producer did not finish after Done")
+		for part := range partChn {
+			_, err := duck.Exec(g.F("insert into t select * from %s", part.FromExpr))
+			part.Done()
+			require.NoError(t, err)
+			parts++
 		}
+		require.NoError(t, df.Err())
+
+		res, err := duck.Query("select count(*) as cnt, count(distinct id) as ids, max(id) as mx from t")
+		require.NoError(t, err)
+		require.Len(t, res.Rows, 1)
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][0]))
+		assert.EqualValues(t, rows, cast.ToInt64(res.Rows[0][1]))
+		assert.EqualValues(t, rows-1, cast.ToInt64(res.Rows[0][2]))
+		return parts
 	}
 
-	t.Run("read again after a full read", func(t *testing.T) {
-		part, parts, cancel := stream(t)
-		defer cancel()
-		url := urlRe.FindString(part.FromExpr)
-
-		first := get(t, url, math.MaxInt64)
-		assert.Equal(t, rows, strings.Count(first, "\n"))
-
-		resp, err := http.Head(url)
-		require.NoError(t, err)
-		resp.Body.Close()
-		assert.Equal(t, first, get(t, url, math.MaxInt64))
-
-		finish(t, part, parts)
+	t.Run("bound", func(t *testing.T) {
+		parts := load(t, 1<<20)
+		t.Logf("%d parts", parts)
+		assert.Greater(t, parts, 1)
 	})
 
-	t.Run("read again after a dropped response", func(t *testing.T) {
-		part, parts, cancel := stream(t)
-		defer cancel()
-		url := urlRe.FindString(part.FromExpr)
-
-		assert.Len(t, get(t, url, 100), 100)
-		again := get(t, url, math.MaxInt64)
-		assert.Equal(t, rows, strings.Count(again, "\n"))
-		assert.True(t, strings.HasSuffix(again, "name-"+cast.ToString(rows-1)+"\n"), again[len(again)-50:])
-
-		finish(t, part, parts)
+	t.Run("no bound", func(t *testing.T) {
+		assert.Equal(t, 1, load(t, 0))
 	})
 }
 
@@ -1783,7 +2146,7 @@ func TestDuckDbLogWarnings(t *testing.T) {
 func TestDuckDbStorageVersion(t *testing.T) {
 	makeFile := func(props ...string) string {
 		dbPath := filepath.Join(t.TempDir(), "s.duckdb")
-		duck := NewDuckDb(context.Background(), append(props, "instance="+dbPath, "duckdb_version=2.0.0")...)
+		duck := NewDuckDb(context.Background(), append(props, "instance="+dbPath, "duckdb_version="+DuckDbVersion)...)
 		_, err := duck.Exec("create table t as select 1 as a")
 		require.NoError(t, err)
 		require.NoError(t, duck.Close())
@@ -1791,18 +2154,119 @@ func TestDuckDbStorageVersion(t *testing.T) {
 	}
 
 	readOld := func(dbPath string) error {
-		duck := NewDuckDb(context.Background(), "instance="+dbPath, "duckdb_version=1.5.5")
+		duck := NewDuckDb(context.Background(), "instance="+dbPath, "duckdb_version="+DuckDbVersionV1)
 		defer duck.Close()
 		_, err := duck.Query("select * from t")
 		return err
 	}
 
-	assert.NoError(t, readOld(makeFile("storage_version=v1.5.6")))
+	v15File := makeFile("storage_version=v1.5.0")
+	h, err := ReadDuckDbFileHeader(v15File)
+	require.NoError(t, err)
+	assert.EqualValues(t, 68, h.VersionNumber)
+	assert.EqualValues(t, 7, h.Serialization)
+	assert.NoError(t, readOld(v15File))
 
-	err := readOld(makeFile())
+	err = readOld(makeFile())
 	if assert.Error(t, err) {
 		assert.Contains(t, err.Error(), "created with an newer version of DuckDB")
 	}
+}
+
+// The storage version of a file picks the DuckDB CLI: 1.x files stay on
+// DuckDbVersionV1, 2.x files use DuckDbVersion.
+func TestDuckDbFileHeader(t *testing.T) {
+	dir := t.TempDir()
+	write := func(dbPath, version string, sql string, props ...string) {
+		duck := NewDuckDb(context.Background(), append(props, "instance="+dbPath, "duckdb_version="+version)...)
+		_, err := duck.Exec(sql)
+		require.NoError(t, err, "%s on %s", version, dbPath)
+		require.NoError(t, duck.Close())
+	}
+	check := func(dbPath string, version, serialization uint64, needsV2 bool) {
+		h, err := ReadDuckDbFileHeader(dbPath)
+		require.NoError(t, err)
+		assert.Equal(t, version, h.VersionNumber, dbPath)
+		assert.Equal(t, serialization, h.Serialization, dbPath)
+		assert.Equal(t, needsV2, h.NeedsV2(), dbPath)
+		assert.True(t, strings.HasPrefix(h.LibraryVersion, "v"), h.LibraryVersion)
+		want, reason := DuckDbVersionForFile(dbPath)
+		assert.Equal(t, lo.Ternary(needsV2, DuckDbVersion, DuckDbVersionV1), want, dbPath)
+		assert.Contains(t, reason, g.F("has storage %d/%d", version, serialization))
+	}
+
+	v1 := filepath.Join(dir, "v1.duckdb")
+	write(v1, DuckDbVersionV1, "create table t as select 1 as a")
+	check(v1, 64, 1, false)
+	h, _ := ReadDuckDbFileHeader(v1)
+	assert.Equal(t, "v"+DuckDbVersionV1, h.LibraryVersion)
+
+	// a 2.x write keeps the 1.x format of the file
+	write(v1, DuckDbVersion, "insert into t values (2)")
+	check(v1, 64, 1, false)
+
+	v2 := filepath.Join(dir, "v2.duckdb")
+	write(v2, DuckDbVersion, "create table t as select 1 as a")
+	check(v2, 999, 69, true)
+
+	v2sv := filepath.Join(dir, "v2sv.duckdb")
+	write(v2sv, DuckDbVersion, "create table t as select 1 as a", "storage_version=v1.5.0")
+	check(v2sv, 68, 7, false)
+
+	// a 2.x write upgrades a DuckLake catalog file, but keeps 68 in the main header
+	catalog := filepath.Join(dir, "lake.ducklake")
+	lakeSQL := g.F("install ducklake; load ducklake; attach 'ducklake:%s' as lake (DATA_PATH '%s'); ", catalog, filepath.Join(dir, "lake_data"))
+	duck := NewDuckDb(context.Background(), "duckdb_version="+DuckDbVersionV1)
+	_, err := duck.Exec(lakeSQL + "create table lake.t as select 1 as a")
+	duck.Close()
+	if err != nil && strings.Contains(err.Error(), "extension") {
+		t.Logf("skip the DuckLake legs, the ducklake extension did not load: %s", err)
+	} else {
+		require.NoError(t, err)
+		check(catalog, 68, 7, false)
+		duck = NewDuckDb(context.Background(), "duckdb_version="+DuckDbVersion)
+		_, err = duck.Exec(lakeSQL + "insert into lake.t values (2)")
+		duck.Close()
+		require.NoError(t, err)
+		check(catalog, 68, 69, true)
+	}
+
+	text := filepath.Join(dir, "text.duckdb")
+	require.NoError(t, os.WriteFile(text, bytes.Repeat([]byte("not a duckdb file\n"), 1000), 0644))
+	_, err = ReadDuckDbFileHeader(text)
+	assert.ErrorContains(t, err, "not a duckdb file (no DUCK magic)")
+	version, _ := DuckDbVersionForFile(text)
+	assert.Equal(t, "", version, "an unreadable header gives the default")
+
+	short := filepath.Join(dir, "short.duckdb")
+	require.NoError(t, os.WriteFile(short, append(make([]byte, 8), append([]byte("DUCK"), make([]byte, 88)...)...), 0644))
+	_, err = ReadDuckDbFileHeader(short)
+	assert.ErrorContains(t, err, "duckdb file is shorter than its headers")
+
+	version, reason := DuckDbVersionForFile(filepath.Join(dir, "missing.duckdb"))
+	assert.Equal(t, "", version)
+	assert.Equal(t, "", reason)
+
+	// PinFileVersion: a version that the user sets wins
+	t.Setenv("DUCKDB_VERSION", "")
+	t.Setenv("DUCKDB_PATH", "")
+	pinned := func(path string, props ...string) string {
+		duck := NewDuckDb(context.Background(), props...)
+		duck.PinFileVersion(path)
+		return duck.GetProp("duckdb_version")
+	}
+	assert.Equal(t, DuckDbVersionV1, pinned(v1))
+	assert.Equal(t, DuckDbVersion, pinned(v2))
+	assert.Equal(t, "", pinned(filepath.Join(dir, "missing.duckdb")))
+	assert.Equal(t, DuckDbVersionV1, pinned("v1.duckdb", "working_dir="+dir), "relative to working_dir")
+	assert.Equal(t, "2.0.0", pinned(v1, "duckdb_version=2.0.0"))
+	assert.Equal(t, "", pinned(v2sv, "storage_version=v1.5.0"))
+	assert.Equal(t, "", pinned(v1, "motherduck_token=x"))
+	t.Setenv("DUCKDB_PATH", "/some/duckdb")
+	assert.Equal(t, "", pinned(v1))
+	t.Setenv("DUCKDB_PATH", "")
+	t.Setenv("DUCKDB_VERSION", DuckDbVersion)
+	assert.Equal(t, "", pinned(v1))
 }
 
 func TestEnsureBinDuckDBPathVersion(t *testing.T) {
@@ -1814,6 +2278,87 @@ func TestEnsureBinDuckDBPathVersion(t *testing.T) {
 	_, err = duck.EnsureBinDuckDB("1.5.5")
 	require.NoError(t, err)
 	assert.Equal(t, 20000, duck.version)
+}
+
+// libduckdb for ADBC comes from the release of the CLI version.
+func TestDuckDbLibAsset(t *testing.T) {
+	cases := []struct {
+		goos, goarch, version string
+		assets                []string
+		libName               string
+	}{
+		{"linux", "amd64", "1.5.5", []string{"libduckdb-linux-amd64.zip", "duckdb-shared-libs-linux-amd64.tar.gz"}, "libduckdb.so"},
+		{"linux", "arm64", "1.5.5", []string{"libduckdb-linux-arm64.zip", "duckdb-shared-libs-linux-arm64.tar.gz"}, "libduckdb.so"},
+		{"darwin", "arm64", "1.5.5", []string{"libduckdb-osx-universal.zip", "duckdb-shared-libs-osx-universal.tar.gz"}, "libduckdb.dylib"},
+		{"windows", "amd64", "1.5.5", []string{"libduckdb-windows-amd64.zip", "duckdb-shared-libs-windows-amd64.tar.gz"}, "duckdb.dll"},
+		{"windows", "arm64", "1.5.5", []string{"libduckdb-windows-arm64.zip", "duckdb-shared-libs-windows-arm64.tar.gz"}, "duckdb.dll"},
+		{"linux", "amd64", "2.0.1", []string{"duckdb-shared-libs-linux-amd64.tar.gz", "libduckdb-linux-amd64.zip"}, "libduckdb.so"},
+		{"linux", "arm64", "2.0.1", []string{"duckdb-shared-libs-linux-arm64.tar.gz", "libduckdb-linux-arm64.zip"}, "libduckdb.so"},
+		{"darwin", "arm64", "2.0.1", []string{"duckdb-shared-libs-osx-universal.tar.gz", "libduckdb-osx-universal.zip"}, "libduckdb.dylib"},
+		{"windows", "amd64", "2.0.1", []string{"duckdb-shared-libs-windows-amd64.tar.gz", "libduckdb-windows-amd64.zip"}, "duckdb.dll"},
+		{"windows", "arm64", "2.0.1", []string{"duckdb-shared-libs-windows-arm64.tar.gz", "libduckdb-windows-arm64.zip"}, "duckdb.dll"},
+	}
+	for _, c := range cases {
+		assets, libName, err := duckDbLibAssets(c.version, c.goos, c.goarch)
+		require.NoError(t, err)
+		assert.Equal(t, c.assets, assets, "%s/%s %s", c.goos, c.goarch, c.version)
+		assert.Equal(t, c.libName, libName, "%s/%s", c.goos, c.goarch)
+	}
+
+	_, _, err := duckDbLibAssets("1.5.5", "plan9", "amd64")
+	assert.ErrorContains(t, err, "OS plan9/amd64 not handled")
+
+	// the same version rule as the CLI
+	duck := NewDuckDb(context.Background())
+	t.Setenv("DUCKDB_VERSION", "")
+	assert.Equal(t, DuckDbVersion, duck.ResolveVersion(""))
+	assert.Equal(t, "2.0.0", duck.ResolveVersion("v2.0"))
+	t.Setenv("DUCKDB_VERSION", "2.0.1")
+	assert.Equal(t, "2.0.1", duck.ResolveVersion(""))
+	assert.Equal(t, "1.5.5", duck.ResolveVersion("1.5.5"))
+	t.Setenv("DUCKDB_VERSION", "")
+	assert.Equal(t, DuckDbVersionMD, NewDuckDb(context.Background(), "motherduck_token=x").ResolveVersion(""))
+	assert.Equal(t, DuckDbVersionMD, NewDuckDb(context.Background(), "instance=md:my_db").ResolveVersion(""), "token from the env")
+
+	// DUCKDB_LIB_PATH sets the file
+	libFile := filepath.Join(t.TempDir(), "libduckdb.dylib")
+	require.NoError(t, os.WriteFile(libFile, []byte("x"), 0644))
+	t.Setenv("DUCKDB_LIB_PATH", libFile)
+	libPath, err := duck.EnsureLibDuckDB("")
+	require.NoError(t, err)
+	assert.Equal(t, libFile, libPath)
+	t.Setenv("DUCKDB_LIB_PATH", filepath.Dir(libFile))
+	_, err = duck.EnsureLibDuckDB("")
+	assert.ErrorContains(t, err, "DUCKDB_LIB_PATH provided is a directory")
+}
+
+// EnsureLibDuckDB downloads libduckdb into the folder of the CLI version.
+func TestDuckDbEnsureLib(t *testing.T) {
+	home := env.HomeDir
+	env.HomeDir = t.TempDir()
+	defer func() { env.HomeDir = home }()
+
+	duck := NewDuckDb(context.Background())
+	libPath, err := duck.EnsureLibDuckDB("1.5.5")
+	if err != nil && strings.Contains(err.Error(), "Unable to download") {
+		t.Skipf("no network: %s", err)
+	}
+	require.NoError(t, err)
+
+	_, libName, _ := duckDbLibAssets("1.5.5", runtime.GOOS, runtime.GOARCH)
+	assert.Equal(t, filepath.Join(env.HomeDir, "bin", "duckdb", "1.5.5", libName), filepath.Clean(libPath))
+	entries, err := os.ReadDir(filepath.Dir(libPath))
+	require.NoError(t, err)
+	names := []string{}
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	assert.Equal(t, []string{libName}, names, "only the library stays")
+
+	// a second call finds the file
+	again, err := duck.EnsureLibDuckDB("1.5.5")
+	require.NoError(t, err)
+	assert.Equal(t, libPath, again)
 }
 
 func TestDuckDbSessionSQLReopen(t *testing.T) {
@@ -1829,6 +2374,48 @@ func TestDuckDbSessionSQLReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, data.Rows, 1)
 	assert.Equal(t, int64(1), cast.ToInt64(data.Rows[0][0]), "the session SQL must attach x again")
+}
+
+// SessionStatements gives the session of the CLI sidecar to the ADBC engine.
+func TestDuckDbSessionStatements(t *testing.T) {
+	duck := NewDuckDb(context.Background(), "memory_limit=1GB")
+	duck.version = 20000 // the CLI-only logging line must stay out
+
+	stmts, gen := duck.SessionStatements()
+	assert.NotZero(t, gen)
+	assert.Equal(t, []string{"SET http_timeout = 9999", "SET memory_limit = '1GB'", "SET TimeZone = 'UTC'"}, stmts)
+
+	duck.AddSessionSQL("USE x;")
+	stmts, gen2 := duck.SessionStatements()
+	assert.NotEqual(t, gen, gen2)
+	assert.Equal(t, "USE x", stmts[len(stmts)-1])
+
+	duck.AddSecret(NewDuckDbSecret("s3_secret", DuckDbSecretTypeS3, map[string]string{"secret": "abcd1234"}))
+	stmts, gen3 := duck.SessionStatements()
+	assert.NotEqual(t, gen2, gen3)
+
+	duck.AddExtension("spatial")
+	stmts, gen4 := duck.SessionStatements()
+	assert.NotEqual(t, gen3, gen4)
+
+	duck.AddExtension("spatial") // already present: no change
+	_, gen5 := duck.SessionStatements()
+	assert.Equal(t, gen4, gen5)
+
+	// extensions, then secrets, then settings, then session SQL
+	require.Len(t, stmts, 8)
+	assert.Equal(t, "INSTALL aws; LOAD aws", stmts[0])
+	assert.Equal(t, "INSTALL httpfs; LOAD httpfs", stmts[1])
+	assert.Equal(t, "INSTALL spatial; LOAD spatial", stmts[2])
+	assert.True(t, strings.HasPrefix(stmts[3], "CREATE SECRET IF NOT EXISTS s3_secret"))
+	assert.Equal(t, "SET http_timeout = 9999", stmts[4])
+	assert.Equal(t, "SET TimeZone = 'UTC'", stmts[6])
+	assert.Equal(t, "USE x", stmts[7])
+	for _, stmt := range stmts {
+		assert.NotContains(t, stmt, "logging_storage")
+	}
+	assert.Contains(t, duck.getSessionSettingsSQL(), "SET logging_storage = 'memory'")
+	assert.Equal(t, "*** and *** true", duck.RedactSecrets("abcd1234 and abcd1234 true"))
 }
 
 func TestDuckDbArrowCastVariant(t *testing.T) {
@@ -1917,4 +2504,332 @@ func TestDuckDbCliArgsQuack(t *testing.T) {
 	args := duck.cliArgs()
 	assert.NotContains(t, args, "-readonly")
 	assert.NotContains(t, args, "quack:h")
+}
+
+// TestDuckDbArrowsSchema is the type matrix of the arrow lane read of the
+// sidecar (FORMAT ARROWS), for both major DuckDB versions.
+func TestDuckDbArrowsSchema(t *testing.T) {
+	type typeCase struct {
+		name, ddl, value string
+		arrowType        string // arrow.DataType String()
+		valueStr         string // the value of row 1, as ValueStr gives it
+	}
+	cases := []typeCase{
+		{"c_bool", "BOOLEAN", "true", "bool", "true"},
+		{"c_smallint", "SMALLINT", "-32768", "int16", "-32768"},
+		{"c_int", "INTEGER", "-2147483648", "int32", "-2147483648"},
+		{"c_bigint", "BIGINT", "-9223372036854775808", "int64", "-9223372036854775808"},
+		{"c_hugeint", "HUGEINT", "170141183460469231731687303715884105727", "decimal(38, 0)", "170141183460469231731687303715884105727"},
+		{"c_ubigint", "UBIGINT", "18446744073709551615", "decimal(20, 0)", "18446744073709551615"},
+		{"c_float", "FLOAT", "1.5", "float32", "1.5"},
+		{"c_double", "DOUBLE", "-2.25", "float64", "-2.25"},
+		{"c_dec18_4", "DECIMAL(18,4)", "-12345678901234.5678", "decimal(18, 4)", "-12345678901234.5678"},
+		{"c_dec38_2", "DECIMAL(38,2)", "123456789012345678901234567890123456.78", "decimal(38, 2)", "123456789012345678901234567890123456.78"},
+		{"c_varchar", "VARCHAR", "'héllo 🚀'", "utf8", "héllo 🚀"},
+		{"c_json", "JSON", `'{"a": [1, 2]}'`, "utf8", `{"a": [1, 2]}`},
+		{"c_uuid", "UUID", "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "utf8", "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"},
+		{"c_blob", "BLOB", `'\xAA\xBB'::blob`, "binary", "qrs="},
+		{"c_date", "DATE", "'1969-07-20'", "date32", "1969-07-20"},
+		{"c_ts", "TIMESTAMP", "'2026-09-25 10:11:12.123456'", "timestamp[us]", "2026-09-25T10:11:12.123456"},
+		{"c_tstz", "TIMESTAMPTZ", "'2026-09-25 10:11:12.5+02:00'", "timestamp[us, tz=UTC]", "2026-09-25T08:11:12.5Z"},
+		{"c_time", "TIME", "'23:59:59.123456'", "time64[us]", "23:59:59.123456"},
+		{"c_interval", "INTERVAL", "interval '1 month 2 days 03:04:05'", "utf8", "1 month 2 days 03:04:05"},
+		{"c_enum", "ENUM('a','b')", "'b'", "utf8", "b"},
+		{"c_list", "INTEGER[]", "[1, 2, 3]", "list<l: int32, nullable>", "[1,2,3]"}, // no cast for a list (duckArrowCast)
+		{"c_null", "", "NULL", "utf8", "(null)"},                                    // INTEGER (int32) in a 1.x table
+	}
+
+	cols, vals := []string{}, []string{}
+	for _, c := range cases {
+		if c.ddl == "" {
+			vals = append(vals, c.value+" AS "+c.name) // a bare NULL column
+			continue
+		}
+		cols = append(cols, c.name+" "+c.ddl)
+		vals = append(vals, g.F("(%s)::%s AS %s", c.value, c.ddl, c.name))
+	}
+
+	for _, version := range []string{DuckDbVersion, DuckDbVersionV1} {
+		t.Run(version, func(t *testing.T) {
+			duck := NewDuckDb(context.Background(), "duckdb_version="+version)
+			defer duck.Close()
+			if _, err := duck.EnsureBinDuckDB(version); err != nil {
+				t.Skipf("could not get duckdb %s: %s", version, err)
+			}
+
+			_, err := duck.Exec(g.F("create table t as select %s from range(3)", strings.Join(vals, ", ")))
+			require.NoError(t, err)
+
+			reader, columns, err := duck.QueryArrowContext(context.Background(), "select * from t")
+			require.NoError(t, err)
+			require.Len(t, columns, len(cases))
+
+			schema := reader.Schema()
+			require.Equal(t, len(cases), schema.NumFields(), schema.String())
+			for i, c := range cases {
+				if c.name == "c_null" && version == DuckDbVersionV1 {
+					c.arrowType = "int32"
+				}
+				assert.Equal(t, c.name, schema.Field(i).Name)
+				assert.Equal(t, c.arrowType, schema.Field(i).Type.String(), c.name)
+			}
+			assert.Equal(t, JsonType, columns.GetColumn("c_json").Type)
+
+			rows := int64(0)
+			for reader.Next() {
+				rec := reader.RecordBatch()
+				if rows == 0 {
+					for i, c := range cases {
+						val := rec.Column(i).ValueStr(0)
+						if arr, ok := rec.Column(i).(*array.Decimal128); ok {
+							val = arr.Value(0).ToString(arr.DataType().(*arrow.Decimal128Type).Scale)
+						}
+						assert.Equal(t, c.valueStr, val, c.name)
+					}
+				}
+				rows += rec.NumRows()
+			}
+			require.NoError(t, reader.Err())
+			assert.EqualValues(t, 3, rows)
+			reader.Release()
+			reader.Release() // a second release is a no-op
+
+			// the schema of a run with no rows is the same
+			schema0, _, err := duck.ArrowSchemaContext(context.Background(), "select * from t")
+			require.NoError(t, err)
+			assert.True(t, schema.Equal(schema0), schema0.String())
+
+			// a release before the end stops the query, and the session works
+			duckWithin(t, 60*time.Second, func() {
+				reader, _, err := duck.QueryArrowContext(context.Background(), "select i, i::varchar as s from range(5000000) t(i)")
+				require.NoError(t, err)
+				require.True(t, reader.Next())
+				assert.False(t, duck.Context.Mux.TryLock(), "the session lock is held until Release")
+				reader.Release()
+
+				data, err := duck.Query("select 1 as n")
+				if assert.NoError(t, err) && assert.Len(t, data.Rows, 1) {
+					assert.EqualValues(t, 1, data.Rows[0][0])
+				}
+			})
+
+			// a cancel stops the read with an error, and the session works
+			duckWithin(t, 60*time.Second, func() {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				reader, _, err := duck.QueryArrowContext(ctx, "select i from range(50000000) t(i)")
+				require.NoError(t, err)
+				rows := int64(0)
+				for reader.Next() {
+					if rows == 0 {
+						cancel()
+					}
+					rows += reader.RecordBatch().NumRows()
+				}
+				assert.Less(t, rows, int64(50000000))
+				assert.Error(t, reader.Err())
+				reader.Release()
+
+				data, err := duck.Query("select 2 as n")
+				if assert.NoError(t, err) && assert.Len(t, data.Rows, 1) {
+					assert.EqualValues(t, 2, data.Rows[0][0])
+				}
+			})
+
+			// csv sessions cannot write arrow
+			duckCsv := NewDuckDb(context.Background(), "duckdb_version="+version, "copy_format=csv")
+			defer duckCsv.Close()
+			_, _, err = duckCsv.QueryArrowContext(context.Background(), "select 1 as a")
+			if assert.Error(t, err) {
+				assert.Contains(t, err.Error(), "cannot write arrow")
+			}
+		})
+	}
+}
+
+// duckArrowCacheFile writes rows with every column type the arrow lane carries
+// and nulls, as the CDC cache writer does (file format, zstd, 10000-row
+// batches), and returns the expected aggregates by SQL expression.
+func duckArrowCacheFile(t *testing.T, path string, rows int) (wantAgg map[string]string) {
+	t.Helper()
+
+	cols := NewColumns(
+		Column{Name: "c_bool", Type: BoolType},
+		Column{Name: "c_small", Type: SmallIntType},
+		Column{Name: "c_int", Type: IntegerType},
+		Column{Name: "c_big", Type: BigIntType},
+		Column{Name: "c_float", Type: FloatType},
+		Column{Name: "c_dec", Type: DecimalType, DbPrecision: 18, DbScale: 4},
+		Column{Name: "c_date", Type: DateType},
+		Column{Name: "c_datetime", Type: DatetimeType},
+		Column{Name: "c_ts", Type: TimestampType},
+		Column{Name: "c_tsz", Type: TimestampzType},
+		Column{Name: "c_time", Type: TimeType},
+		Column{Name: "c_str", Type: StringType},
+		Column{Name: "c_text", Type: TextType},
+		Column{Name: "c_json", Type: JsonType},
+		Column{Name: "c_bin", Type: BinaryType},
+	)
+
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	writer, err := NewArrowWriter(file, cols, ipc.WithZstd())
+	require.NoError(t, err)
+
+	base := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
+	var nonNull [15]int64
+	var sumSmall, sumInt, sumBig, sumDec, sumStrLen, sumJsonLen, sumBinLen, sumBool int64
+	var sumFloat float64
+	var minTs, maxTs time.Time
+	var minDate, maxDate time.Time
+	var minStr, maxStr string
+
+	for i := range rows {
+		ts := base.Add(time.Duration(i) * time.Second)
+		date := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC).AddDate(0, 0, i%3000)
+		row := make([]any, len(cols))
+
+		set := func(idx, mod int, val func() any) {
+			if i%mod == 0 {
+				return // null
+			}
+			row[idx] = val()
+			nonNull[idx]++
+		}
+		set(0, 7, func() any { v := i%2 == 0; sumBool += cast.ToInt64(v); return v })
+		set(1, 11, func() any { sumSmall += int64(i % 1000); return int16(i % 1000) })
+		set(2, 13, func() any { sumInt += int64(i); return int32(i) })
+		set(3, 17, func() any { sumBig += int64(i) * 1000003; return int64(i) * 1000003 })
+		set(4, 19, func() any { sumFloat += float64(i) / 4; return float64(i) / 4 })
+		set(5, 23, func() any {
+			scaled := int64(i)*10000 + int64(i%10000)
+			sumDec += scaled
+			return g.F("%d.%04d", scaled/10000, scaled%10000)
+		})
+		set(6, 29, func() any {
+			if minDate.IsZero() || date.Before(minDate) {
+				minDate = date
+			}
+			if date.After(maxDate) {
+				maxDate = date
+			}
+			return date
+		})
+		set(7, 31, func() any { return ts })
+		set(8, 37, func() any { return ts })
+		set(9, 41, func() any {
+			if minTs.IsZero() {
+				minTs = ts
+			}
+			maxTs = ts
+			return ts
+		})
+		set(10, 43, func() any { return ts.Format("15:04:05") })
+		set(11, 47, func() any {
+			v := g.F("s%06d", i)
+			if minStr == "" {
+				minStr = v
+			}
+			maxStr = v
+			sumStrLen += int64(len(v))
+			return v
+		})
+		set(12, 53, func() any { return g.F("text %d", i) })
+		set(13, 59, func() any { v := g.F(`{"i":%d}`, i); sumJsonLen += int64(len(v)); return v })
+		set(14, 61, func() any { v := g.F("b%d", i); sumBinLen += int64(len(v)); return v })
+
+		require.NoError(t, writer.WriteRow(row))
+	}
+	require.NoError(t, writer.Close())
+	require.NoError(t, file.Close())
+
+	wantAgg = map[string]string{
+		"count(*)":                           cast.ToString(rows),
+		"count(c_bool)":                      cast.ToString(nonNull[0]),
+		"sum(c_bool::int)":                   cast.ToString(sumBool),
+		"sum(c_small::bigint)":               cast.ToString(sumSmall),
+		"sum(c_int::bigint)":                 cast.ToString(sumInt),
+		"sum(c_big)":                         cast.ToString(sumBig),
+		"sum(c_float)":                       cast.ToString(sumFloat),
+		"sum(c_dec)::decimal(38,4)::varchar": g.F("%d.%04d", sumDec/10000, sumDec%10000),
+		"count(c_ts)":                        cast.ToString(nonNull[8]),
+		"min(epoch_us(c_tsz))":               cast.ToString(minTs.UnixMicro()),
+		"max(epoch_us(c_tsz))":               cast.ToString(maxTs.UnixMicro()),
+		"min(c_date)::varchar":               minDate.Format("2006-01-02"),
+		"max(c_date)::varchar":               maxDate.Format("2006-01-02"),
+		"count(c_datetime)":                  cast.ToString(nonNull[7]),
+		"count(c_time)":                      cast.ToString(nonNull[10]),
+		"min(c_str)":                         minStr,
+		"max(c_str)":                         maxStr,
+		"sum(length(c_str))":                 cast.ToString(sumStrLen),
+		"count(c_text)":                      cast.ToString(nonNull[12]),
+		"sum(length(c_json))":                cast.ToString(sumJsonLen),
+		"sum(octet_length(c_bin))":           cast.ToString(sumBinLen),
+		"count(c_bin)":                       cast.ToString(nonNull[14]),
+	}
+	return wantAgg
+}
+
+func TestDuckDbReadArrowCacheFile(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "it's a dir")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	path := filepath.Join(dir, "cache.arrow")
+	wantAgg := duckArrowCacheFile(t, path, 25000)
+
+	// the cut file is the cache file rewritten with the first rows only
+	cutPath := filepath.Join(dir, "cut.arrow")
+	{
+		in, err := os.Open(path)
+		require.NoError(t, err)
+		rdr, err := ipc.NewFileReader(in)
+		require.NoError(t, err)
+		out, err := os.Create(cutPath)
+		require.NoError(t, err)
+		w, err := ipc.NewFileWriter(out, ipc.WithSchema(rdr.Schema()), ipc.WithZstd())
+		require.NoError(t, err)
+		left := int64(12345)
+		for i := 0; i < rdr.NumRecords() && left > 0; i++ {
+			rec, err := rdr.RecordBatchAt(i)
+			require.NoError(t, err)
+			if rec.NumRows() > left {
+				rec = rec.NewSlice(0, left)
+			}
+			left -= rec.NumRows()
+			require.NoError(t, w.Write(rec))
+		}
+		require.NoError(t, w.Close())
+		require.NoError(t, out.Close())
+		require.NoError(t, rdr.Close())
+		require.NoError(t, in.Close())
+	}
+
+	for _, version := range []string{DuckDbVersion, "2.0.0"} {
+		t.Run("duckdb "+version, func(t *testing.T) {
+			duck := NewDuckDb(context.Background(), "duckdb_version="+version)
+			defer duck.Close()
+
+			format, err := duck.SessionFormat()
+			require.NoError(t, err)
+			if format != dbio.FileTypeArrow {
+				t.Skipf("duckdb %s could not load the arrow extension", version)
+			}
+
+			from := duck.ReadArrowExpr(path)
+			for expr, want := range wantAgg {
+				data, err := duck.Query(g.F("select %s from %s", expr, from))
+				require.NoError(t, err, expr)
+				require.Len(t, data.Rows, 1, expr)
+				got := cast.ToString(data.Rows[0][0])
+				if strings.Contains(expr, "c_float") {
+					assert.InDelta(t, cast.ToFloat64(want), cast.ToFloat64(got), 0.001, expr)
+				} else {
+					assert.Equal(t, want, got, expr)
+				}
+			}
+
+			data, err := duck.Query(g.F("select count(*) from %s", duck.ReadArrowExpr(cutPath)))
+			require.NoError(t, err)
+			assert.EqualValues(t, 12345, cast.ToInt(data.Rows[0][0]), "the cut file")
+		})
+	}
 }

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -43,6 +44,8 @@ type StreamProcessor struct {
 	rowBlankValCnt   int
 	transformers     Transformers
 	digitString      map[int]string
+	infinityCnt      map[string]int64 // "infinity" values by column name
+	infinityMux      sync.Mutex
 }
 
 type StreamConfig struct {
@@ -1072,6 +1075,9 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 			sVal = cast.ToString(val)
 			sp.rowChecksum[i] = uint64(len(sVal))
 			nVal = sVal
+			if sVal == "infinity" || sVal == "-infinity" {
+				sp.countInfinity(col.Name)
+			}
 		} else if g.In(val, "0000-00-00", "0000-00-00 00:00:00") {
 			nVal = nil
 			cs.NullCnt++
@@ -1097,6 +1103,27 @@ func (sp *StreamProcessor) CastVal(i int, val any, col *Column) any {
 	}
 	cs.TotalCnt++
 	return nVal
+}
+
+func (sp *StreamProcessor) countInfinity(colName string) {
+	sp.infinityMux.Lock()
+	defer sp.infinityMux.Unlock()
+	if sp.infinityCnt == nil {
+		sp.infinityCnt = map[string]int64{}
+	}
+	sp.infinityCnt[colName]++
+}
+
+// InfinityCounts returns a copy of the "infinity" and "-infinity" counts
+// of the date and timestamp columns. It is safe on any goroutine.
+func (sp *StreamProcessor) InfinityCounts() map[string]int64 {
+	sp.infinityMux.Lock()
+	defer sp.infinityMux.Unlock()
+	counts := make(map[string]int64, len(sp.infinityCnt))
+	for name, cnt := range sp.infinityCnt {
+		counts[name] = cnt
+	}
+	return counts
 }
 
 // Pre-computed hex digits to avoid runtime computation
@@ -1284,45 +1311,6 @@ func (sp *StreamProcessor) CastToStringCSV(i int, val any, valType ...ColumnType
 			strVal = strings.ReplaceAll(strVal, `\`, `\\`)
 		}
 		return strVal
-	}
-}
-
-// CastToStringSafe to masks to count bytes (even safer)
-func (sp *StreamProcessor) CastToStringSafeMask(i int, val any, valType ...ColumnType) string {
-	typ := ColumnType("")
-	switch v := val.(type) {
-	case time.Time:
-		typ = DatetimeType
-	default:
-		_ = v
-	}
-
-	if len(valType) > 0 {
-		typ = valType[0]
-	}
-
-	switch {
-	case val == nil:
-		return ""
-	case sp.Config.BoolAsInt && typ.IsBool():
-		return "0" // as a mask
-	case typ.IsBool():
-		return cast.ToString(val)
-	case typ.IsDecimal() || typ.IsFloat():
-		if valD, ok := val.(decimal.Decimal); ok {
-			// shopspring/decimal is buggy and can segfault. Using val.NumDigit,
-			// we can create a approximate value mask to output the correct number of bytes
-			// return sp.digitString[valD.NumDigits()]
-			_ = valD          // to avoid segfault
-			return "000.0000" // assume 8 bytes for each decimal
-		}
-		return cast.ToString(val)
-	case typ.IsDate():
-		return "2006-01-02" // as a mask
-	case typ.IsDatetime():
-		return "2006-01-02 15:04:05.999999 +00" // as a mask
-	default:
-		return cast.ToString(val)
 	}
 }
 

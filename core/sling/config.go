@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/samber/lo"
@@ -461,6 +462,37 @@ func (cfg *Config) ClearTableForChunkLoadWithRange() (err error) {
 	return
 }
 
+var lakeMaintenanceWarnOnce sync.Once
+
+// duckLakeCDCInliningRows is the DuckLake inlining row limit for compacted change-capture targets
+const duckLakeCDCInliningRows = 10000
+
+// duckLakeInliningDefault returns the data inlining limit to attach a DuckLake
+// target with. It applies to change-capture streams with maintenance 'compact'
+// (the flush runs there) when the connection sets no 'data_inlining_limit'.
+func (cfg *Config) duckLakeInliningDefault() (limit int, ok bool) {
+	if cfg.TgtConn.Type != dbio.TypeDbDuckLake || cfg.Target.Options == nil {
+		return 0, false
+	}
+
+	compact := cfg.Target.Options.Maintenance
+	if compact == nil || compact.Compact == nil || !*compact.Compact {
+		return 0, false
+	}
+
+	strategy := g.PtrVal(cfg.Target.Options.MergeStrategy)
+	isCDC := cfg.Mode == ChangeCaptureMode || g.In(strategy, database.MergeStrategyChangeCapture, database.MergeStrategyChangeCaptureSoft)
+	if !isCDC {
+		return 0, false
+	}
+
+	if _, set := cfg.TgtConn.Data["data_inlining_limit"]; set {
+		return 0, false
+	}
+
+	return duckLakeCDCInliningRows, true
+}
+
 func (cfg *Config) DetermineType() (Type JobType, err error) {
 
 	srcFileProvided := cfg.sourceIsFile()
@@ -485,6 +517,21 @@ func (cfg *Config) DetermineType() (Type JobType, err error) {
 	if !validMode {
 		err = g.Error("must specify valid mode: full-refresh, incremental, backfill, snapshot, truncate, definition-only, or change-capture")
 		return
+	}
+
+	if cfg.Target.Options != nil {
+		maintenance := cfg.Target.Options.Maintenance
+		if err = maintenance.Validate(); err != nil {
+			err = g.Error(err, "invalid target option 'maintenance'")
+			return
+		}
+
+		if tgtType := cfg.TgtConn.Info().Type; maintenance.Enabled() && !g.In(tgtType, dbio.TypeDbDuckLake, dbio.TypeDbIceberg) {
+			// a continuous run makes a new task each cycle: warn one time
+			lakeMaintenanceWarnOnce.Do(func() {
+				g.Warn("target option 'maintenance' has no effect on %s", tgtType)
+			})
+		}
 	}
 
 	switch cfg.Mode {
@@ -1168,6 +1215,7 @@ func (cfg *Config) FormatTargetObjectName() (err error) {
 		if tgtOpts := cfg.Target.Options; tgtOpts != nil {
 			tgtOpts.TableTmp = strings.TrimSpace(g.Rm(tgtOpts.TableTmp, m))
 			if tgtOpts.TableTmp != "" {
+				cfg.Target.TmpTableSet = true
 				tableTmp, err := database.ParseTableName(tgtOpts.TableTmp, dbType)
 				if err != nil {
 					return g.Error(err, "could not parse temp table name")
@@ -1797,10 +1845,82 @@ func (cfg *Config) icebergNeedsMerge(tgtConn database.Connection) bool {
 	if tgtConn.GetType() != dbio.TypeDbIceberg {
 		return false
 	}
+	return cfg.needsMergeByPK()
+}
+
+// needsMergeByPK is true for change-capture and for incremental with a primary key.
+func (cfg *Config) needsMergeByPK() bool {
 	if cfg.Mode == ChangeCaptureMode {
 		return true
 	}
 	return cfg.Mode == IncrementalMode && len(cfg.Source.PrimaryKey()) > 0
+}
+
+// needsRowLevelDML is true when the run sends DELETE, UPDATE or MERGE to the target.
+func (cfg *Config) needsRowLevelDML() bool {
+	switch cfg.Mode {
+	case ChangeCaptureMode, TruncateMode:
+		return true
+	case IncrementalMode, BackfillMode:
+		if len(cfg.Source.PrimaryKey()) == 0 {
+			return false
+		}
+		ms := cfg.Target.Options.MergeStrategy
+		return ms == nil || *ms != database.MergeStrategyInsert
+	}
+	return false
+}
+
+// rowLevelDMLOperation describes the run for the Hive table error.
+func (cfg *Config) rowLevelDMLOperation(defaultStrategy string) string {
+	switch cfg.Mode {
+	case ChangeCaptureMode, TruncateMode:
+		return g.F("mode '%s'", cfg.Mode)
+	}
+	strategy := defaultStrategy
+	if ms := cfg.Target.Options.MergeStrategy; ms != nil && *ms != database.MergeStrategyNone {
+		strategy = string(*ms)
+	}
+	return g.F("mode '%s' with primary_key (merge strategy %s)", cfg.Mode, strategy)
+}
+
+// duckSidecarTarget reports whether the target is a DuckDB, DuckLake or
+// MotherDuck connection that runs on the CLI sidecar (not ADBC, not Quack).
+func (cfg *Config) duckSidecarTarget(tgtConn database.Connection) bool {
+	return g.In(tgtConn.GetType(), dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck) &&
+		!tgtConn.UseADBC() &&
+		!strings.HasPrefix(cast.ToString(cfg.TgtConn.Data["instance"]), "quack:")
+}
+
+// duckDirectLoad reports whether the stream loads into the final table in
+// one sidecar transaction, without a temp table. Merge modes, chunks,
+// pre_merge hooks and a user table_tmp keep the temp table, and so does
+// direct_insert: false (option or SLING_DIRECT_INSERT).
+func (cfg *Config) duckDirectLoad(tgtConn database.Connection) bool {
+	if !cfg.duckSidecarTarget(tgtConn) {
+		return false
+	}
+
+	switch cfg.Mode {
+	case FullRefreshMode, TruncateMode, SnapshotMode:
+	case IncrementalMode:
+		if len(cfg.Source.PrimaryKey()) > 0 {
+			return false
+		}
+	default:
+		return false
+	}
+
+	if cfg.WithChunking() || cfg.Target.TmpTableSet {
+		return false
+	} else if opts := cfg.Target.Options; opts != nil && opts.DirectInsert != nil {
+		return false
+	} else if val := os.Getenv("SLING_DIRECT_INSERT"); val != "" && !cast.ToBool(val) {
+		return false
+	} else if rs := cfg.ReplicationStream; rs != nil && len(rs.Hooks.PreMerge) > 0 {
+		return false
+	}
+	return true
 }
 
 // CDCSlotLevel returns the effective slot level after applying defaults
@@ -1920,6 +2040,7 @@ type Target struct {
 	Data map[string]any `json:"-" yaml:"-"`
 
 	TmpTableCreated bool        `json:"-" yaml:"-"`
+	TmpTableSet     bool        `json:"-" yaml:"-"` // the user gave table_tmp
 	columns         iop.Columns `json:"-" yaml:"-"`
 }
 
@@ -2022,6 +2143,9 @@ type TargetOptions struct {
 	PostSQL        *string                  `json:"post_sql,omitempty" yaml:"post_sql,omitempty"`
 	IsolationLevel *database.IsolationLevel `json:"isolation_level,omitempty" yaml:"isolation_level,omitempty"`
 	MergeStrategy  *database.MergeStrategy  `json:"merge_strategy,omitempty" yaml:"merge_strategy,omitempty"`
+
+	// Maintenance compacts and expires lake targets (DuckLake, Iceberg) after a write
+	Maintenance *database.LakeMaintenance `json:"maintenance,omitempty" yaml:"maintenance,omitempty"`
 }
 
 // CDCOptions are options for change data capture mode
@@ -2519,6 +2643,9 @@ func (o *TargetOptions) SetDefaults(targetOptions TargetOptions) {
 	}
 	if o.MergeStrategy == nil {
 		o.MergeStrategy = targetOptions.MergeStrategy
+	}
+	if o.Maintenance == nil {
+		o.Maintenance = targetOptions.Maintenance
 	}
 	if o.TableTmp == "" {
 		o.TableTmp = targetOptions.TableTmp

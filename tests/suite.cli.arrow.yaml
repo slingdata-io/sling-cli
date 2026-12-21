@@ -7,17 +7,21 @@
 #   cd cmd/sling && go build . && SLING_BIN=sling go test -v -run TestCLI -- --debug "arrow"
 #
 # Groups:
-#   arrow-on     701-733, 734, 735       the stream must engage the lane:
+#   arrow-on     701-733, 734, 735, 792-805, 809  the stream must engage the lane:
 #                `arrow lane: enabled`, no `falling back to row-based`, rows.
 #   arrow-off    729, 740-760, 775        the stream must fall back at info:
 #                `falling back to row-based` plus the reason, no `enabled`.
-#   arrow-quiet  726, 770-773             the stream must fall back quietly:
+#   arrow-quiet  726, 770-773, 808        the stream must fall back quietly:
 #                no `falling back to row-based`, no `enabled`.
 #   arrow-force  780-783                  SLING_ARROW_LANE=force turns the
 #                decline into an error (`forced but not eligible` + reason).
 #   row-guard    784-791                  the row path and the column types
 #                stay the same as before the lane. 789/790 run on the lane:
 #                it reads the driver's numeric and jsonb labels.
+#
+# Arrow Acceleration is opt-in: an entry that expects `arrow lane: enabled` or
+# an info decline sets `SLING_ARROW_LANE: 'true'` in `env:`. Entries 808 and 809
+# do not set it in `env:`; read each entry.
 #
 # Every entry seeds its source table (tests/pipelines/arrow/seed.sh) so a
 # partial range such as "770-783" is self-sufficient. The seed takes a lock and
@@ -52,6 +56,7 @@
 - id: 701
   name: 'arrow lane: default full-refresh engages'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -68,6 +73,7 @@
 - id: 702
   name: 'arrow lane: select includes'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -84,6 +90,7 @@
 - id: 703
   name: 'arrow lane: select excludes'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -100,6 +107,7 @@
 - id: 704
   name: 'arrow lane: select alias rename'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -116,6 +124,7 @@
 - id: 705
   name: 'arrow lane: column_casing upper'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -132,6 +141,7 @@
 - id: 706
   name: 'arrow lane: column_casing snake'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -148,6 +158,7 @@
 - id: 707
   name: 'arrow lane: where filter'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -167,6 +178,7 @@
 - id: 708
   name: 'arrow lane: source limit'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -183,6 +195,7 @@
 - id: 709
   name: 'arrow lane: incremental incremental_target'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -201,6 +214,7 @@
 - id: 710
   name: 'arrow lane: incremental incremental_state_int'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -220,6 +234,7 @@
 - id: 711
   name: 'arrow lane: incremental incremental_state_ts'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -239,6 +254,7 @@
 - id: 713
   name: 'arrow lane: truncate mode'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -257,6 +273,7 @@
 - id: 714
   name: 'arrow lane: snapshot mode'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -275,6 +292,7 @@
 - id: 715
   name: 'arrow lane: add_new_columns'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -291,6 +309,7 @@
 - id: 716
   name: 'arrow lane: adjust_column_type'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -307,6 +326,7 @@
 - id: 717
   name: 'arrow lane: target table exists from the row path'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -323,6 +343,7 @@
 - id: 718
   name: 'arrow lane: empty source'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -339,6 +360,7 @@
 - id: 719
   name: 'arrow lane: all-null column and unicode'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -355,6 +377,7 @@
 - id: 720
   name: 'arrow lane: staged Parquet on Snowflake'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'SNOWFLAKE'
     SCHEMA: 'public'
@@ -372,6 +395,7 @@
 - id: 723
   name: 'arrow lane: database to local Parquet'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'LOCAL'
     SCHEMA: 'public'
@@ -388,6 +412,7 @@
 - id: 724
   name: 'arrow lane: database to S3 Arrow file'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'AWS_S3'
     SCHEMA: 'public'
@@ -404,6 +429,7 @@
 - id: 725
   name: 'arrow lane: S3 Parquet file to Snowflake'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -423,6 +449,7 @@
 - id: 726
   name: 'arrow lane quiet: CDC group source is a native MySQL connection'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'MYSQL'
     TARGET: 'POSTGRES_ADBC'
     # MySQL has no schema layer over databases: the seed loads into the
@@ -441,6 +468,7 @@
 - id: 727
   name: 'arrow lane: Tier A transform'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -457,6 +485,7 @@
 - id: 728
   name: 'arrow lane: Tier B transform'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -475,6 +504,7 @@
 - id: 729
   name: 'arrow lane declines: columns cast (declines: the gate refuses any columns spec)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -489,6 +519,7 @@
 - id: 730
   name: 'arrow lane: file_max_rows rollover'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -506,6 +537,7 @@
   name: 'arrow lane: DuckDB ADBC to DuckDB ADBC'
   group: arrow_duckdb_adbc
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'DUCKDB_ADBC'
     TARGET: 'DUCKDB_ADBC'
     SCHEMA: 'main'
@@ -525,8 +557,9 @@
 # path. Both legs must load every row (SLING_ROW_CNT), with no "does not exist"
 # error from a temp table on a different handle.
 - id: 733
-  name: 'arrow lane: Postgres to plain duckdb:// (declines) and SLING_USE_ADBC duckdb:// (enabled)'
+  name: 'arrow lane: Postgres to plain duckdb:// (read_arrow) and SLING_USE_ADBC duckdb:// (adbc)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     SCHEMA: 'public'
   rows: 10000
@@ -538,6 +571,7 @@
     SLING_USE_ADBC=true sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn "duckdb:///tmp/arrow_dst_733.duckdb" --tgt-object "main.arrow_dst_733" --mode truncate
     rm -f /tmp/arrow_dst_733.duckdb
   output_contains:
+    - 'arrow lane: enabled (postgres -> duckdb/read_arrow)'
     - 'arrow lane: enabled (postgres -> duckdb/adbc)'
   output_does_not_contain:
     - 'falling back to row-based'
@@ -546,6 +580,7 @@
 - id: 734
   name: 'arrow lane: lane and row paths agree (verify)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -570,6 +605,7 @@
   name: 'arrow lane: lane and row paths agree (verify)'
   group: arrow_duckdb_adbc
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'DUCKDB_ADBC'
     TARGET: 'DUCKDB_ADBC'
     SCHEMA: 'main'
@@ -591,6 +627,7 @@
 - id: 738
   name: 'arrow lane: arrow file source, format from the path or set (SLING-126, SLING-127)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -614,6 +651,7 @@
 - id: 739
   name: 'arrow lane: arrow file in the IPC stream format reads on the lane and the row path (SLING-127)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -640,6 +678,7 @@
 - id: 736
   name: 'arrow lane: parallel_scan reads the same rows (verify)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -664,6 +703,7 @@
 - id: 737
   name: 'arrow lane: parallel_scan with an incremental update key (verify)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -708,6 +748,8 @@
 # zeros, so the text of 1.12345678901234567890 has 19 fraction digits.
 - id: 762
   name: 'arrow lane declines: unconstrained numeric'
+  env:
+    SLING_ARROW_LANE: 'true'
   run: |
     SLING_ROW_CNT= sling conns exec POSTGRES_ADBC "drop table if exists public.arrow_762_src; drop table if exists public.arrow_762_dst; create table public.arrow_762_src (id int, d numeric); insert into public.arrow_762_src values (1, 1.5), (2, -2.25), (3, 1.12345678901234567890), (4, 12345678901234567890123.5), (5, -123456789012345678901234567890.123456789012345678901), (6, null)"
     sling run -d --src-conn POSTGRES_ADBC --src-stream public.arrow_762_src --tgt-conn POSTGRES_ADBC --tgt-object public.arrow_762_dst --mode full-refresh
@@ -742,6 +784,7 @@
 - id: 741
   name: 'arrow lane declines: transform that adds a column'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -758,6 +801,7 @@
   name: 'arrow lane declines: transform stage the lane cannot classify'
   group: arrow_742_file
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -789,6 +833,7 @@
 - id: 744
   name: 'arrow lane declines: column constraint'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -804,6 +849,7 @@
 - id: 745
   name: 'arrow lane: metadata column is appended by the lane'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -842,6 +888,7 @@
 - id: 747
   name: 'arrow lane declines: null_if set'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -857,6 +904,7 @@
 - id: 748
   name: 'arrow lane declines: datetime_format set'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -872,6 +920,7 @@
 - id: 749
   name: 'arrow lane declines: max_decimals set'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -887,6 +936,7 @@
 - id: 750
   name: 'arrow lane declines: column_typing set'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -902,6 +952,7 @@
 - id: 751
   name: 'arrow lane declines: explicit format csv on Snowflake'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'SNOWFLAKE'
     SCHEMA: 'public'
@@ -917,6 +968,7 @@
 - id: 752
   name: 'arrow lane declines: use_bulk false'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -932,6 +984,7 @@
 - id: 753
   name: 'arrow lane: chunked read'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -951,6 +1004,7 @@
 - id: 754
   name: 'arrow lane: incremental state on a string update key'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -970,6 +1024,7 @@
 - id: 755
   name: 'arrow lane declines: adjust_column_type with a lossy gap'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -1008,6 +1063,7 @@
 - id: 757
   name: 'arrow lane declines: direct_insert set'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -1041,6 +1097,7 @@
 - id: 759
   name: 'arrow lane declines: SQL Server source is not in the lane list'
   env:
+    SLING_ARROW_LANE: 'true'
     SCHEMA: 'public'
     KEEP_TARGET: 'false'
   # D15 keeps SQL Server out until its type matrix runs, so the source row
@@ -1077,6 +1134,7 @@
 - id: 770
   name: 'arrow lane quiet: native Postgres source'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES'
     TARGET: 'POSTGRES'
     SCHEMA: 'public'
@@ -1092,6 +1150,7 @@
 - id: 771
   name: 'arrow lane quiet: CSV file target (format inferred)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'LOCAL'
     SCHEMA: 'public'
@@ -1107,6 +1166,7 @@
 - id: 772
   name: 'arrow lane quiet: MySQL target (not in the lane list)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     SCHEMA: 'public'
   rows: 10000
@@ -1138,6 +1198,7 @@
 - id: 775
   name: 'arrow lane declines: source with a uuid column (stage 2)'
   env:
+    SLING_ARROW_LANE: 'true'
     SOURCE: 'POSTGRES_ADBC'
     TARGET: 'POSTGRES_ADBC'
     SCHEMA: 'public'
@@ -1251,6 +1312,8 @@
 
 - id: 788
   name: 'row guard: postgres numeric and uuid keep their types on an ADBC source'
+  env:
+    SLING_ARROW_LANE: 'true'
   run: |
     sling conns exec POSTGRES "drop table if exists public.arrow_788"
     sling run -d --src-conn POSTGRES_ADBC --src-stream "select 1 as id, 12.34::numeric(10,2) as c_dec, '6f1c1b1e-2b7a-4c3e-9d7e-1a2b3c4d5e6f'::uuid as c_uuid" --tgt-conn POSTGRES_ADBC --tgt-object public.arrow_788 --mode full-refresh
@@ -1265,6 +1328,8 @@
 
 - id: 789
   name: 'arrow lane: postgres jsonb keeps json on a DuckDB ADBC target'
+  env:
+    SLING_ARROW_LANE: 'true'
   run: |
     rm -f /tmp/sling_arrow_789.duckdb
     sling run -d --src-conn POSTGRES_ADBC --src-stream "select 1 as id, '{\"a\":1}'::jsonb as c_json" --tgt-conn "duckdb:///tmp/sling_arrow_789.duckdb?use_adbc=true" --tgt-object main.arrow_789 --mode full-refresh
@@ -1275,6 +1340,8 @@
 
 - id: 790
   name: 'arrow lane: postgres numeric and jsonb keep their types and values'
+  env:
+    SLING_ARROW_LANE: 'true'
   run: |
     sling conns exec POSTGRES "drop table if exists public.arrow_790"
     sling run -d --src-conn POSTGRES_ADBC --src-stream "select 1 as id, 12.34::numeric(10,2) as c_dec, (-0.5)::numeric(10,1) as c_dec2, null::numeric(10,2) as c_dec3, '{\"a\":1}'::jsonb as c_json" --tgt-conn POSTGRES_ADBC --tgt-object public.arrow_790 --mode full-refresh
@@ -1292,6 +1359,8 @@
 
 - id: 791
   name: 'arrow lane declines: json column on Snowflake stays a json object'
+  env:
+    SLING_ARROW_LANE: 'true'
   run: |
     sling run -d --src-conn POSTGRES_ADBC --src-stream "select 1 as id, '{\"a\":1}'::jsonb as c_json" --tgt-conn SNOWFLAKE --tgt-object public.arrow_791 --mode full-refresh
     sling conns exec SNOWFLAKE "select 'res=' || typeof(c_json) || '|' || c_json:a::string as res from public.arrow_791"
@@ -1302,3 +1371,406 @@
     - 'res=OBJECT|1'
   output_does_not_contain:
     - 'arrow lane: enabled'
+
+# Postgres and DuckDB infinity dates reach ClickHouse as Arrow sentinel values.
+# The ClickHouse ADBC target rejects them. The error has a general hint (SLING-189).
+- id: 806
+  name: 'arrow lane: infinity into ClickHouse ADBC gives a hint (Postgres ADBC)'
+  group: arrow_duckdb_adbc
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+    TARGET: 'CLICKHOUSE_ADBC'
+  run: 'sling run -d -r tests/replications/arrow/a.806.clickhouse_infinity.yaml'
+  err: true
+  output_contains:
+    - 'arrow lane: enabled'
+    - 'Sling cannot load them into clickhouse'
+    - 'change these dates to NULL'
+
+- id: 807
+  name: 'arrow lane: infinity into ClickHouse ADBC gives a hint (DuckDB ADBC)'
+  group: arrow_duckdb_adbc
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'DUCKDB_ADBC'
+    SCHEMA: 'main'
+    TARGET: 'CLICKHOUSE_ADBC'
+  run: 'sling run -d -r tests/replications/arrow/a.806.clickhouse_infinity.yaml'
+  err: true
+  output_contains:
+    - 'arrow lane: enabled'
+    - 'Sling cannot load them into clickhouse'
+    - 'change these dates to NULL'
+# DuckLake with use_adbc: the ADBC handle is in memory and attaches the catalog
+# with the session SQL, so the lane ingests over ADBC (kind adbc).
+- id: 792
+  name: 'arrow lane: Postgres to DuckLake with use_adbc'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+    DUCKLAKE_ADBC_792: '{type: ducklake, catalog_conn_string: "/tmp/sling_792/catalog.ducklake", data_path: "/tmp/sling_792/data/", use_adbc: true}'
+  rows: 10000
+  run: |
+    /bin/rm -rf /tmp/sling_792 && mkdir -p /tmp/sling_792
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn DUCKLAKE_ADBC_792 --tgt-object "main.arrow_dst_792" --mode full-refresh
+    SLING_ROW_CNT= sling conns exec DUCKLAKE_ADBC_792 "select 'cnt=' || count(*) as res from main.arrow_dst_792"
+    /bin/rm -rf /tmp/sling_792
+  output_contains:
+    - 'arrow lane: enabled (postgres -> ducklake/adbc)'
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'Conflicting lock'
+
+# A DuckDB, DuckLake or MotherDuck source on the CLI sidecar (not ADBC) reads on
+# the lane: the sidecar writes an Arrow IPC stream (FORMAT ARROWS). Each entry
+# has its own source file, because two processes cannot open one DuckDB file.
+- id: 793
+  name: 'arrow lane: DuckDB sidecar source to a Parquet file'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'DUCKDB_SRC_793'
+    SCHEMA: 'main'
+    DUCKDB_SRC_793: '{type: duckdb, instance: /tmp/sling_793/src.duckdb}'
+  rows: 10000
+  run: |
+    /bin/rm -rf /tmp/sling_793 && mkdir -p /tmp/sling_793
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-object file:///tmp/sling_793/out.parquet --mode full-refresh
+    SLING_ROW_CNT= sling conns exec "$SOURCE" "select 'cnt=' || count(*) as res from read_parquet('/tmp/sling_793/out.parquet')"
+    /bin/rm -rf /tmp/sling_793
+  output_contains:
+    - 'arrow lane: enabled (duckdb -> file/file)'
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+- id: 794
+  name: 'arrow lane: DuckDB sidecar source, lane and row paths agree (verify)'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'DUCKDB_SRC_794'
+    TARGET: 'POSTGRES_ADBC'
+    SCHEMA: 'main'
+    DUCKDB_SRC_794: '{type: duckdb, instance: /tmp/sling_794/src.duckdb}'
+    VERIFY_MODE: 'except'
+    # the lane loads c_json as jsonb and c_ts as timestamp, the row path can
+    # pick json and timestamptz: compare the values
+    VERIFY_PROJECTION: 'c_bool, c_int2, c_int4, c_int8, c_float, cast(c_dec as numeric) as c_dec, c_str, c_str_uni, c_bin, c_date, c_ts, c_tsz, c_time, c_json::text as c_json, c_null'
+  run: |
+    /bin/rm -rf /tmp/sling_794 && mkdir -p /tmp/sling_794
+    bash tests/pipelines/arrow/seed.sh
+    SLING_ROW_CNT=10000 sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn "$TARGET" --tgt-object public.arrow_dst_794 --mode full-refresh
+    SLING_ROW_CNT=10000 SLING_ARROW_LANE=false sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn "$TARGET" --tgt-object public.arrow_dst_794_row --mode full-refresh
+    TABLE_A=public.arrow_dst_794 TABLE_B=public.arrow_dst_794_row sling run -d -p tests/pipelines/arrow/verify.yaml
+    SLING_ROW_CNT= sling conns exec "$TARGET" "drop table if exists public.arrow_dst_794"
+    SLING_ROW_CNT= sling conns exec "$TARGET" "drop table if exists public.arrow_dst_794_row"
+    /bin/rm -rf /tmp/sling_794
+  output_contains:
+    - 'arrow lane: enabled (duckdb -> postgres/adbc)'
+    - 'arrow lane verify'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+# The target is a use_adbc DuckDB, which ingests over ADBC. Case 805 has the
+# same source with a DuckDB sidecar target (read_arrow).
+- id: 795
+  name: 'arrow lane: DuckLake sidecar source to a DuckDB ADBC target'
+  env:
+    SLING_ARROW_LANE: 'true'
+    DUCKLAKE_SRC_795: '{type: ducklake, catalog_conn_string: "/tmp/sling_795/catalog.ducklake", data_path: "/tmp/sling_795/data/"}'
+    SOURCE: 'DUCKDB_SRC_795'
+    SCHEMA: 'main'
+    DUCKDB_SRC_795: '{type: duckdb, instance: /tmp/sling_795/seed.duckdb}'
+    DUCKDB_DST_795: '{type: duckdb, instance: /tmp/sling_795/dst.duckdb, use_adbc: true}'
+  run: |
+    /bin/rm -rf /tmp/sling_795 && mkdir -p /tmp/sling_795/data
+    bash tests/pipelines/arrow/seed.sh
+    SLING_ARROW_LANE=false sling run --src-conn DUCKDB_SRC_795 --src-stream main.arrow_src --tgt-conn DUCKLAKE_SRC_795 --tgt-object main.arrow_src --mode full-refresh
+    SLING_ROW_CNT=10000 sling run -d --src-conn DUCKLAKE_SRC_795 --src-stream main.arrow_src --tgt-conn DUCKDB_DST_795 --tgt-object main.arrow_dst_795 --mode full-refresh
+    SLING_ROW_CNT= sling conns exec DUCKDB_DST_795 "select 'cnt=' || count(*) as res from main.arrow_dst_795"
+    /bin/rm -rf /tmp/sling_795
+  output_contains:
+    - 'arrow lane: enabled (ducklake -> duckdb/adbc)'
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'Conflicting lock'
+
+# The incremental value comes from the target max of c_ts, so a second run
+# with no new rows loads none.
+- id: 796
+  name: 'arrow lane: DuckDB sidecar source incremental on c_ts'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'DUCKDB_SRC_796'
+    SCHEMA: 'main'
+    DUCKDB_SRC_796: '{type: duckdb, instance: /tmp/sling_796/src.duckdb}'
+  run: |
+    /bin/rm -rf /tmp/sling_796 && mkdir -p /tmp/sling_796
+    bash tests/pipelines/arrow/seed.sh
+    SLING_ROW_CNT= sling conns exec POSTGRES_ADBC "drop table if exists public.arrow_dst_796"
+    SLING_ROW_CNT=10000 sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn POSTGRES_ADBC --tgt-object public.arrow_dst_796 --mode incremental --update-key c_ts
+    SLING_ROW_CNT=0 sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn POSTGRES_ADBC --tgt-object public.arrow_dst_796 --mode incremental --update-key c_ts
+    SLING_ROW_CNT= sling conns exec POSTGRES_ADBC "select 'cnt=' || count(*) as res from public.arrow_dst_796"
+    SLING_ROW_CNT= sling conns exec POSTGRES_ADBC "drop table if exists public.arrow_dst_796"
+    /bin/rm -rf /tmp/sling_796
+  output_contains:
+    - 'arrow lane: enabled (duckdb -> postgres/adbc)'
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+- id: 797
+  name: 'arrow lane: DuckDB sidecar source with a transform and _sling_loaded_at'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'DUCKDB_SRC_797'
+    SCHEMA: 'main'
+    DUCKDB_SRC_797: '{type: duckdb, instance: /tmp/sling_797/src.duckdb}'
+  rows: 10000
+  run: |
+    /bin/rm -rf /tmp/sling_797 && mkdir -p /tmp/sling_797
+    bash tests/pipelines/arrow/seed.sh
+    SLING_LOADED_AT_COLUMN=true sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-object file:///tmp/sling_797/out.parquet --mode full-refresh --transforms '{"c_str": "upper(value)"}'
+    SLING_ROW_CNT= sling conns exec "$SOURCE" "select 'res=' || count(*) || '|' || count(_sling_loaded_at) || '|' || count(*) filter (where c_str <> upper(c_str)) as res from read_parquet('/tmp/sling_797/out.parquet')"
+    /bin/rm -rf /tmp/sling_797
+  output_contains:
+    - 'arrow lane: enabled (duckdb -> file/file)'
+    - 'res=10000|10000|0'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+# SLING-799: a DuckDB, DuckLake or MotherDuck target on the CLI sidecar takes
+# the lane records (kind read_arrow). The sidecar writes them to Arrow files
+# (copy_method arrow_file, the default) or serves them over HTTP (arrow_http),
+# and loads them with read_arrow. Each entry has its own local files.
+- id: 798
+  name: 'arrow lane: Postgres to a DuckDB sidecar, lane and row paths agree (verify)'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    TARGET: 'DUCKDB_798'
+    SCHEMA: 'public'
+    DUCKDB_798: '{type: duckdb, instance: /tmp/sling_798/t.duckdb}'
+    VERIFY_MODE: 'except'
+    VERIFY_PROJECTION: 'c_bool, c_int2, c_int4, c_int8, c_float, cast(c_dec as numeric) as c_dec, c_str, c_str_uni, c_bin, c_date, c_ts, c_tsz, c_time, c_json, c_null'
+  run: |
+    /bin/rm -rf /tmp/sling_798 && mkdir -p /tmp/sling_798
+    bash tests/pipelines/arrow/seed.sh
+    SLING_ROW_CNT=10000 sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn "$TARGET" --tgt-object main.arrow_dst_798 --mode full-refresh
+    SLING_ROW_CNT=10000 SLING_ARROW_LANE=false sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn "$TARGET" --tgt-object main.arrow_dst_798_row --mode full-refresh
+    TABLE_A=main.arrow_dst_798 TABLE_B=main.arrow_dst_798_row sling run -d -p tests/pipelines/arrow/verify.yaml
+    /bin/rm -rf /tmp/sling_798
+  output_contains:
+    - 'arrow lane: enabled (postgres -> duckdb/read_arrow)'
+    - 'duckdb arrow file 0:'
+    - 'arrow lane verify'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+# The incremental run merges from the temp table into the final table. One
+# seed row has a null c_int8, so the stream leaves it out of the merge key.
+- id: 799
+  name: 'arrow lane: Postgres to a local DuckLake, full-refresh then incremental merge'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+    DUCKLAKE_799: '{type: ducklake, catalog_conn_string: "/tmp/sling_799/catalog.ducklake", data_path: "/tmp/sling_799/data/"}'
+  rows: 9999
+  run: |
+    /bin/rm -rf /tmp/sling_799 && mkdir -p /tmp/sling_799/data
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "select * from $SCHEMA.arrow_src where c_int8 is not null" --tgt-conn DUCKLAKE_799 --tgt-object main.arrow_dst_799 --mode full-refresh
+    sling run -d --src-conn "$SOURCE" --src-stream "select * from $SCHEMA.arrow_src where c_int8 is not null" --tgt-conn DUCKLAKE_799 --tgt-object main.arrow_dst_799 --mode incremental --primary-key c_int8
+    SLING_ROW_CNT= sling conns exec DUCKLAKE_799 "select 'cnt=' || count(*) || '|' || count(distinct c_int8) as res from main.arrow_dst_799"
+    /bin/rm -rf /tmp/sling_799
+  output_contains:
+    - 'arrow lane: enabled (postgres -> ducklake/read_arrow)'
+    - 'cnt=9999|9999'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+- id: 800
+  name: 'arrow lane: Postgres to a DuckDB sidecar with copy_method arrow_http'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+    DUCKDB_800: '{type: duckdb, instance: /tmp/sling_800/t.duckdb, copy_method: arrow_http}'
+  rows: 10000
+  run: |
+    /bin/rm -rf /tmp/sling_800 && mkdir -p /tmp/sling_800
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn DUCKDB_800 --tgt-object main.arrow_dst_800 --mode full-refresh
+    SLING_ROW_CNT= sling conns exec DUCKDB_800 "select 'cnt=' || count(*) as res from main.arrow_dst_800"
+    /bin/rm -rf /tmp/sling_800
+  output_contains:
+    - 'arrow lane: enabled (postgres -> duckdb/read_arrow)'
+    - 'started http://127.0.0.1'
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'duckdb arrow file 0:'
+
+- id: 801
+  name: 'arrow lane: Parquet file to a DuckDB sidecar'
+  env:
+    SLING_ARROW_LANE: 'true'
+    DUCKDB_801: '{type: duckdb, instance: /tmp/sling_801/t.duckdb}'
+  rows: 1000
+  run: |
+    /bin/rm -rf /tmp/sling_801 && mkdir -p /tmp/sling_801
+    sling run -d --src-stream file://tests/files/test1.parquet --tgt-conn DUCKDB_801 --tgt-object main.arrow_dst_801 --mode full-refresh
+    SLING_ROW_CNT= sling conns exec DUCKDB_801 "select 'cnt=' || count(*) as res from main.arrow_dst_801"
+    /bin/rm -rf /tmp/sling_801
+  output_contains:
+    - 'arrow lane: enabled (file -> duckdb/read_arrow)'
+    - 'cnt=1000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+# read_arrow of a local file on MotherDuck: the client reads the file.
+- id: 802
+  name: 'arrow lane: Postgres to MotherDuck'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+  rows: 500
+  run: |
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn MOTHERDUCK --tgt-object main.arrow_dst_802 --mode full-refresh --limit 500
+    SLING_ROW_CNT= sling conns exec MOTHERDUCK "select 'cnt=' || count(*) as res from main.arrow_dst_802"
+    SLING_ROW_CNT= sling conns exec MOTHERDUCK "drop table if exists main.arrow_dst_802"
+  output_contains:
+    - 'arrow lane: enabled (postgres -> motherduck/read_arrow)'
+    - 'cnt=500'
+  output_does_not_contain:
+    - 'falling back to row-based'
+
+# A free build declines at debug, so the stream takes the row path quietly.
+- id: 803
+  name: 'arrow lane: free build to a DuckDB sidecar takes the row path'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+    SLING_CLI_TOKEN: ''
+    SLING_PROJECT_TOKEN: ''
+    DUCKDB_803: '{type: duckdb, instance: /tmp/sling_803/t.duckdb}'
+  rows: 10000
+  run: |
+    /bin/rm -rf /tmp/sling_803 && mkdir -p /tmp/sling_803
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn DUCKDB_803 --tgt-object main.arrow_dst_803 --mode full-refresh
+    SLING_ROW_CNT= sling conns exec DUCKDB_803 "select 'cnt=' || count(*) as res from main.arrow_dst_803"
+    /bin/rm -rf /tmp/sling_803
+  output_contains:
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'arrow lane: enabled'
+    - 'falling back to row-based'
+
+# A failed lane load rolls back the direct load (one sidecar transaction): the
+# truncate is undone, the old rows stay, and no temp file stays. The Postgres
+# ADBC reader gives one record here, and a part never splits a record.
+- id: 804
+  name: 'arrow lane: a failed load into a DuckDB sidecar keeps the old rows (arrow_file and arrow_http)'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+  run: |
+    set -e
+    d=/tmp/sling_804 && /bin/rm -rf $d && mkdir -p $d/tmp
+    export SLING_TEMP_DIR=$d/tmp
+    bash tests/pipelines/arrow/seed.sh
+    for m in arrow_file arrow_http; do
+      export DUCKDB_804="{type: duckdb, instance: $d/$m.duckdb, copy_method: $m}"
+      SLING_ROW_CNT= sling conns exec DUCKDB_804 "create table main.arrow_dst_804 (c_int8 bigint check (c_int8 < 9000), c_str varchar); insert into main.arrow_dst_804 values (1, 'old'), (2, 'old')"
+      if sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --select c_int8,c_str --tgt-conn DUCKDB_804 --tgt-object main.arrow_dst_804 --mode truncate > $d/$m.log 2>&1; then
+        cat $d/$m.log; echo "FAIL: the $m load must fail on the check constraint"; exit 1
+      fi
+      cat $d/$m.log
+      SLING_ROW_CNT= sling conns exec DUCKDB_804 "select 'res_$m=' || count(*) || '|' || min(c_str) as res from main.arrow_dst_804"
+      if ls $d/tmp | grep -q .; then ls -la $d/tmp; echo "FAIL: temp files left after $m"; exit 1; fi
+      echo "SUCCESS: no temp file left after $m"
+    done
+    /bin/rm -rf $d
+  output_contains:
+    - 'arrow lane: enabled (postgres -> duckdb/read_arrow)'
+    - 'duckdb arrow file 0:'
+    - 'duckdb http batch 0:'
+    - 'CHECK constraint failed'
+    - 'res_arrow_file=2|old'
+    - 'res_arrow_http=2|old'
+    - 'SUCCESS: no temp file left after arrow_file'
+    - 'SUCCESS: no temp file left after arrow_http'
+
+# Both ends on the lane: the DuckLake sidecar source (3b) writes records
+# that the DuckDB sidecar target loads with read_arrow.
+- id: 805
+  name: 'arrow lane: DuckLake sidecar source to a DuckDB sidecar target'
+  env:
+    SLING_ARROW_LANE: 'true'
+    SOURCE: 'DUCKDB_SRC_805'
+    SCHEMA: 'main'
+    DUCKDB_SRC_805: '{type: duckdb, instance: /tmp/sling_805/seed.duckdb}'
+    DUCKLAKE_SRC_805: '{type: ducklake, catalog_conn_string: "/tmp/sling_805/catalog.ducklake", data_path: "/tmp/sling_805/data/"}'
+    DUCKDB_DST_805: '{type: duckdb, instance: /tmp/sling_805/dst.duckdb}'
+  run: |
+    /bin/rm -rf /tmp/sling_805 && mkdir -p /tmp/sling_805/data
+    bash tests/pipelines/arrow/seed.sh
+    SLING_ARROW_LANE=false sling run --src-conn DUCKDB_SRC_805 --src-stream main.arrow_src --tgt-conn DUCKLAKE_SRC_805 --tgt-object main.arrow_src --mode full-refresh
+    SLING_ROW_CNT=10000 sling run -d --src-conn DUCKLAKE_SRC_805 --src-stream main.arrow_src --tgt-conn DUCKDB_DST_805 --tgt-object main.arrow_dst_805 --mode full-refresh
+    SLING_ROW_CNT= sling conns exec DUCKDB_DST_805 "select 'cnt=' || count(*) as res from main.arrow_dst_805"
+    /bin/rm -rf /tmp/sling_805
+  output_contains:
+    - 'arrow lane: enabled (ducklake -> duckdb/read_arrow)'
+    - 'cnt=10000'
+  output_does_not_contain:
+    - 'falling back to row-based'
+    - 'Conflicting lock'
+
+# Without SLING_ARROW_LANE=true and without a known plan, the gate declines at
+# debug level and sends no licensing request. The use_adbc note tells how to
+# opt in. Needs a 36-char CLI token and no earlier gated feature in the run.
+- id: 808
+  name: 'arrow lane quiet: no opt-in and no known plan declines quietly'
+  env:
+    SOURCE: 'POSTGRES_ADBC'
+    TARGET: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+  rows: 10000
+  run: |
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d --src-conn "$SOURCE" --src-stream "$SCHEMA.arrow_src" --tgt-conn "$TARGET" --tgt-object "$SCHEMA.arrow_dst_808" --mode full-refresh
+    SLING_ROW_CNT= sling conns exec "$TARGET" "drop table if exists $SCHEMA.arrow_dst_808"
+  output_contains:
+    - 'SLING_ARROW_LANE=true'
+  output_does_not_contain:
+    - 'arrow lane: enabled'
+    - 'falling back to row-based'
+
+# The replication env block opts in: the CLI copies it to the process
+# environment before the gate runs. Needs a CLI Pro Max token.
+- id: 809
+  name: 'arrow lane: SLING_ARROW_LANE=true in the replication env engages'
+  env:
+    SOURCE: 'POSTGRES_ADBC'
+    TARGET: 'POSTGRES_ADBC'
+    SCHEMA: 'public'
+  rows: 10000
+  run: |
+    bash tests/pipelines/arrow/seed.sh
+    sling run -d -r tests/replications/arrow/a.809.env_opt_in.yaml
+  output_contains:
+    - 'arrow lane: enabled'
+  output_does_not_contain:
+    - 'falling back to row-based'

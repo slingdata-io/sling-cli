@@ -174,3 +174,21 @@ func TestRefs(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"op:vault/item/field", `exec:ls")}`, "file:/etc/hosts"}, got)
 }
+
+func TestParseRefInvalidBackend(t *testing.T) {
+	ref, err := ParseRef("ref+exec://id")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidBackend)
+	assert.ErrorContains(t, err, `"exec" is not a valid secret backend`)
+	assert.Equal(t, "exec", ref.Kind)
+	assert.Equal(t, "id", ref.Path)
+}
+
+func TestCheckInvalidRefs(t *testing.T) {
+	bad := map[string]any{"a": map[string]any{"b": []any{"x", `{secret("ref+exec://ls")}`}}}
+	assert.ErrorIs(t, CheckInvalidRefs(bad), ErrInvalidBackend)
+	assert.ErrorIs(t, CheckInvalidRefs(map[string]any{"k": "ref+exec://id"}), ErrInvalidBackend)
+
+	good := map[string]any{"a": "op://vault/item/field", "b": []any{"ref+file:///etc/hosts"}}
+	assert.NoError(t, CheckInvalidRefs(good))
+}

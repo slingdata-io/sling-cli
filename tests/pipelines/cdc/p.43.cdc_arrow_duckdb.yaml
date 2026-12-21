@@ -1,0 +1,141 @@
+# CDC from MySQL into a DuckDB-family target: Phase B loads the Arrow cache
+# file into the temp table with read_arrow. The changes in the run phase cover
+# update-then-delete (3), repeated updates (4), delete (5), insert-then-delete
+# (13) and delete-then-insert (6).
+# PHASE: setup (tables and snapshot), run (changes and CDC run), check.
+# Needs MYSQL_GTID (binlog on), POSTGRES and SLING_STATE=POSTGRES/sling_state_cdc_arrow_<NAME>.
+
+env:
+  TARGET: ${TARGET}
+  SCHEMA: ${SCHEMA}
+  NAME: ${NAME}
+  PHASE: ${PHASE}
+
+steps:
+  - if: env.PHASE == "setup"
+    connection: MYSQL_GTID
+    query: |
+      DROP TABLE IF EXISTS test_db.cdc_arrow_{env.NAME}_hard;
+      DROP TABLE IF EXISTS test_db.cdc_arrow_{env.NAME}_soft;
+      CREATE TABLE test_db.cdc_arrow_{env.NAME}_hard (id INT PRIMARY KEY, amount INT, note VARCHAR(50));
+      CREATE TABLE test_db.cdc_arrow_{env.NAME}_soft (id INT PRIMARY KEY, amount INT, note VARCHAR(50));
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_hard VALUES (1, 10, 'n1'), (2, 20, 'n2'), (3, 30, 'n3'), (4, 40, 'n4'), (5, 50, 'n5'), (6, 60, 'n6'), (7, 70, 'n7'), (8, 80, 'n8'), (9, 90, 'n9'), (10, 100, 'n10');
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_soft VALUES (1, 10, 'n1'), (2, 20, 'n2'), (3, 30, 'n3'), (4, 40, 'n4'), (5, 50, 'n5'), (6, 60, 'n6'), (7, 70, 'n7'), (8, 80, 'n8'), (9, 90, 'n9'), (10, 100, 'n10');
+
+  - if: env.PHASE == "setup"
+    connection: '{env.TARGET}'
+    query: |
+      DROP TABLE IF EXISTS {env.SCHEMA}.cdc_arrow_{env.NAME}_hard;
+      DROP TABLE IF EXISTS {env.SCHEMA}.cdc_arrow_{env.NAME}_soft
+
+  - if: env.PHASE == "setup"
+    connection: POSTGRES
+    query: DROP TABLE IF EXISTS sling_state_cdc_arrow_{env.NAME}._sling_state
+
+  # one autocommit transaction for each statement
+  - if: env.PHASE == "run"
+    connection: MYSQL_GTID
+    query: |
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_hard VALUES (11, 110, 'n11');
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_hard VALUES (12, 120, 'n12');
+      UPDATE test_db.cdc_arrow_{env.NAME}_hard SET amount = amount + 1 WHERE id = 2;
+      UPDATE test_db.cdc_arrow_{env.NAME}_hard SET amount = amount + 1 WHERE id = 3;
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_hard WHERE id = 3;
+      UPDATE test_db.cdc_arrow_{env.NAME}_hard SET amount = amount + 1 WHERE id = 4;
+      UPDATE test_db.cdc_arrow_{env.NAME}_hard SET amount = amount + 1 WHERE id = 4;
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_hard WHERE id = 5;
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_hard VALUES (13, 130, 'n13');
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_hard WHERE id = 13;
+      UPDATE test_db.cdc_arrow_{env.NAME}_hard SET amount = amount + 1 WHERE id = 6;
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_hard WHERE id = 6;
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_hard VALUES (6, 66, 'n6');
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_soft VALUES (11, 110, 'n11');
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_soft VALUES (12, 120, 'n12');
+      UPDATE test_db.cdc_arrow_{env.NAME}_soft SET amount = amount + 1 WHERE id = 2;
+      UPDATE test_db.cdc_arrow_{env.NAME}_soft SET amount = amount + 1 WHERE id = 3;
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_soft WHERE id = 3;
+      UPDATE test_db.cdc_arrow_{env.NAME}_soft SET amount = amount + 1 WHERE id = 4;
+      UPDATE test_db.cdc_arrow_{env.NAME}_soft SET amount = amount + 1 WHERE id = 4;
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_soft WHERE id = 5;
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_soft VALUES (13, 130, 'n13');
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_soft WHERE id = 13;
+      UPDATE test_db.cdc_arrow_{env.NAME}_soft SET amount = amount + 1 WHERE id = 6;
+      DELETE FROM test_db.cdc_arrow_{env.NAME}_soft WHERE id = 6;
+      INSERT INTO test_db.cdc_arrow_{env.NAME}_soft VALUES (6, 66, 'n6');
+
+  # setup: snapshot. run: the changes above.
+  - if: env.PHASE == "setup" || env.PHASE == "run"
+    type: replication
+    replication:
+      source: MYSQL_GTID
+      target: '{env.TARGET}'
+      defaults:
+        mode: change-capture
+        object: '{env.SCHEMA}.{stream_table}'
+        change_capture_options:
+          run_max_duration: 15s
+      streams:
+        test_db.cdc_arrow_{env.NAME}_hard:
+        test_db.cdc_arrow_{env.NAME}_soft:
+          change_capture_options:
+            soft_delete: true
+
+  - if: env.PHASE == "check"
+    type: query
+    connection: '{env.TARGET}'
+    query: SELECT string_agg(id::varchar, ',' ORDER BY id) AS ids, count(*) AS cnt, sum(amount)::varchar AS amount FROM {env.SCHEMA}.cdc_arrow_{env.NAME}_hard
+    into: hard
+
+  - if: env.PHASE == "check"
+    type: query
+    connection: MYSQL_GTID
+    query: SELECT CAST(SUM(amount) AS CHAR) AS amount FROM test_db.cdc_arrow_{env.NAME}_hard
+    into: hard_src
+
+  - if: env.PHASE == "check"
+    type: log
+    message: 'cdc_arrow_{env.NAME}_hard ids={store.hard[0].ids} amount={store.hard[0].amount} source={store.hard_src[0].amount}'
+
+  - if: env.PHASE == "check"
+    type: check
+    check: store.hard[0].ids == "1,2,4,6,7,8,9,10,11,12" && int_parse(store.hard[0].cnt) == 10
+    failure_message: 'hard delete: unexpected ids {store.hard}'
+
+  - if: env.PHASE == "check"
+    type: check
+    check: store.hard[0].amount == store.hard_src[0].amount
+    failure_message: 'hard delete: amount {store.hard} differs from the source {store.hard_src}'
+
+  - if: env.PHASE == "check"
+    type: query
+    connection: '{env.TARGET}'
+    query: |
+      SELECT
+        (SELECT string_agg(id::varchar, ',' ORDER BY id) FROM {env.SCHEMA}.cdc_arrow_{env.NAME}_soft WHERE coalesce(_sling_synced_op, '') <> 'D') AS live,
+        (SELECT string_agg(id::varchar, ',' ORDER BY id) FROM {env.SCHEMA}.cdc_arrow_{env.NAME}_soft WHERE _sling_synced_op = 'D') AS deleted,
+        (SELECT sum(amount)::varchar FROM {env.SCHEMA}.cdc_arrow_{env.NAME}_soft WHERE coalesce(_sling_synced_op, '') <> 'D') AS amount
+    into: soft
+
+  - if: env.PHASE == "check"
+    type: query
+    connection: MYSQL_GTID
+    query: SELECT CAST(SUM(amount) AS CHAR) AS amount FROM test_db.cdc_arrow_{env.NAME}_soft
+    into: soft_src
+
+  - if: env.PHASE == "check"
+    type: log
+    message: 'cdc_arrow_{env.NAME}_soft live={store.soft[0].live} deleted={store.soft[0].deleted} amount={store.soft[0].amount}'
+
+  - if: env.PHASE == "check"
+    type: check
+    check: store.soft[0].live == "1,2,4,6,7,8,9,10,11,12" && store.soft[0].deleted == "3,5"
+    failure_message: 'soft delete: unexpected rows {store.soft}'
+
+  - if: env.PHASE == "check"
+    type: check
+    check: store.soft[0].amount == store.soft_src[0].amount
+    failure_message: 'soft delete: amount {store.soft} differs from the source {store.soft_src}'
+
+  - if: env.PHASE == "check"
+    type: log
+    message: 'CDC arrow {env.TARGET} PASSED'

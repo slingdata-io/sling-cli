@@ -57,8 +57,7 @@ core:
     SELECT {src_fields} FROM (
       SELECT *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
       FROM {src_table}
-      WHERE _sling_synced_op != 'D'
-    ) src WHERE _rn = 1
+    ) src WHERE _rn = 1 AND _sling_synced_op != 'D'
 
   merge_change_capture_soft: |
     UPDATE {tgt_table} tgt SET _sling_synced_at = CURRENT_TIMESTAMP, _sling_synced_op = 'D'
@@ -75,16 +74,14 @@ core:
       SELECT 1 FROM (
         SELECT *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
         FROM {src_table}
-        WHERE _sling_synced_op != 'D'
       ) src
-      WHERE src._rn = 1 AND {src_tgt_pk_equal}
+      WHERE src._rn = 1 AND src._sling_synced_op != 'D' AND {src_tgt_pk_equal}
     );
     INSERT INTO {tgt_table} ({insert_fields})
     SELECT {src_fields} FROM (
       SELECT *, ROW_NUMBER() OVER (PARTITION BY {pk_fields} ORDER BY _sling_cdc_seq DESC) as _rn
       FROM {src_table}
-      WHERE _sling_synced_op != 'D'
-    ) src WHERE _rn = 1
+    ) src WHERE _rn = 1 AND _sling_synced_op != 'D'
 
 variable:
   quote_char: '"'

@@ -200,7 +200,7 @@ defaults:
 
 | Option | Description |
 |--------|-------------|
-| `column_casing` | snake, upper, lower, source |
+| `column_casing` | normalize, source, target, snake, camel, upper, lower |
 | `add_new_columns` | Auto-add new columns |
 | `use_bulk` | Use bulk loading |
 | `delete_missing` | `soft` or `hard` delete of PK rows absent from source |

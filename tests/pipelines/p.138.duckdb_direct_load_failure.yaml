@@ -1,0 +1,82 @@
+# A failed load into a DuckDB-family target keeps the old rows (SLING-779).
+# The load goes directly into the final table in one transaction. The source
+# fails after 500k rows. file_max_rows splits the load into parts of 100k
+# rows, so some parts are inserted before the failure. The rollback removes
+# them, and also the DROP of full-refresh and the DELETE of truncate.
+# The suite case sets DUCK_FAIL (the target) and DUCK_FAIL_SRC.
+
+steps:
+  - type: replication
+    id: seed
+    on_failure: abort
+    replication:
+      source: DUCK_FAIL_SRC
+      target: DUCK_FAIL
+      defaults:
+        mode: full-refresh
+        sql: select range::int as id, 'old' as v from range(1000)
+      streams:
+        direct_fail_fr:
+          object: main.direct_fail_fr
+        direct_fail_tr:
+          object: main.direct_fail_tr
+        direct_fail_inc:
+          object: main.direct_fail_inc
+
+  - type: replication
+    id: fail_loads
+    on_failure: warn
+    replication:
+      source: DUCK_FAIL_SRC
+      target: DUCK_FAIL
+      defaults:
+        sql: select range::int as id, case when range < 500000 then 'x' else error('boom') end as v from range(1000000)
+        target_options:
+          file_max_rows: 100000
+      streams:
+        direct_fail_fr:
+          object: main.direct_fail_fr
+          mode: full-refresh
+        direct_fail_tr:
+          object: main.direct_fail_tr
+          mode: truncate
+        direct_fail_inc:
+          sql: |
+            select * from (
+              select range::int as id, case when range < 500000 then 'x' else error('boom') end as v from range(1000000)
+            ) where {incremental_where_cond}
+          object: main.direct_fail_inc
+          mode: incremental
+          update_key: id
+
+  - type: query
+    connection: DUCK_FAIL
+    query: |
+      select 'full-refresh' as mode, count(*) as cnt, max(v) as v from main.direct_fail_fr
+      union all
+      select 'truncate', count(*), max(v) from main.direct_fail_tr
+      union all
+      select 'append', count(*), max(v) from main.direct_fail_inc
+      order by 1
+    into: result
+
+  - type: log
+    message: 'after the failed loads => {store.result}'
+
+  - type: check
+    check: int_parse(store.result[1].cnt) == 1000 && store.result[1].v == "old"
+    failure_message: 'full-refresh did not keep the old rows: {store.result[1]}'
+  - type: log
+    message: 'SUCCESS: old rows kept after failed full-refresh'
+
+  - type: check
+    check: int_parse(store.result[2].cnt) == 1000 && store.result[2].v == "old"
+    failure_message: 'truncate did not keep the old rows: {store.result[2]}'
+  - type: log
+    message: 'SUCCESS: old rows kept after failed truncate'
+
+  - type: check
+    check: int_parse(store.result[0].cnt) == 1000 && store.result[0].v == "old"
+    failure_message: 'append did not keep the old rows: {store.result[0]}'
+  - type: log
+    message: 'SUCCESS: old rows kept after failed append'

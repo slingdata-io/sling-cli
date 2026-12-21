@@ -1,0 +1,37 @@
+# DuckDB-family imports (SLING-778). copy_method arrow_file (the default)
+# writes each part to a temp Arrow file and loads it with read_arrow.
+# copy_method arrow_http serves each part over a local HTTP server.
+# file_max_rows splits the 1000 rows into 4 parts (one INSERT each).
+source: LOCAL
+target: DUCK_IMPORT
+
+defaults:
+  mode: full-refresh
+  target_options:
+    file_max_rows: 250
+
+hooks:
+  end:
+    - type: check
+      check: execution.status.error == 0
+      on_failure: break
+
+    - type: query
+      connection: '{target.name}'
+      query: select count(*) as cnt, count(distinct id) as ids from main.import_method_t
+      into: result
+
+    - type: check
+      check: int_parse(store.result[0].cnt) == 1000 && int_parse(store.result[0].ids) == 1000
+      failure_message: 'expected 1000 rows, got {store.result}'
+
+    - type: query
+      connection: '{target.name}'
+      query: drop table if exists main.import_method_t
+
+    - type: log
+      message: 'SUCCESS: {target.name} import loaded 1000 rows'
+
+streams:
+  "file://tests/files/test1.csv":
+    object: main.import_method_t
