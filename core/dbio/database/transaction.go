@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"sort"
 	"strings"
@@ -64,7 +65,7 @@ func (r statementRunner) run(ctx context.Context, stmts []string) (Result, error
 		}
 		out, err := r.exec(ctx, stmt)
 		if err != nil {
-			return res, g.Error(err, "Error executing statement %d of %d, the next statements did not run", i+1, len(stmts))
+			return res, statementError(err, i, len(stmts))
 		}
 		if out != nil {
 			ra, _ := out.RowsAffected()
@@ -76,6 +77,66 @@ func (r statementRunner) run(ctx context.Context, stmts []string) (Result, error
 		}
 	}
 	return res, nil
+}
+
+// statementError adds the statement number to the error of stmts[i]. A closed
+// session after the first statement gives a new root error, so that a caller
+// does not run the first statements again.
+func statementError(err error, i, total int) error {
+	if total == 1 {
+		return err
+	}
+	msg := err.Error()
+	if i > 0 && (strings.Contains(msg, driver.ErrBadConn.Error()) || strings.Contains(msg, sql.ErrConnDone.Error())) {
+		return g.Error("the database session closed at statement %d of %d", i+1, total)
+	}
+	return g.Error(err, "Error executing statement %d of %d, the next statements did not run", i+1, total)
+}
+
+// sqlHandle runs statements on the pool or on one session
+type sqlHandle interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryxContext(ctx context.Context, query string, args ...any) (*sqlx.Rows, error)
+}
+
+// sessionKey is the context key of the pinned session of one connection
+type sessionKey struct{ conn *BaseConn }
+
+// PinSession holds one database session for all statements that run with the
+// pinned context. Without it, the driver can reset the session between two
+// statements, which ends a transaction and drops temporary tables.
+// The caller must close all rows before it calls release.
+func (conn *BaseConn) PinSession(ctx context.Context) (pinned context.Context, release func(), err error) {
+	release = func() {}
+	if err = reconnectIfClosed(conn); err != nil {
+		return ctx, release, g.Error(err, "Could not reconnect")
+	}
+
+	key := sessionKey{conn}
+	if conn.db == nil || conn.tx != nil || conn.Type == dbio.TypeDbBigQuery || ctx.Value(key) != nil {
+		return ctx, release, nil
+	}
+
+	// a held session has no retry on a stale connection, so ping it first
+	for range 3 {
+		var session *sqlx.Conn
+		if session, err = conn.db.Connx(ctx); err != nil {
+			continue
+		}
+		if err = session.PingContext(ctx); err == nil {
+			return context.WithValue(ctx, key, session), func() { session.Close() }, nil
+		}
+		session.Close()
+	}
+	return ctx, release, g.Error(err, "could not get a database session")
+}
+
+// handle returns the pinned session of ctx, or the pool
+func (conn *BaseConn) handle(ctx context.Context) sqlHandle {
+	if session, ok := ctx.Value(sessionKey{conn}).(*sqlx.Conn); ok {
+		return session
+	}
+	return conn.db
 }
 
 // Connection return the connection

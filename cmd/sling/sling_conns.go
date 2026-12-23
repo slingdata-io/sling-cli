@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/hex"
 	"fmt"
@@ -37,7 +38,7 @@ func processConns(c *g.CliSC) (ok bool, err error) {
 	ef := env.LoadSlingEnvFile()
 	ec := connection.EnvFileConns{EnvFile: &ef}
 	// resolved per-subcommand below; default falls back to SLING_OUTPUT
-	var asJSON, asArrow, asCSV bool
+	var asJSON bool
 
 	entries := connection.GetLocalConns(true)
 	defer connection.CloseAll()
@@ -140,9 +141,6 @@ func processConns(c *g.CliSC) (ok bool, err error) {
 		if err != nil {
 			return ok, err
 		}
-		asJSON = output == "json"
-		asCSV = output == "csv"
-		asArrow = output == "arrow"
 
 		// --limit: default 100, "0" means no limit. String type so we can
 		// distinguish "not provided" (use default) from explicit 0.
@@ -154,7 +152,6 @@ func processConns(c *g.CliSC) (ok bool, err error) {
 			}
 			limit = n
 		}
-		queryOpts := g.M("limit", limit)
 
 		name := cast.ToString(c.Vals["name"])
 		conn := entries.Get(name)
@@ -179,162 +176,26 @@ func processConns(c *g.CliSC) (ok bool, err error) {
 			return ok, g.Error(err, "cannot connect to database (%s)", conn.Connection.Type)
 		}
 
-		queries := append([]string{cast.ToString(c.Vals["queries..."])}, flaggy.TrailingArguments...)
-
-		var totalAffected int64
-		for i, query := range queries {
-
-			query, err = sling.GetSQLText(query)
-			if err != nil {
+		texts := append([]string{cast.ToString(c.Vals["queries..."])}, flaggy.TrailingArguments...)
+		for i := range texts {
+			if texts[i], err = sling.GetSQLText(texts[i]); err != nil {
 				return ok, g.Error(err, "cannot get query")
-			}
-
-			sQuery, err := database.ParseTableName(query, dbConn.GetType())
-			if err != nil {
-				return ok, g.Error(err, "cannot parse query")
-			}
-
-			if len(database.ParseSQLMultiStatements(query, dbConn.GetType())) == 1 && (!sQuery.IsQuery() || (strings.Contains(strings.ToLower(query), "select") && !strings.Contains(strings.ToLower(query), "insert")) || g.In(conn.Connection.Type, dbio.TypeDbPrometheus, dbio.TypeDbMongoDB, dbio.TypeDbElasticsearch, dbio.TypeDbOpenSearch, dbio.TypeDbDynamoDB)) {
-
-				// Limit handling:
-				//  - limit > 0: wrap the SQL with the dialect's limit_sql template via
-				//    sQuery.Select(...) so the database truncates server-side. A bare
-				//    table name uses the `limit` key (offset 0); a query uses `limit_sql`.
-				//  - limit == 0: unlimited; for raw queries fall back to sQuery.Raw so
-				//    we don't wrap with `LIMIT 0`.
-				//  - procedural calls (stored procs, etc.) cannot be wrapped, so they
-				//    always use sQuery.Raw and ignore the limit.
-				var selectOpts database.SelectOptions
-				if limit > 0 {
-					n := int(limit)
-					selectOpts.Limit = &n
-				}
-				sql := sQuery.Select(selectOpts)
-				if sQuery.IsProcedural() || (limit == 0 && sQuery.IsQuery()) {
-					sql = sQuery.Raw
-				}
-
-				if asArrow || asCSV {
-					// Streaming path: pull rows from StreamRowsContext and write them
-					// directly to stdout (Arrow IPC stream or CSV). Logs go to stderr
-					// so the output stays clean. Memory stays bounded for large queries.
-					ds, err := dbConn.Self().StreamRowsContext(dbConn.Context().Ctx, sql, queryOpts)
-					if err != nil {
-						return ok, g.Error(err, "cannot execute query")
-					}
-					if err := ds.WaitReady(); err != nil {
-						return ok, g.Error(err, "datastream not ready")
-					}
-
-					var rowCount int64
-					if asArrow {
-						aw, err := iop.NewArrowStreamWriter(os.Stdout, ds.Columns)
-						if err != nil {
-							return ok, g.Error(err, "could not create arrow writer")
-						}
-						for row := range ds.Rows() {
-							if err := aw.WriteRow(row); err != nil {
-								aw.Close()
-								return ok, g.Error(err, "could not write arrow row")
-							}
-							rowCount++
-						}
-						if err := ds.Err(); err != nil {
-							aw.Close()
-							return ok, g.Error(err, "error while streaming rows")
-						}
-						if err := aw.Close(); err != nil {
-							return ok, g.Error(err, "could not close arrow writer")
-						}
-					} else { // asCSV
-						w := csv.NewWriter(os.Stdout)
-						if err := w.Write(ds.Columns.Names()); err != nil {
-							return ok, g.Error(err, "could not write csv header")
-						}
-						rec := make([]string, len(ds.Columns))
-						for row := range ds.Rows() {
-							for i, val := range row {
-								if i >= len(ds.Columns) {
-									break
-								}
-								rec[i] = ds.Sp.CastToStringCSV(i, val, ds.Columns[i].Type)
-							}
-							if err := w.Write(rec); err != nil {
-								return ok, g.Error(err, "could not write csv row")
-							}
-							rowCount++
-						}
-						w.Flush()
-						if err := w.Error(); err != nil {
-							return ok, g.Error(err, "csv writer error")
-						}
-						if err := ds.Err(); err != nil {
-							return ok, g.Error(err, "error while streaming rows")
-						}
-					}
-					totalAffected = rowCount
-				} else {
-					data, err := dbConn.Query(sql, queryOpts)
-					if err != nil {
-						return ok, g.Error(err, "cannot execute query")
-					}
-
-					// Render []byte cells. Drivers (especially MySQL/clickhouse)
-					// return DECIMAL, DATE, VARCHAR, JSON etc. as []byte too —
-					// for those we decode as text. Only true binary columns
-					// (Oracle RAW/BLOB, Snowflake BINARY, etc.) get rendered
-					// as 0x<hex>, replacing the Go slice notation `[222 173 ...]`.
-					for ri, row := range data.Rows {
-						for ci, val := range row {
-							b, isBytes := val.([]byte)
-							if !isBytes {
-								continue
-							}
-							if ci < len(data.Columns) && data.Columns[ci].Type.IsBinary() {
-								data.Rows[ri][ci] = "0x" + strings.ToUpper(hex.EncodeToString(b))
-							} else {
-								data.Rows[ri][ci] = string(b)
-							}
-						}
-					}
-
-					if asJSON {
-						fmt.Println(g.Marshal(g.M("fields", data.GetFields(), "rows", data.Rows)))
-					} else {
-						fmt.Println(g.PrettyTable(data.GetFields(), data.Rows))
-					}
-
-					totalAffected = cast.ToInt64(len(data.Rows))
-				}
-			} else {
-				if len(queries) > 1 {
-					if strings.HasPrefix(query, "file://") {
-						g.Info("executing query #%d (%s)", i+1, query)
-					} else {
-						g.Info("executing query #%d", i+1)
-					}
-				} else {
-					g.Info("executing query")
-				}
-
-				result, err := dbConn.ExecMulti(query)
-				if err != nil {
-					return ok, g.Error(err, "cannot execute query")
-				}
-
-				affected, _ := result.RowsAffected()
-				totalAffected = totalAffected + affected
 			}
 		}
 
+		exec := &connExec{conn: dbConn, output: output, limit: limit}
+		if err = exec.run(dbConn.Context().Ctx, texts); err != nil {
+			return ok, err
+		}
+
 		end := time.Now()
-		if totalAffected > 0 {
-			g.Info("successful! duration: %d seconds (%d affected records)", end.Unix()-start.Unix(), totalAffected)
+		if exec.affected > 0 {
+			g.Info("successful! duration: %d seconds (%d affected records)", end.Unix()-start.Unix(), exec.affected)
 		} else {
 			g.Info("successful! duration: %d seconds.", end.Unix()-start.Unix())
 		}
 
-		if err := testOutput(totalAffected, 0, 0); err != nil {
+		if err := testOutput(exec.affected, 0, 0); err != nil {
 			return ok, err
 		}
 
@@ -405,6 +266,228 @@ func processConns(c *g.CliSC) (ok bool, err error) {
 		return false, nil
 	}
 	return ok, nil
+}
+
+// connExec runs SQL texts as one script in one database session
+type connExec struct {
+	conn     database.Connection
+	output   string // "" (text), json, csv or arrow
+	limit    uint64 // of each query, 0 is unlimited
+	affected int64
+	results  int // printed results
+}
+
+type connStatement struct {
+	sql      string
+	kind     database.StatementKind
+	inScript bool // its text has other statements
+}
+
+// run runs the statements of all texts in order, and stops at the first error
+func (e *connExec) run(ctx context.Context, texts []string) (err error) {
+	connType := e.conn.GetType()
+	// not SQL: a text is one query, or a script of commands
+	isNoSQL := g.In(connType, dbio.TypeDbPrometheus, dbio.TypeDbMongoDB, dbio.TypeDbElasticsearch, dbio.TypeDbOpenSearch, dbio.TypeDbDynamoDB)
+
+	stmts := []connStatement{}
+	for _, text := range texts {
+		if strings.TrimSpace(text) == "" {
+			return g.Error("the SQL text is empty")
+		}
+		script := []connStatement{}
+		for _, sql := range database.ParseSQLMultiStatements(text, connType) {
+			kind := (&database.Table{Raw: sql, Dialect: connType}).StatementKind()
+			if kind != "" { // not only comments
+				script = append(script, connStatement{sql: sql, kind: kind})
+			}
+		}
+		for _, stmt := range script {
+			stmt.inScript = len(script) > 1
+			if isNoSQL {
+				stmt.kind = lo.Ternary(stmt.inScript, database.StatementExec, database.StatementSelect)
+			}
+			stmts = append(stmts, stmt)
+		}
+	}
+
+	ctx, release, err := e.conn.Base().PinSession(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	for i, stmt := range stmts {
+		if len(stmts) == 1 && stmt.kind == database.StatementExec {
+			g.Info("executing query")
+		}
+
+		affected, results := e.affected, e.results
+		if err = e.runStatement(ctx, stmt); err != nil {
+			if len(stmts) > 1 {
+				g.Warn("statement %d of %d failed", i+1, len(stmts))
+			}
+			return g.Error(err, "cannot execute query")
+		}
+
+		if len(stmts) == 1 || e.results > results {
+			continue
+		} else if e.affected > affected {
+			g.Info("statement %d of %d: %d affected records", i+1, len(stmts), e.affected-affected)
+		} else {
+			g.Info("statement %d of %d: done", i+1, len(stmts))
+		}
+	}
+	return nil
+}
+
+func (e *connExec) runStatement(ctx context.Context, stmt connStatement) error {
+	// closes open rows on return, because the release of the session waits for them
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	switch stmt.kind {
+	case database.StatementSelect:
+		table, err := database.ParseTableName(strings.TrimRight(stmt.sql, "; \t\r\n"), e.conn.GetType())
+		if err != nil {
+			return g.Error(err, "cannot parse query")
+		}
+
+		// The limit wrapper lets the database stop early, but it rejects some valid
+		// queries. A script gets the limit from the client, where the driver has one.
+		if table.IsQuery() && (e.limit == 0 || stmt.inScript && e.conn.Db() != nil) {
+			return e.writeResult(ctx, table.Raw, g.M("limit", e.limit))
+		}
+		var opts database.SelectOptions
+		if e.limit > 0 {
+			opts.Limit = g.Int(int(e.limit))
+		}
+		return e.writeResult(ctx, table.Select(opts), g.M("limit", e.limit))
+
+	case database.StatementRows:
+		return e.writeResult(ctx, stmt.sql, g.M("limit", e.limit, "read_all", true))
+
+	case database.StatementReturning:
+		return e.writeResult(ctx, stmt.sql, g.M("read_all", true))
+	}
+
+	result, err := e.conn.ExecMultiContext(ctx, stmt.sql)
+	if err != nil {
+		return err
+	}
+	if result != nil {
+		// some drivers give -1 for an unknown count
+		if affected, _ := result.RowsAffected(); affected > 0 {
+			e.affected += affected
+		}
+	}
+	return nil
+}
+
+// writeResult runs a query and prints its rows. It prints nothing when the result has no columns.
+func (e *connExec) writeResult(ctx context.Context, sql string, opts map[string]any) error {
+	if e.output != "arrow" && e.output != "csv" {
+		data, err := e.conn.QueryContext(ctx, sql, opts)
+		if err != nil || len(data.Columns) == 0 {
+			return err
+		}
+
+		// Render []byte cells. Drivers (especially MySQL/clickhouse)
+		// return DECIMAL, DATE, VARCHAR, JSON etc. as []byte too —
+		// for those we decode as text. Only true binary columns
+		// (Oracle RAW/BLOB, Snowflake BINARY, etc.) get rendered
+		// as 0x<hex>, replacing the Go slice notation `[222 173 ...]`.
+		for ri, row := range data.Rows {
+			for ci, val := range row {
+				b, isBytes := val.([]byte)
+				if !isBytes {
+					continue
+				}
+				if ci < len(data.Columns) && data.Columns[ci].Type.IsBinary() {
+					data.Rows[ri][ci] = "0x" + strings.ToUpper(hex.EncodeToString(b))
+				} else {
+					data.Rows[ri][ci] = string(b)
+				}
+			}
+		}
+
+		if e.output == "json" {
+			fmt.Println(g.Marshal(g.M("fields", data.GetFields(), "rows", data.Rows)))
+		} else {
+			fmt.Println(g.PrettyTable(data.GetFields(), data.Rows))
+		}
+		e.affected = int64(len(data.Rows))
+		e.results++
+		return nil
+	}
+
+	// Streaming path: pull rows from StreamRowsContext and write them
+	// directly to stdout (Arrow IPC stream or CSV). Logs go to stderr
+	// so the output stays clean. Memory stays bounded for large queries.
+	ds, err := e.conn.Self().StreamRowsContext(ctx, sql, opts)
+	if err != nil {
+		return err
+	}
+	if err := ds.WaitReady(); err != nil {
+		return g.Error(err, "datastream not ready")
+	}
+	if len(ds.Columns) == 0 {
+		for range ds.Rows() { // reads to the end, for a late error
+		}
+		return ds.Err()
+	}
+
+	var rowCount int64
+	if e.output == "arrow" {
+		if e.results > 0 {
+			return g.Error("arrow output can hold one result only, use -o json or -o csv")
+		}
+		aw, err := iop.NewArrowStreamWriter(os.Stdout, ds.Columns)
+		if err != nil {
+			return g.Error(err, "could not create arrow writer")
+		}
+		for row := range ds.Rows() {
+			if err := aw.WriteRow(row); err != nil {
+				aw.Close()
+				return g.Error(err, "could not write arrow row")
+			}
+			rowCount++
+		}
+		if err := ds.Err(); err != nil {
+			aw.Close()
+			return g.Error(err, "error while streaming rows")
+		}
+		if err := aw.Close(); err != nil {
+			return g.Error(err, "could not close arrow writer")
+		}
+	} else {
+		w := csv.NewWriter(os.Stdout)
+		if err := w.Write(ds.Columns.Names()); err != nil {
+			return g.Error(err, "could not write csv header")
+		}
+		rec := make([]string, len(ds.Columns))
+		for row := range ds.Rows() {
+			for i, val := range row {
+				if i >= len(ds.Columns) {
+					break
+				}
+				rec[i] = ds.Sp.CastToStringCSV(i, val, ds.Columns[i].Type)
+			}
+			if err := w.Write(rec); err != nil {
+				return g.Error(err, "could not write csv row")
+			}
+			rowCount++
+		}
+		w.Flush()
+		if err := w.Error(); err != nil {
+			return g.Error(err, "csv writer error")
+		}
+		if err := ds.Err(); err != nil {
+			return g.Error(err, "error while streaming rows")
+		}
+	}
+	e.affected = rowCount
+	e.results++
+	return nil
 }
 
 // ResolveOutputFormat resolves the output format for `conns` subcommands.

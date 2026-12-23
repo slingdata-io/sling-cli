@@ -2099,7 +2099,6 @@ func TestDuckDbAgentEnv(t *testing.T) {
 	duck := NewDuckDb(context.Background())
 	defer duck.Close()
 
-	// total_changes counts for the session, so the insert runs first
 	_, err := duck.Exec("create table t (i int)")
 	require.NoError(t, err)
 	res, err := duck.Exec("insert into t select range from range(3)")
@@ -2124,6 +2123,21 @@ func TestDuckDbChangesParse(t *testing.T) {
 	require.NoError(t, err)
 	n, _ := res.RowsAffected()
 	assert.EqualValues(t, 3, n)
+
+	res, err = duck.Exec("insert into t values (4), (5)")
+	require.NoError(t, err)
+	n, _ = res.RowsAffected()
+	assert.EqualValues(t, 2, n, "the count is of this statement only")
+
+	res, err = duck.Exec("alter table t add column j int")
+	require.NoError(t, err)
+	n, _ = res.RowsAffected()
+	assert.EqualValues(t, 0, n)
+
+	res, err = duck.ExecMultiContext(context.Background(), "insert into t (i) values (6), (7), (8)", "insert into t (i) values (9), (10)")
+	require.NoError(t, err)
+	n, _ = res.RowsAffected()
+	assert.EqualValues(t, 5, n)
 }
 
 func TestDuckDbLogWarnings(t *testing.T) {

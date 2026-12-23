@@ -612,33 +612,21 @@ func (conn *DuckDbConn) importArrowFiles(tableFName string, df *iop.Dataflow, fi
 		return `"` + col + `"`
 	})
 
-	// the sidecar reports the running total_changes of the session, so the
-	// rows of one insert are the difference of the total before and after
-	totalChanges := func(sql string) (int64, error) {
-		result, err := conn.duck.ExecContext(conn.Context().Ctx, sql)
-		if err != nil || result == nil {
-			return 0, err
-		}
-		return result.RowsAffected()
-	}
-
 	for _, file := range files {
 		if n := len(file.Schema.Fields()); n != len(df.Columns) {
 			return count, g.Error("arrow file %s has %d fields, the stream has %d", file.Path, n, len(df.Columns))
 		}
 
-		before, err := totalChanges("select 1" + noDebugKey)
-		if err != nil {
-			return count, g.Error(err, "could not read the changes of the duckdb session")
-		}
-
 		sql := g.F(`insert into %s (%s) select * from %s`, table.FDQN(), strings.Join(columnNames, ", "), conn.duck.ReadArrowExpr(file.Path))
-		total, err := totalChanges(sql)
+		result, err := conn.duck.ExecContext(conn.Context().Ctx, sql)
 		if err != nil {
 			return count, g.Error(err, "could not insert into %s", tableFName)
 		}
 
-		loaded := total - before
+		var loaded int64
+		if result != nil {
+			loaded, _ = result.RowsAffected()
+		}
 		if file.Rows >= 0 && loaded != file.Rows {
 			return count, g.Error("arrow file %s loaded %d rows, expected %d", file.Path, loaded, file.Rows)
 		}

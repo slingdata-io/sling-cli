@@ -1044,7 +1044,6 @@ func (duck *DuckDb) Exec(sql string, args ...any) (result sql.Result, err error)
 // ExecMultiContext executes SQL statements one by one and stops at the first error.
 // Each element must be one statement.
 func (duck *DuckDb) ExecMultiContext(ctx context.Context, sqls ...string) (result sql.Result, err error) {
-	// the CLI reports a running total_changes, so the last statement holds the total
 	total := duckDbResult{}
 	for i, sql := range sqls {
 		if strings.TrimSpace(sql) == "" {
@@ -1052,10 +1051,14 @@ func (duck *DuckDb) ExecMultiContext(ctx context.Context, sqls ...string) (resul
 		}
 		res, err := duck.ExecContext(ctx, sql)
 		if err != nil {
-			return total, g.Error(err, "Error executing statement %d of %d, the next statements did not run", i+1, len(sqls))
+			if len(sqls) > 1 {
+				err = g.Error(err, "Error executing statement %d of %d, the next statements did not run", i+1, len(sqls))
+			}
+			return total, err
 		}
 		if res != nil {
-			total.TotalChanges, _ = res.RowsAffected()
+			changes, _ := res.RowsAffected()
+			total.changes += changes
 		}
 	}
 	return total, nil
@@ -1133,7 +1136,7 @@ func (duck *DuckDb) rollback(ctx context.Context) error {
 }
 
 type duckDbResult struct {
-	TotalChanges int64
+	changes int64
 }
 
 func (r duckDbResult) LastInsertId() (int64, error) {
@@ -1141,7 +1144,7 @@ func (r duckDbResult) LastInsertId() (int64, error) {
 }
 
 func (r duckDbResult) RowsAffected() (int64, error) {
-	return r.TotalChanges, nil
+	return r.changes, nil
 }
 
 // SubmitSQL submits a sql query to duckdb via stdin
@@ -1176,8 +1179,8 @@ func (duck *DuckDb) SubmitSQL(sql string, showChanges bool) (err error) {
 		// preserve_insertion_order=false reduces the memory load.
 		// See https://www.reddit.com/r/DuckDB/comments/1jnw1ed/got_outofmemory_while_etl_30gb_parquet_files_on_s3/
 		"set preserve_insertion_order = false;",
+		".changes on", // before the marker, so that waitForResult gets the total before the statement
 		g.R("select '{v}' AS marker_{id};", "v", duckDbSOFMarker, "id", queryID),
-		".changes on",
 		statement,
 		".changes off",
 		g.R("select '{v}' AS {v};\n", "v", duckDbEOFMarker),
@@ -1425,11 +1428,12 @@ func (duck *DuckDb) waitForResult(dq *duckDbQuery) (result sql.Result, err error
 
 	stdOutReaderB := bufio.NewReader(dq.reader)
 
-	// Extract total changes from stdout
 	// This loop continuously reads the output from the DuckDB process
-	// It looks for lines containing "total_changes:" to update the result
-	// and stops when it encounters the EOF marker
+	// and stops when it encounters the EOF marker.
+	// The CLI prints a running total of the session as "total_changes:". The first
+	// line is the total before the statement, so the last minus the first is the result.
 	var line string
+	before := int64(-1)
 	for {
 		time.Sleep(10 * time.Millisecond)
 
@@ -1476,9 +1480,12 @@ func (duck *DuckDb) waitForResult(dq *duckDbQuery) (result sql.Result, err error
 			if strings.Contains(line, "total_changes:") {
 				parts := strings.Fields(line)
 				if len(parts) >= 4 {
-					totalChanges, err := strconv.ParseUint(parts[3], 10, 64)
+					total, err := strconv.ParseInt(parts[3], 10, 64)
 					if err == nil {
-						result = duckDbResult{TotalChanges: cast.ToInt64(totalChanges)}
+						if before < 0 {
+							before = total
+						}
+						result = duckDbResult{changes: total - before}
 					}
 				}
 			} else if strings.Contains(line, duckDbEOFMarker) {

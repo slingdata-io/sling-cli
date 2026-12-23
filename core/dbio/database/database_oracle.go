@@ -171,6 +171,15 @@ func (conn *OracleConn) ExecMultiContext(ctx context.Context, qs ...string) (res
 		stmts = append(stmts, ParseSQLMultiStatements(q, dbio.TypeDbOracle)...)
 	}
 
+	if len(stmts) > 1 {
+		pinned, release, err := conn.PinSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		ctx = pinned
+	}
+
 	runner := statementRunner{exec: func(ctx context.Context, q string) (sql.Result, error) {
 		return conn.Self().ExecContext(ctx, q)
 	}}

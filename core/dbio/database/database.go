@@ -1012,7 +1012,9 @@ func (conn *BaseConn) StreamRows(sql string, options ...map[string]interface{}) 
 	return conn.Self().StreamRowsContext(conn.Context().Ctx, sql, options...)
 }
 
-// StreamRowsContext streams the rows of a sql query with context, returns `result`, `error`
+// StreamRowsContext streams the rows of a sql query with context, returns `result`, `error`.
+// With the option `read_all`, it reads the rows after the limit and the other result
+// sets too. A close before that point can cancel the rest of a batch.
 func (conn *BaseConn) StreamRowsContext(ctx context.Context, query string, options ...map[string]interface{}) (ds *iop.Datastream, err error) {
 	err = reconnectIfClosed(conn)
 	if err != nil {
@@ -1026,6 +1028,8 @@ func (conn *BaseConn) StreamRowsContext(ctx context.Context, query string, optio
 	if val := cast.ToUint64(opts["limit"]); val > 0 {
 		Limit = val
 	}
+
+	readAll := cast.ToBool(opts["read_all"])
 
 	fetchedColumns := iop.Columns{}
 	if val, ok := opts["columns"].(iop.Columns); ok {
@@ -1047,7 +1051,7 @@ func (conn *BaseConn) StreamRowsContext(ctx context.Context, query string, optio
 		queryContext.Cancel()
 		return ds, g.Error("no connection instance")
 	} else {
-		result, err = conn.db.QueryxContext(queryContext.Ctx, query)
+		result, err = conn.handle(ctx).QueryxContext(queryContext.Ctx, query)
 	}
 
 	if err != nil && err.Error() == "EOF" {
@@ -1132,6 +1136,7 @@ func (conn *BaseConn) StreamRowsContext(ctx context.Context, query string, optio
 	}
 
 	nextFunc := func(it *iop.Iterator) bool {
+		atLimit := Limit > 0 && it.Counter >= Limit
 		if result == nil {
 			return false
 		} else if iterErr := result.Err(); iterErr != nil {
@@ -1139,13 +1144,13 @@ func (conn *BaseConn) StreamRowsContext(ctx context.Context, query string, optio
 			it.Context.CaptureErr(g.Error(iterErr, "error during row iteration"))
 			result.Close()
 			return false
-		} else if Limit > 0 && it.Counter >= Limit {
+		} else if atLimit && !readAll {
 			result.Next()
 			result.Close()
 			return false
 		}
 
-		next := result.Next()
+		next := !atLimit && result.Next()
 		if next {
 			var scanErr error
 			// add row
@@ -1163,6 +1168,11 @@ func (conn *BaseConn) StreamRowsContext(ctx context.Context, query string, optio
 				it.Context.CaptureErr(g.Error(scanErr, "failed to scan"))
 			} else {
 				return true
+			}
+		}
+
+		for more := readAll; more; more = result.NextResultSet() {
+			for result.Next() {
 			}
 		}
 
@@ -1417,7 +1427,7 @@ func (conn *BaseConn) ExecContext(ctx context.Context, q string, args ...interfa
 		q = q + noDebugKey // just to not show twice the sql in error since tx does
 	} else if conn.db != nil {
 		conn.LogSQL(q, args...)
-		result, err = conn.db.ExecContext(ctx, q, args...)
+		result, err = conn.handle(ctx).ExecContext(ctx, q, args...)
 	} else {
 		err = g.Error("no connection instance")
 	}
@@ -1442,6 +1452,15 @@ func (conn *BaseConn) ExecMultiContext(ctx context.Context, qs ...string) (resul
 			}
 			stmts = append(stmts, sql)
 		}
+	}
+
+	if len(stmts) > 1 {
+		pinned, release, err := conn.PinSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		ctx = pinned
 	}
 
 	delay := cast.ToInt64(conn.GetTemplateValue("variable.multi_exec_delay"))
@@ -1477,21 +1496,36 @@ func (conn *BaseConn) QueryContext(ctx context.Context, sql string, options ...m
 		return
 	}
 
-	// cancel the query contexts after Collect, so a long-lived conn does not keep them
+	stmts := ParseSQLMultiStatements(sql, conn.GetType())
+	if len(stmts) > 1 {
+		pinned, release, err := conn.PinSession(ctx)
+		if err != nil {
+			return data, err
+		}
+		defer release()
+		ctx = pinned
+	}
+
+	// cancel the query contexts after Collect, so a long-lived conn does not keep them.
+	// This runs before the release, which waits for open rows.
 	qctx := g.NewContext(ctx)
 	defer qctx.Cancel()
 
-	for _, sql := range ParseSQLMultiStatements(sql, conn.GetType()) {
+	for i, sql := range stmts {
+		opts := getQueryOptions(options)
+		if conn.GetType().IsSQLServer() && (&Table{Raw: sql, Dialect: conn.GetType()}).StatementKind() != StatementSelect {
+			opts = lo.Assign(opts, g.M("read_all", true))
+		}
 
-		ds, err := conn.Self().StreamRowsContext(qctx.Ctx, sql, options...)
+		ds, err := conn.Self().StreamRowsContext(qctx.Ctx, sql, opts)
 		if err != nil {
 			err = g.Error(err, "Error with StreamRows")
-			return iop.Dataset{SQL: sql}, err
+			return iop.Dataset{SQL: sql}, statementError(err, i, len(stmts))
 		}
 
 		dataNew, err := ds.Collect(0)
 		if err != nil {
-			return iop.Dataset{SQL: sql}, err
+			return iop.Dataset{SQL: sql}, statementError(err, i, len(stmts))
 		}
 
 		// a result with no rows (such as the "Result" column of a Databricks DDL) does not block other columns

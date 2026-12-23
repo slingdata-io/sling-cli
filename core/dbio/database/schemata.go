@@ -114,6 +114,117 @@ func (t *Table) IsProcedural() bool {
 	return false
 }
 
+// StatementKind tells how to run one SQL statement
+type StatementKind string
+
+const (
+	StatementSelect    StatementKind = "select"    // a table name or a query that accepts a limit
+	StatementRows      StatementKind = "rows"      // gives rows, but runs only as it is
+	StatementReturning StatementKind = "returning" // DML that gives rows
+	StatementExec      StatementKind = "exec"      // gives no rows
+)
+
+// StatementKind classifies the statement in t.Raw by its keywords. It returns
+// "" for a text with only comments.
+func (t *Table) StatementKind() StatementKind {
+	isDuck := g.In(t.Dialect, dbio.TypeDbDuckDb, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck, dbio.TypeDbLanceDB)
+	raw := strings.TrimRight(t.Raw, "; \t\r\n")
+
+	words := (&sqlSplitter{sql: raw, dialect: t.Dialect}).keywords()
+	if len(words) == 0 {
+		if t.Dialect.IsMySQLLike() && (strings.Contains(raw, "/*!") || strings.Contains(raw, "/*M!")) {
+			return StatementExec // MySQL runs the text of these comments
+		}
+		return ""
+	}
+	first := words[0].text
+
+	if table, err := ParseTableName(raw, t.Dialect); err == nil && !table.IsQuery() {
+		switch {
+		case g.In(first, "BEGIN", "COMMIT", "ROLLBACK", "END", "ABORT", "VACUUM", "CHECKPOINT", "ANALYZE"):
+			return StatementExec
+		case t.Dialect.IsSQLServer() && strings.HasPrefix(first, "SP_"):
+			return StatementRows
+		}
+		return StatementSelect
+	}
+
+	switch {
+	case strings.Contains(strings.ToLower(raw), "sling-procedural-sql"):
+		return StatementRows
+	case first == "CREATE" || first == "ALTER":
+		return StatementExec
+	case t.IsProcedural():
+		return StatementRows
+	}
+
+	verb := first
+	if first == "WITH" {
+		verb = "SELECT"
+		for i, word := range words[1:] {
+			isFunc := i+2 < len(words) && words[i+2].text == "(" // replace(...)
+			if word.depth == 0 && (word.text == "SELECT" || !isFunc && g.In(word.text, "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE")) {
+				verb = word.text
+				break
+			}
+		}
+	}
+
+	switch verb {
+	case "SELECT", "FROM":
+		into := false
+		for i, word := range words[1:] {
+			switch word.text {
+			case "INSERT", "UPDATE", "DELETE", "MERGE":
+				if first == "WITH" && words[i].text == "(" {
+					return StatementRows // a CTE that changes data
+				}
+			case "INTO":
+				into = into || word.depth == 0
+			}
+			// T-SQL needs no ";" between statements
+			if word.depth == 0 && t.Dialect.IsSQLServer() && g.In(word.text, "INSERT", "UPDATE", "DELETE", "MERGE", "EXEC",
+				"EXECUTE", "CREATE", "ALTER", "DROP", "TRUNCATE", "DECLARE", "SET", "IF", "WHILE", "BEGIN") {
+				return StatementRows
+			}
+		}
+		if into {
+			return StatementExec
+		}
+		return StatementSelect
+
+	case "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE":
+		if first == "WITH" && (isDuck || t.Dialect == dbio.TypeDbD1) {
+			return StatementExec // their query path accepts no DML after WITH
+		}
+		marker := lo.Ternary(t.Dialect.IsSQLServer(), "OUTPUT", "RETURNING")
+		kind := StatementExec
+		for _, word := range words {
+			if word.depth == 0 && word.text == marker {
+				kind = StatementReturning
+			} else if word.depth == 0 && word.text == "INTO" {
+				kind = StatementExec // output ... into @table
+			}
+		}
+		return kind
+
+	case "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "TABLE", "FETCH", "CALL":
+		return StatementRows
+	case "PRAGMA":
+		return lo.Ternary(isDuck || t.Dialect == dbio.TypeDbSQLite, StatementRows, StatementExec)
+	case "SUMMARIZE", "PIVOT":
+		return lo.Ternary(isDuck, StatementRows, StatementExec)
+	case "LIST", "LS":
+		return lo.Ternary(t.Dialect == dbio.TypeDbSnowflake, StatementRows, StatementExec)
+	case "EXEC", "EXECUTE", "DECLARE":
+		return lo.Ternary(t.Dialect.IsSQLServer(), StatementRows, StatementExec)
+	}
+	if t.Dialect.IsSQLServer() && strings.HasPrefix(first, "SP_") {
+		return StatementRows
+	}
+	return StatementExec
+}
+
 func (t *Table) MarshalJSON() ([]byte, error) {
 	type Alias Table
 	return json.Marshal(&struct {
@@ -1580,6 +1691,10 @@ func (s *sqlSplitter) split() []string {
 		}
 
 		c := sql[i]
+		if end, ok := s.skipToken(i); ok {
+			i = end
+			continue
+		}
 		switch {
 		case c == ';':
 			i++
@@ -1587,21 +1702,7 @@ func (s *sqlSplitter) split() []string {
 				s.flush(i)
 				s.start = i
 			}
-		case c == '-' && strings.HasPrefix(sql[i:], "--"), c == '#' && s.dialect.IsMySQLLike():
-			i = s.lineEnd(i)
-		case c == '/' && strings.HasPrefix(sql[i:], "/*"):
-			i = s.skipTo(i+2, "*/")
-		case c == '\'' || c == '"' || c == '`':
-			i = s.skipQuoted(i, c, s.backslashEscapes(c))
-		case c == '[' && s.dialect.IsSQLServer():
-			i = s.skipQuoted(i, ']', false)
-		case c == '$':
-			if tag := DollarQuoteTag(sql, i); tag != "" {
-				i = s.skipTo(i+len(tag), tag)
-			} else {
-				i++
-			}
-		case isSQLWordChar(c):
+		case c != '$' && isSQLWordChar(c):
 			i = s.word(i)
 		default:
 			i++
@@ -1609,6 +1710,82 @@ func (s *sqlSplitter) split() []string {
 	}
 	s.flush(len(sql))
 	return s.sqls
+}
+
+// skipToken skips the comment or the quoted text at i
+func (s *sqlSplitter) skipToken(i int) (end int, ok bool) {
+	sql := s.sql
+	switch c := sql[i]; {
+	case strings.HasPrefix(sql[i:], "--"), c == '#' && s.dialect.IsMySQLLike():
+		return s.lineEnd(i), true
+	case strings.HasPrefix(sql[i:], "/*"):
+		return s.skipTo(i+2, "*/"), true
+	case c == '\'' || c == '"' || c == '`':
+		return s.skipQuoted(i, c, s.backslashEscapes(c)), true
+	case c == '[' && s.dialect.IsSQLServer():
+		return s.skipQuoted(i, ']', false), true
+	case c == '$':
+		if tag := DollarQuoteTag(sql, i); tag != "" {
+			return s.skipTo(i+len(tag), tag), true
+		}
+	case s.dialect.IsPostgresLike() || s.dialect == dbio.TypeDbRedshift:
+		if hasPrefixFold(sql[i:], "E'") {
+			return s.skipQuoted(i+1, '\'', true), true
+		}
+	case s.dialect == dbio.TypeDbOracle:
+		if hasPrefixFold(sql[i:], "Q'") {
+			return s.skipOracleQ(i + 1), true
+		} else if hasPrefixFold(sql[i:], "NQ'") {
+			return s.skipOracleQ(i + 2), true
+		}
+	}
+	return i, false
+}
+
+// sqlKeyword is a word in upper case, or one symbol
+type sqlKeyword struct {
+	text  string
+	depth int // open parentheses
+}
+
+// keywords returns the words and symbols of the text, from the first one that
+// is not "(" or ";". A quoted text gives its open char, and a comment gives nothing.
+func (s *sqlSplitter) keywords() (words []sqlKeyword) {
+	sql, depth := s.sql, 0
+	for i := 0; i < len(sql); {
+		text := strings.TrimSpace(sql[i : i+1])
+		start := i
+		if end, ok := s.skipToken(i); ok {
+			if g.In(text, "-", "/", "#") {
+				text = ""
+			}
+			i = end
+		} else if isSQLWordChar(sql[i]) {
+			for i < len(sql) && isSQLWordChar(sql[i]) {
+				i++
+			}
+			text = strings.ToUpper(sql[start:i])
+			if start > 0 && sql[start-1] == '.' {
+				text = "." + text // a qualified name part (t.end) is not a keyword
+			}
+		} else {
+			i++
+		}
+		if text == ")" {
+			depth--
+		}
+		if text != "" && (len(words) > 0 || !g.In(text, "(", ";")) {
+			words = append(words, sqlKeyword{text, depth})
+		}
+		if text == "(" {
+			depth++
+		}
+	}
+	return words
+}
+
+func hasPrefixFold(text, prefix string) bool {
+	return len(text) >= len(prefix) && strings.EqualFold(text[:len(prefix)], prefix)
 }
 
 // flush adds the statement that ends at end, and resets the statement state
@@ -1728,16 +1905,6 @@ func (s *sqlSplitter) word(i int) int {
 		j++
 	}
 	w := strings.ToUpper(sql[i:j])
-
-	// prefixed literals: E'...' (Postgres), q'[...]' (Oracle)
-	if j < len(sql) && sql[j] == '\'' {
-		switch {
-		case w == "E" && (s.dialect.IsPostgresLike() || s.dialect == dbio.TypeDbRedshift):
-			return s.skipQuoted(j, '\'', true)
-		case (w == "Q" || w == "NQ") && s.dialect == dbio.TypeDbOracle:
-			return s.skipOracleQ(j)
-		}
-	}
 
 	// a qualified name part (t.end) is not a keyword
 	if (i == 0 || sql[i-1] != '.') && s.delimiter == ";" {

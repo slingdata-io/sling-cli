@@ -895,7 +895,6 @@
   after: [73]
   run: |
     SLING_ROW_CNT= sling conns exec CLICKHOUSE "SYSTEM FLUSH LOGS"
-    # "sling conns exec" runs a query with the word "insert" as a statement (no rows shown), so k builds the word
     sling conns exec CLICKHOUSE "WITH concat('ins', 'ert') AS k SELECT concat('chk:',
       toString(countIf(query_kind = 'Create' AND query LIKE '%_sling_build_tmp_ch_set_inc_%' AND Settings.Values[indexOf(Settings.Names, 'max_threads')] = '3') > 0), '|',
       toString(countIf(query_kind = 'Alter' AND query LIKE '%ch_set_inc%DELETE%' AND Settings.Values[indexOf(Settings.Names, 'max_threads')] = '3') > 0), '|',

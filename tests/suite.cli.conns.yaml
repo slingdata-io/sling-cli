@@ -49,3 +49,433 @@
   run: sling conns exec MSSQL_ODBC "select 1 as a" --limit 5
   output_does_not_contain:
     - 'Incorrect syntax'
+
+# SLING-943: conns exec runs a text or a file with many statements as one script
+- id: 6
+  name: 'sling conns exec runs a Postgres script file with DDL and DML'
+  run: |
+    DIR=$(mktemp -d)
+    cat > "$DIR/script.sql" <<'SQL'
+    drop schema if exists sling_script_6 cascade;
+    create schema sling_script_6;
+    create sequence sling_script_6.seq_a start 10;
+    create table sling_script_6.t (id int primary key default nextval('sling_script_6.seq_a'), name varchar(20), v int);
+    create index idx_t on sling_script_6.t (name);
+    insert into sling_script_6.t (name, v) values ('a',1),('b',2),('c',3);
+    insert into sling_script_6.t (id, name, v) values (10,'a',5) on conflict (id) do update set v = excluded.v;
+    update sling_script_6.t set v = v + 1 where id = 11 returning 'upd=' || v as r;
+    alter table sling_script_6.t add column note text;
+    alter table sling_script_6.t rename column note to remark;
+    alter table sling_script_6.t alter column v type numeric(10,2);
+    alter table sling_script_6.t drop column remark;
+    comment on table sling_script_6.t is 'part one; part two';
+    create view sling_script_6.vw as select id, name, v from sling_script_6.t;
+    select 'res=' || string_agg(name || ':' || v, ',' order by id) as r from sling_script_6.vw;
+    select 'cmt=' || obj_description('sling_script_6.t'::regclass) as r;
+    delete from sling_script_6.t where id = 12;
+    truncate sling_script_6.t;
+    select 'cnt=' || count(*) as r from sling_script_6.t;
+    drop schema sling_script_6 cascade;
+    SQL
+    sling conns exec POSTGRES "file://$DIR/script.sql"
+  output_contains:
+    - 'statement 6 of 20: 3 affected records'
+    - 'statement 7 of 20: 1 affected records'
+    - 'upd=3'
+    - 'res=a:5.00,b:3.00,c:3.00'
+    - 'cmt=part one; part two'
+    - 'statement 17 of 20: 1 affected records'
+    - 'cnt=0'
+    - '(1 affected records)'
+
+- id: 7
+  name: 'sling conns exec runs grant and revoke statements on Postgres'
+  run: |
+    sling conns exec POSTGRES "
+      drop schema if exists sling_script_7 cascade;
+      drop role if exists sling_script_7;
+      create schema sling_script_7;
+      create table sling_script_7.t (id int);
+      create role sling_script_7;
+      grant usage on schema sling_script_7 to sling_script_7;
+      grant select, insert on sling_script_7.t to sling_script_7;
+      revoke insert on sling_script_7.t from sling_script_7;
+      select 'priv=' || has_table_privilege('sling_script_7','sling_script_7.t','select')::text || ',' || has_table_privilege('sling_script_7','sling_script_7.t','insert')::text as r;
+    "
+    sling conns exec POSTGRES "grant select on sling_script_7.t to sling_script_7"
+    sling conns exec POSTGRES "drop schema sling_script_7 cascade; drop role sling_script_7"
+  output_contains:
+    - 'priv=true,false'
+
+- id: 8
+  name: 'sling conns exec runs a function, a trigger and a DO block on Postgres'
+  run: |
+    DIR=$(mktemp -d)
+    cat > "$DIR/script.sql" <<'SQL'
+    drop schema if exists sling_script_8 cascade;
+    create schema sling_script_8;
+    create table sling_script_8.t (name text);
+    create function sling_script_8.f(i int) returns int as $$
+    begin
+      i := i + 1;
+      return i;
+    end;
+    $$ language plpgsql;
+    create function sling_script_8.upper_name() returns trigger as $body$
+    begin
+      new.name := upper(new.name);
+      return new;
+    end;
+    $body$ language plpgsql;
+    create trigger trg before insert on sling_script_8.t for each row execute function sling_script_8.upper_name();
+    do $$ begin insert into sling_script_8.t values ('d'); end $$;
+    select 'fn=' || sling_script_8.f(1) as r;
+    select 'trg=' || string_agg(name, ',') as r from sling_script_8.t;
+    drop schema sling_script_8 cascade;
+    SQL
+    sling conns exec POSTGRES "file://$DIR/script.sql"
+  output_contains:
+    - 'fn=2'
+    - 'trg=D'
+
+- id: 9
+  name: 'sling conns exec keeps one Postgres session for all arguments'
+  run: |
+    sling conns exec POSTGRES \
+      "create temp table s9 (v int)" \
+      "insert into s9 values (1),(2); set application_name = 'sling_s9'" \
+      "select 'tmp=' || count(*) as r from s9" \
+      "show application_name" \
+      "explain select 1"
+  output_contains:
+    - 'tmp=2'
+    - '| sling_s9'
+    - 'Result'
+    - 'statement 2 of 6: 2 affected records'
+
+- id: 10
+  name: 'sling conns exec keeps a Postgres transaction'
+  run: |
+    sling conns exec POSTGRES "drop table if exists public.sling_script_10; create table public.sling_script_10 (v int); insert into public.sling_script_10 values (1),(2)"
+    sling conns exec POSTGRES "
+      begin; delete from public.sling_script_10; rollback;
+      select 'rb=' || count(*) as r from public.sling_script_10;
+      begin; delete from public.sling_script_10; commit;
+      select 'cm=' || count(*) as r from public.sling_script_10;
+      drop table public.sling_script_10
+    "
+  output_contains:
+    - 'rb=2'
+    - 'cm=0'
+
+- id: 11
+  name: 'sling conns exec runs a MySQL script file with DDL, DML and a procedure'
+  run: |
+    DIR=$(mktemp -d)
+    cat > "$DIR/script.sql" <<'SQL'
+    drop view if exists sling_script_11_v;
+    drop procedure if exists sling_script_11_p;
+    drop table if exists sling_script_11;
+    create table sling_script_11 (id int auto_increment primary key, name varchar(10) unique, v int);
+    insert into sling_script_11 (name, v) values ('a',1),('b',2);
+    insert into sling_script_11 (name, v) values ('a',1) on duplicate key update v = v + 1;
+    replace into sling_script_11 (name, v) values ('b',3);
+    alter table sling_script_11 add column note text;
+    alter table sling_script_11 rename column note to remark;
+    alter table sling_script_11 modify column name varchar(20);
+    alter table sling_script_11 drop column remark;
+    create index sling_script_11_i on sling_script_11 (v);
+    create view sling_script_11_v as select name from sling_script_11;
+    DELIMITER //
+    create procedure sling_script_11_p()
+    begin
+      insert into sling_script_11 (name, v) values ('p',7);
+      select concat('proc=', count(*)) as r from sling_script_11;
+      insert into sling_script_11 (name, v) values ('q',8);
+    end//
+    DELIMITER ;
+    call sling_script_11_p();
+    select concat('all=', group_concat(name order by id)) as r from sling_script_11;
+    show tables like 'sling_script_11';
+    describe sling_script_11;
+    create temporary table sling_script_11_tmp as select 1 as v;
+    select concat('tmp=', count(*)) as r from sling_script_11_tmp;
+    drop view sling_script_11_v;
+    drop procedure sling_script_11_p;
+    drop table sling_script_11;
+    SQL
+    sling conns exec MYSQL "file://$DIR/script.sql"
+  output_contains:
+    - 'proc=3'
+    - 'all=a,b,p,q'
+    - '| sling_script_11'
+    - 'varchar(20)'
+    - 'tmp=1'
+
+- id: 12
+  name: 'sling conns exec keeps SQL Server temporary tables'
+  run: |
+    sling conns exec MSSQL "create table #a (v int); insert into #a values (1),(2); select concat('one=', count(*)) as r from #a"
+    sling conns exec MSSQL "create table #b (v int)" "insert into #b values (1),(2)" "select concat('args=', count(*)) as r from #b"
+  output_contains:
+    - 'one=2'
+    - 'args=2'
+
+- id: 13
+  name: 'sling conns exec keeps a SQL Server transaction'
+  run: |
+    sling conns exec MSSQL "drop table if exists dbo.sling_script_13; create table dbo.sling_script_13 (v int); insert into dbo.sling_script_13 values (1),(2)"
+    sling conns exec MSSQL "
+      begin tran; delete from dbo.sling_script_13; rollback;
+      select concat('rb=', count(*)) as r from dbo.sling_script_13;
+      drop table dbo.sling_script_13
+    "
+  output_contains:
+    - 'rb=2'
+
+- id: 14
+  name: 'sling conns exec runs a SQL Server script file with GO batches'
+  run: |
+    DIR=$(mktemp -d)
+    cat > "$DIR/script.sql" <<'SQL'
+    drop procedure if exists sling_script_14.p;
+    drop view if exists sling_script_14.vw;
+    drop table if exists sling_script_14.t;
+    drop schema if exists sling_script_14;
+    drop role if exists sling_script_14_r;
+    GO
+    create schema sling_script_14;
+    GO
+    create table sling_script_14.t (id int identity primary key, name varchar(20), v int);
+    create index idx_t on sling_script_14.t (v);
+    insert into sling_script_14.t (name, v) values ('a',1),('b',2);
+    alter table sling_script_14.t add note int;
+    exec sp_rename 'sling_script_14.t.note', 'remark', 'COLUMN';
+    alter table sling_script_14.t alter column name varchar(50);
+    alter table sling_script_14.t drop column remark;
+    merge into sling_script_14.t t using (select 'a' as name, 5 as v) s on t.name = s.name
+      when matched then update set v = s.v;
+    GO
+    create view sling_script_14.vw as select name, v from sling_script_14.t;
+    GO
+    create trigger sling_script_14.trg on sling_script_14.t after insert as
+    begin
+      set nocount on;
+      update sling_script_14.t set v = v where 1 = 0;
+    end
+    GO
+    create role sling_script_14_r;
+    grant select, insert on sling_script_14.t to sling_script_14_r;
+    revoke insert on sling_script_14.t from sling_script_14_r;
+    drop role sling_script_14_r;
+    GO
+    create procedure sling_script_14.p @n int as
+    begin
+      insert into sling_script_14.t (name, v) values ('p', @n);
+      select concat('proc=', count(*)) as r from sling_script_14.t;
+    end
+    GO
+    exec sling_script_14.p @n = 7;
+    drop trigger sling_script_14.trg;
+    insert into sling_script_14.t (name, v) output concat('out=', inserted.v) as r values ('z', 3);
+    select name into #n from sling_script_14.t;
+    select concat('into=', count(*)) as r from #n;
+    select concat('vw=', max(v)) as r from sling_script_14.vw where name = 'a';
+    select count(*) from sling_script_14.t;
+    drop procedure sling_script_14.p;
+    drop view sling_script_14.vw;
+    drop table sling_script_14.t;
+    drop schema sling_script_14;
+    SQL
+    sling conns exec MSSQL "file://$DIR/script.sql"
+  output_contains:
+    - 'proc=3'
+    - 'out=3'
+    - 'into=4'
+    - 'vw=5'
+
+- id: 15
+  name: 'sling conns exec reads a SQL Server batch to its end after a large result'
+  run: |
+    sling conns exec MSSQL "drop table if exists dbo.sling_script_15; create table dbo.sling_script_15 (v int); insert into dbo.sling_script_15 values (1)"
+    sling conns exec MSSQL "declare @i int = 2; select o.name from sys.all_objects o; waitfor delay '00:00:02'; update dbo.sling_script_15 set v = @i" > /dev/null
+    sling conns exec MSSQL "select concat('late=', v) as r from dbo.sling_script_15"
+    sling conns exec MSSQL "drop table dbo.sling_script_15"
+  output_contains:
+    - 'late=2'
+
+- id: 16
+  name: 'sling conns exec runs a SQLite script'
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="sqlite://$DIR/a.db"
+    sling conns exec SCRIPT_DB "
+      create table t (id integer primary key, name text);
+      insert into t (name) values ('a'),('b');
+      insert into t (name) values ('c') returning 'ret=' || id as r;
+      pragma table_info(t);
+      create trigger trg after insert on t begin update t set name = upper(name) where id = new.id; end;
+      insert into t (name) values ('d');
+      create temp table x as select * from t;
+      begin; delete from t; rollback;
+      values (41),(42);
+      select 'res=' || group_concat(name, '-') as r from x;
+      select 'cnt=' || count(*) as r from t;
+    "
+  output_contains:
+    - 'ret=3'
+    - '| name'
+    - '| 42'
+    - 'res=a-b-c-D'
+    - 'cnt=4'
+
+- id: 17
+  name: 'sling conns exec runs a DuckDB script with the count of each statement'
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="duckdb://$DIR/a.duckdb"
+    sling conns exec SCRIPT_DB "
+      create table t (id int, name varchar);
+      insert into t values (1,'a'),(2,'b'),(3,'c');
+      insert into t values (4,'d'),(5,'e');
+      insert into t values (6,'f') returning id;
+      from t;
+      summarize t;
+      select 'cnt=' || count(*) as r from t;
+    "
+  output_contains:
+    - 'statement 2 of 7: 3 affected records'
+    - 'statement 3 of 7: 2 affected records'
+    - 'cnt=6'
+
+- id: 18
+  name: 'sling conns exec stops at the first error of a script'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="sqlite://$DIR/a.db"
+    sling conns exec SCRIPT_DB "select 'first' as r; select * from missing_table; select 'third' as r"
+  output_contains:
+    - 'first'
+    - 'statement 2 of 3 failed'
+    - 'missing_table'
+  output_does_not_contain:
+    - 'third'
+
+- id: 19
+  name: 'sling conns exec gives one JSON line for each result'
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="sqlite://$DIR/a.db"
+    sling conns exec SCRIPT_DB -o json "create table j (v int); select 1 as a; select 2 as b" > "$DIR/out"
+    cat "$DIR/out"
+    [ "$(wc -l < "$DIR/out")" -eq 2 ]
+  output_contains:
+    - '{"fields":["a"],"rows":[["1"]]}'
+    - '{"fields":["b"],"rows":[["2"]]}'
+
+- id: 20
+  name: 'sling conns exec gives all results as CSV'
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="sqlite://$DIR/a.db"
+    sling conns exec SCRIPT_DB -o csv "select 1 as a; select 2 as b" > "$DIR/out"
+    diff "$DIR/out" <(printf 'a\n1\nb\n2\n')
+
+- id: 21
+  name: 'sling conns exec with arrow output fails at the second result'
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="sqlite://$DIR/a.db"
+    sling conns exec SCRIPT_DB --limit 0 -o arrow "select 1 as a; with recursive n(i) as (select 1 union all select i + 1 from n where i < 5000) select i from n" > /dev/null
+  output_contains:
+    - 'arrow output can hold one result only'
+
+- id: 22
+  name: 'sling conns exec with one statement, a comment and stdin'
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="sqlite://$DIR/a.db"
+    sling conns exec SCRIPT_DB "select 1 as inserted_at"
+    sling conns exec SCRIPT_DB "select 5 as a; -- done"
+    printf 'select 7 as a; select 8 as b' | sling conns exec SCRIPT_DB /dev/stdin
+  output_contains:
+    - 'INSERTED_AT'
+    - '| 5 |'
+    - '| 7 |'
+    - '| 8 |'
+  output_does_not_contain:
+    - 'statement 1 of'
+
+- id: 23
+  name: 'sling conns exec sets the count at a query and adds the count of an execute'
+  rows: 4
+  run: |
+    DIR=$(mktemp -d)
+    export SCRIPT_DB="sqlite://$DIR/a.db"
+    sling conns exec SCRIPT_DB "create table c (v int); insert into c values (1),(2),(3); select v from c limit 2; insert into c values (4),(5)"
+
+- id: 24
+  name: 'a query hook keeps a Postgres transaction'
+  run: |
+    DIR=$(mktemp -d)
+    cat > "$DIR/pipeline.yaml" <<'YAML'
+    steps:
+      - type: query
+        connection: POSTGRES
+        query: drop table if exists public.sling_script_24; create table public.sling_script_24 (v int); insert into public.sling_script_24 values (1),(2);
+      - type: query
+        connection: POSTGRES
+        query: begin; delete from public.sling_script_24; rollback;
+      - type: query
+        connection: POSTGRES
+        query: select count(*) as n from public.sling_script_24
+        into: a
+      - type: query
+        connection: POSTGRES
+        query: begin; delete from public.sling_script_24 where v = 1; commit;
+      - type: query
+        connection: POSTGRES
+        query: select count(*) as n from public.sling_script_24
+        into: b
+      - type: log
+        message: 'pg hook {store.a[0].n} {store.b[0].n}'
+      - type: query
+        connection: POSTGRES
+        query: drop table public.sling_script_24
+    YAML
+    sling run -p "$DIR/pipeline.yaml"
+  output_contains:
+    - 'pg hook 2 1'
+
+- id: 25
+  name: 'a query hook keeps a SQL Server transaction and a temporary table'
+  run: |
+    DIR=$(mktemp -d)
+    cat > "$DIR/pipeline.yaml" <<'YAML'
+    steps:
+      - type: query
+        connection: MSSQL
+        query: drop table if exists dbo.sling_script_25; create table dbo.sling_script_25 (v int); insert into dbo.sling_script_25 values (1),(2);
+      - type: query
+        connection: MSSQL
+        query: begin tran; delete from dbo.sling_script_25; rollback;
+      - type: query
+        connection: MSSQL
+        query: |
+          create table #h (v int); insert into #h values (1),(2),(3);
+          insert into dbo.sling_script_25 select v from #h;
+      - type: query
+        connection: MSSQL
+        query: select count(*) as n from dbo.sling_script_25
+        into: a
+      - type: log
+        message: 'mssql hook {store.a[0].n}'
+      - type: query
+        connection: MSSQL
+        query: drop table dbo.sling_script_25
+    YAML
+    sling run -p "$DIR/pipeline.yaml"
+  output_contains:
+    - 'mssql hook 5'

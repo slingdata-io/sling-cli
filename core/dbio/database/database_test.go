@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
@@ -5937,6 +5938,32 @@ func TestStatementRunner(t *testing.T) {
 		assert.Equal(t, int64(5), ra)
 	})
 
+	t.Run("one statement has no number", func(t *testing.T) {
+		ran := []string{}
+		_, err := newRunner("a", &ran).run(ctx, []string{"a"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "fake failure")
+		assert.NotContains(t, err.Error(), "statement 1 of 1")
+	})
+
+	t.Run("session closes after the first statement", func(t *testing.T) {
+		runner := statementRunner{exec: func(ctx context.Context, q string) (sql.Result, error) {
+			if q == "b" {
+				return nil, driver.ErrBadConn
+			}
+			return fakeResult{rows: 1}, nil
+		}}
+		_, err := runner.run(ctx, []string{"a", "b", "c"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "the database session closed at statement 2 of 3")
+		assert.NotContains(t, err.Error(), "bad connection")
+
+		// nothing ran before, so the caller can try again
+		_, err = runner.run(ctx, []string{"b", "c"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "bad connection")
+	})
+
 	t.Run("all pass", func(t *testing.T) {
 		ran := []string{}
 		res, err := newRunner("", &ran).run(ctx, []string{"a", "b", "c"})
@@ -5983,6 +6010,7 @@ func TestBaseConnExecMultiStopsAtFirstError(t *testing.T) {
 		fake := &failingExecConn{PostgresConn: pg, failOn: "DELETE"}
 		var c Connection = fake
 		pg.BaseConn.instance = &c
+		pg.SetProp("connected", "true") // there is no server
 		return fake
 	}
 
@@ -6000,6 +6028,94 @@ func TestBaseConnExecMultiStopsAtFirstError(t *testing.T) {
 		require.Error(t, err)
 		require.Len(t, fake.ran, 1)
 		assert.Contains(t, fake.ran[0], "DELETE")
+	})
+}
+
+func TestBaseConnPinSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	conn, err := NewConn("sqlite://" + filepath.Join(t.TempDir(), "pin.db"))
+	require.NoError(t, err)
+	require.NoError(t, conn.Connect())
+	defer conn.Close()
+	conn.Db().SetMaxIdleConns(0) // each checkout is a new session
+
+	count := func(ctx context.Context, table string) (int, error) {
+		ds, err := conn.StreamRowsContext(ctx, "select v from "+table)
+		if err != nil {
+			return 0, err
+		}
+		data, err := ds.Collect(0)
+		return len(data.Rows), err
+	}
+
+	t.Run("pinned context keeps the session", func(t *testing.T) {
+		pinned, release, err := conn.Base().PinSession(ctx)
+		require.NoError(t, err)
+		defer release()
+
+		_, err = conn.ExecContext(pinned, "create temp table tmp_a as select 1 as v")
+		require.NoError(t, err)
+		n, err := count(pinned, "tmp_a")
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
+
+		_, err = count(ctx, "tmp_a")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no such table")
+
+		again, releaseAgain, err := conn.Base().PinSession(pinned)
+		require.NoError(t, err)
+		releaseAgain()
+		assert.Equal(t, pinned, again)
+		_, err = count(pinned, "tmp_a")
+		assert.NoError(t, err, "the second release does not close the session")
+	})
+
+	t.Run("ExecMulti", func(t *testing.T) {
+		res, err := conn.ExecMulti("create temp table tmp_b (v int); insert into tmp_b values (1), (2)")
+		require.NoError(t, err)
+		n, _ := res.RowsAffected()
+		assert.EqualValues(t, 2, n)
+	})
+
+	t.Run("Query", func(t *testing.T) {
+		data, err := conn.Query("create temp table tmp_c (v int); insert into tmp_c values (1), (2); select count(*) as cnt from tmp_c")
+		require.NoError(t, err)
+		require.Len(t, data.Rows, 1)
+		assert.EqualValues(t, 2, cast.ToInt(data.Rows[0][0]))
+	})
+
+	t.Run("rollback", func(t *testing.T) {
+		_, err := conn.Exec("create table t (v int)")
+		require.NoError(t, err)
+		_, err = conn.ExecMulti("begin; insert into t values (1); rollback")
+		require.NoError(t, err)
+		n, err := count(ctx, "t")
+		require.NoError(t, err)
+		assert.Equal(t, 0, n)
+	})
+
+	t.Run("open transaction", func(t *testing.T) {
+		require.NoError(t, conn.Begin())
+		defer conn.Rollback()
+		same, release, err := conn.Base().PinSession(ctx)
+		require.NoError(t, err)
+		defer release()
+		assert.Equal(t, ctx, same)
+	})
+
+	t.Run("nested with one connection", func(t *testing.T) {
+		conn.Db().SetMaxOpenConns(1)
+		pinned, release, err := conn.Base().PinSession(ctx)
+		require.NoError(t, err)
+		defer release()
+		_, err = conn.ExecMultiContext(pinned, "create temp table tmp_d (v int); insert into tmp_d values (1)")
+		require.NoError(t, err)
+		n, err := count(pinned, "tmp_d")
+		require.NoError(t, err)
+		assert.Equal(t, 1, n)
 	})
 }
 

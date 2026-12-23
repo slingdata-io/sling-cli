@@ -512,7 +512,175 @@ func TestParseSQLMultiStatements(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			result := ParseSQLMultiStatements(c.input, c.dialect)
 			assert.Equal(t, c.expected, result)
+
+			// "conns exec" gives each statement to a method that splits it again
+			for _, stmt := range result {
+				assert.Equal(t, []string{stmt}, ParseSQLMultiStatements(stmt, c.dialect))
+			}
 		})
+	}
+}
+
+func TestTableStatementKind(t *testing.T) {
+	const (
+		pg     = dbio.TypeDbPostgres
+		mysql  = dbio.TypeDbMySQL
+		mssql  = dbio.TypeDbSQLServer
+		oracle = dbio.TypeDbOracle
+		snow   = dbio.TypeDbSnowflake
+		sqlite = dbio.TypeDbSQLite
+		duck   = dbio.TypeDbDuckDb
+	)
+	all := []dbio.Type{pg, mysql, mssql, oracle, snow, sqlite, duck, dbio.TypeDbBigQuery, dbio.TypeDbClickhouse, dbio.TypeDbRedshift}
+	ducks := []dbio.Type{duck, dbio.TypeDbDuckLake, dbio.TypeDbMotherDuck}
+	noMSSQL := []dbio.Type{pg, mysql, oracle, snow, sqlite, duck}
+
+	cases := []struct {
+		dialects []dbio.Type
+		sql      string
+		expected StatementKind
+	}{
+		// table names
+		{all, "my_table", StatementSelect},
+		{all, "schema.my_table", StatementSelect},
+		{all, "returning_id", StatementSelect},
+		{[]dbio.Type{pg}, `"commit"`, StatementSelect},
+
+		// queries
+		{all, "select a, b from t", StatementSelect},
+		{all, "SELECT a FROM t;", StatementSelect},
+		{all, "(select 1) union (select 2)", StatementSelect},
+		{all, "select 1 as inserted_at", StatementSelect},
+		{all, "select 'insert into x'", StatementSelect},
+		{all, "/* insert */ select 1", StatementSelect},
+		{all, "-- update\nselect 1", StatementSelect},
+		{all, "with a as (select 1 as v) select * from a", StatementSelect},
+		{all, "with a as (select replace(x, 'a', 'b') from t) select (v) from a", StatementSelect},
+		{[]dbio.Type{dbio.TypeDbClickhouse}, "with replace('ins_ert', '_', '') as k select k", StatementSelect},
+		{ducks, "from t", StatementSelect},
+		{[]dbio.Type{pg}, `select E'it\'s; insert into t'`, StatementSelect},
+		{[]dbio.Type{pg}, "select $$insert into t$$", StatementSelect},
+		{[]dbio.Type{pg}, `select "update", t.delete from t`, StatementSelect},
+		{[]dbio.Type{oracle}, "select q'[insert]' from dual", StatementSelect},
+		{[]dbio.Type{mssql}, "select [update] from t", StatementSelect},
+		{[]dbio.Type{mssql}, "select a from t where b in (select set_id from s);", StatementSelect},
+
+		// T-SQL statements with no ";" between them
+		{[]dbio.Type{mssql}, "select 1 as a\ninsert into t values (1)", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nupdate t set v = 1", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\ndelete from t", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nmerge into t using s on t.a = s.a when matched then delete", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nexec p", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\ncreate table t (v int)", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nalter table t add v int", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\ndrop table t", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\ntruncate table t", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\ndeclare @a int", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nset nocount on", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nif 1 = 1 select 2", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nwhile 1 = 0 select 2", StatementRows},
+		{[]dbio.Type{mssql}, "select 1 as a\nbegin tran", StatementRows},
+
+		// queries that write
+		{[]dbio.Type{mssql}, "select * into #t from s", StatementExec},
+		{[]dbio.Type{pg, dbio.TypeDbRedshift}, "select * into t from s", StatementExec},
+		{[]dbio.Type{mysql, dbio.TypeDbMariaDB, dbio.TypeDbStarRocks}, "select 1 into @x", StatementExec},
+		{[]dbio.Type{mysql}, "select * from t into outfile '/tmp/a'", StatementExec},
+		{all, "with a as (select 1 as v) insert into t select * from a", StatementExec},
+		{[]dbio.Type{pg, sqlite}, "with a as (select 1 as v) insert into t select * from a returning id", StatementReturning},
+		{append(ducks, dbio.TypeDbD1), "with a as (select 1 as v) insert into t select * from a returning id", StatementExec},
+		{[]dbio.Type{pg}, "with d as (delete from t returning *) select * from d", StatementRows},
+		{[]dbio.Type{pg}, "with d as (delete from t) select 1", StatementRows},
+
+		// DML
+		{all, "insert into t values (1)", StatementExec},
+		{all, "insert into t select * from s", StatementExec},
+		{all, "INSERT INTO t VALUES ('returning')", StatementExec},
+		{all, "update t set returning_id = 1", StatementExec},
+		{all, "delete from t where a = 1", StatementExec},
+		{all, "merge into t using s on (t.a = s.a) when matched then update set b = s.b", StatementExec},
+		{all, "replace into t values (1)", StatementExec},
+		{noMSSQL, "insert into t values (1) returning id", StatementReturning},
+		{noMSSQL, "UPDATE t SET a = 1 RETURNING *", StatementReturning},
+		{noMSSQL, "delete from t returning id", StatementReturning},
+		{noMSSQL, "merge into t using s on (t.a = s.a) when matched then delete returning id", StatementReturning},
+		{[]dbio.Type{mssql}, "insert into t (a) output inserted.id values (1)", StatementReturning},
+		{[]dbio.Type{mssql}, "delete from t output deleted.*;", StatementReturning},
+		{[]dbio.Type{mssql}, "insert into t (a) output inserted.id into @t values (1)", StatementExec},
+
+		// other statements with rows
+		{all, "show tables", StatementRows},
+		{all, "describe t", StatementRows},
+		{all, "desc t", StatementRows},
+		{all, "explain select 1", StatementRows},
+		{all, "values (1), (2)", StatementRows},
+		{all, "table t", StatementRows},
+		{all, "fetch all from c", StatementRows},
+		{all, "call p()", StatementRows},
+		{[]dbio.Type{pg, mysql}, "explain analyze delete from t", StatementRows},
+		{append(ducks, sqlite), "pragma table_info(t)", StatementRows},
+		{ducks, "summarize t", StatementRows},
+		{ducks, "pivot t on a using sum(b)", StatementRows},
+		{[]dbio.Type{snow}, "list @stage", StatementRows},
+		{[]dbio.Type{snow}, "ls @stage", StatementRows},
+		{[]dbio.Type{mssql}, "exec p", StatementRows},
+		{[]dbio.Type{mssql}, "execute p", StatementRows},
+		{[]dbio.Type{mssql}, "sp_who", StatementRows},
+		{[]dbio.Type{mssql}, "sp_help 't'", StatementRows},
+		{[]dbio.Type{mssql}, "declare @a int = 1; select @a", StatementRows},
+		{all, "/* sling-procedural-sql */ begin p(); end;", StatementRows},
+		{all, "declare c cursor for select 1", StatementRows},
+
+		// blocks and transactions
+		{[]dbio.Type{mssql}, "if 1 = 1 select 1", StatementExec},
+		{[]dbio.Type{mssql}, "while 1 = 0 select 1", StatementExec},
+		{[]dbio.Type{mssql}, "begin select 1 end", StatementExec},
+		{[]dbio.Type{oracle, snow, dbio.TypeDbBigQuery}, "begin delete from t; end;", StatementExec},
+		{[]dbio.Type{oracle, snow, dbio.TypeDbBigQuery}, "declare x int; begin delete from t; end;", StatementExec},
+		{[]dbio.Type{pg}, "do $$ begin delete from t; end $$", StatementExec},
+		{all, "begin", StatementExec},
+		{all, "commit;", StatementExec},
+		{all, "ROLLBACK", StatementExec},
+		{all, "end", StatementExec},
+		{all, "abort", StatementExec},
+		{all, "vacuum", StatementExec},
+		{all, "checkpoint", StatementExec},
+		{all, "analyze", StatementExec},
+		{all, "vacuum t", StatementExec},
+		{[]dbio.Type{mssql}, "begin tran", StatementExec},
+
+		// DDL and session
+		{all, "create table t as select 1 as a", StatementExec},
+		{all, "create table t (id int)", StatementExec},
+		{all, "create procedure p as declare c cursor for select 1", StatementExec},
+		{all, "alter table t add v int", StatementExec},
+		{all, "drop table t", StatementExec},
+		{all, "truncate table t", StatementExec},
+		{all, "rename table t to s", StatementExec},
+		{all, "grant select on t to r", StatementExec},
+		{all, "revoke select on t from r", StatementExec},
+		{all, "comment on table t is 'select'", StatementExec},
+		{all, "set a = 1", StatementExec},
+		{all, "use db", StatementExec},
+		{all, "copy t from 'select.csv'", StatementExec},
+		{all, "system flush logs", StatementExec},
+		{all, "load data", StatementExec},
+		{all, "install json", StatementExec},
+		{all, "prepare s from 'select 1'; execute s", StatementExec},
+		{all, "optimize table t", StatementExec},
+
+		// comments
+		{all, "-- done", ""},
+		{all, "/* x */", ""},
+		{[]dbio.Type{mysql}, "# done", ""},
+		{[]dbio.Type{mysql}, "/*!40101 SET NAMES utf8 */", StatementExec},
+	}
+
+	for _, c := range cases {
+		for _, dialect := range c.dialects {
+			table := Table{Raw: c.sql, Dialect: dialect}
+			assert.Equal(t, c.expected, table.StatementKind(), "%s: %s", dialect, c.sql)
+		}
 	}
 }
 
