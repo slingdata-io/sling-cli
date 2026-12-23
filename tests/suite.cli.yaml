@@ -3912,9 +3912,11 @@
     - 'CDC primary key for test_db.cdc_pk_uq from unique index id: ["id"]'
     - 'change-capture mode needs a primary key for test_db.cdc_pk_nokey'
     - 'change-capture mode needs a primary key for test_db.cdc_pk_nullable_uq'
-    - 'CDC no-key end hook: errors=4'
+    - 'change-capture did not find the source table test_db.cdc_pk_missing'
+    - 'CDC no-key end hook: errors=5'
   output_does_not_contain:
     - 'created table'
+    - 'needs a primary key for test_db.cdc_pk_missing'
 
 # CDC key detection on a Postgres source with no primary_key in the config.
 # The source role has only REPLICATION and SELECT (information_schema hides the

@@ -3,8 +3,9 @@
 #   - cdc_pk_uq has a unique index on a NOT NULL column, so it has a key.
 #   - cdc_pk_nokey has no key, and cdc_pk_nullable_uq has only a unique index
 #     on a nullable column. Both must be in one error.
+#   - cdc_pk_missing does not exist. The error must say so.
 # cdc_pk_uq comes first, so a late check would snapshot it and make its table.
-# The read_cdc hook fails. The end hook still runs and sees the three failed
+# The read_cdc hook fails. The end hook still runs and sees the four failed
 # streams and the failed start hooks.
 source: MYSQL_GTID
 target: MARIADB
@@ -17,6 +18,7 @@ hooks:
         DROP TABLE IF EXISTS test_db.cdc_pk_uq;
         DROP TABLE IF EXISTS test_db.cdc_pk_nokey;
         DROP TABLE IF EXISTS test_db.cdc_pk_nullable_uq;
+        DROP TABLE IF EXISTS test_db.cdc_pk_missing;
         CREATE TABLE test_db.cdc_pk_uq (id INT NOT NULL UNIQUE, note VARCHAR(50));
         CREATE TABLE test_db.cdc_pk_nokey (id INT, note VARCHAR(50));
         CREATE TABLE test_db.cdc_pk_nullable_uq (id INT UNIQUE, note VARCHAR(50));
@@ -40,4 +42,5 @@ defaults:
 streams:
   test_db.cdc_pk_uq:
   test_db.cdc_pk_nokey:
+  test_db.cdc_pk_missing:
   test_db.cdc_pk_nullable_uq:
