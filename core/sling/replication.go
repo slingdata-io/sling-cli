@@ -53,6 +53,7 @@ type ReplicationConfig struct {
 	originalCfg    string
 	maps           replicationConfigMaps // raw maps for validation
 	state          *ReplicationState
+	runsState      *ReplicationState // the state that has a run for each task
 
 	CDCRunner CDCRunner `json:"-"`
 }
@@ -172,66 +173,87 @@ func (rd *ReplicationConfig) RuntimeState() (_ *ReplicationState, err error) {
 
 	rd.state.Timestamp.Update()
 
-	if rd.Compiled {
-		for _, task := range rd.Tasks {
-			fMap, _, err := task.formatMap(true)
-			if err != nil {
+	if rd.Compiled && len(rd.Tasks) > 0 {
+		if rd.runsState != rd.state {
+			if err = rd.addTaskRuns(); err != nil {
 				return rd.state, err
 			}
-
-			// populate env (process env first, declared/task env wins)
-			rd.state.Env = env.MergeDeclaredEnv(g.CastToMapAny(task.Env))
-
-			// populate source
-			rd.state.Source.Type = task.SrcConn.Type
-			rd.state.Source.Kind = task.SrcConn.Type.Kind()
-			rd.state.Source.Bucket = cast.ToString(fMap["source_bucket"])
-			rd.state.Source.Container = cast.ToString(fMap["source_container"])
-			rd.state.Source.Database = cast.ToString(task.SrcConn.Data["database"])
-			rd.state.Source.Instance = cast.ToString(task.SrcConn.Data["instance"])
-			rd.state.Source.Schema = cast.ToString(task.SrcConn.Data["schema"])
-
-			// populate target
-			rd.state.Target.Type = task.TgtConn.Type
-			rd.state.Target.Kind = task.TgtConn.Type.Kind()
-			rd.state.Target.Bucket = cast.ToString(fMap["target_bucket"])
-			rd.state.Target.Container = cast.ToString(fMap["target_container"])
-			rd.state.Target.Database = cast.ToString(task.TgtConn.Data["database"])
-			rd.state.Target.Instance = cast.ToString(task.TgtConn.Data["instance"])
-			rd.state.Target.Schema = cast.ToString(task.TgtConn.Data["schema"])
-
-			runID := iop.CleanName(rd.Normalize(task.StreamName))
-			if id := cast.ToString(fMap["stream_run_id"]); id != "" {
-				runID = id
-			}
-
-			if _, ok := rd.state.Runs[runID]; !ok {
-				rd.state.Runs[runID] = &RunState{
-					ID:     runID,
-					Status: ExecStatusCreated,
-					Stream: &StreamState{
-						FileFolder: cast.ToString(fMap["stream_file_folder"]),
-						FileName:   cast.ToString(fMap["stream_file_name"]),
-						FileExt:    cast.ToString(fMap["stream_file_ext"]),
-						FilePath:   cast.ToString(fMap["stream_file_path"]),
-						Name:       cast.ToString(fMap["stream_name"]),
-						Schema:     cast.ToString(fMap["stream_schema"]),
-						Table:      cast.ToString(fMap["stream_table"]),
-						FullName:   cast.ToString(fMap["stream_full_name"]),
-					},
-					Object: &ObjectState{
-						Name:     cast.ToString(fMap["object_name"]),
-						Schema:   cast.ToString(fMap["object_schema"]),
-						Table:    cast.ToString(fMap["object_table"]),
-						FullName: cast.ToString(fMap["object_full_name"]),
-					},
-				}
-			}
-
+			rd.runsState = rd.state
 		}
+
+		// the last task gives the env, source and target
+		task := rd.Tasks[len(rd.Tasks)-1]
+		fMap, _, err := task.formatMap(false)
+		if err != nil {
+			return rd.state, err
+		}
+
+		// populate env (process env first, declared/task env wins)
+		rd.state.Env = env.MergeDeclaredEnv(g.CastToMapAny(task.Env))
+
+		// populate source
+		rd.state.Source.Type = task.SrcConn.Type
+		rd.state.Source.Kind = task.SrcConn.Type.Kind()
+		rd.state.Source.Bucket = cast.ToString(fMap["source_bucket"])
+		rd.state.Source.Container = cast.ToString(fMap["source_container"])
+		rd.state.Source.Database = cast.ToString(task.SrcConn.Data["database"])
+		rd.state.Source.Instance = cast.ToString(task.SrcConn.Data["instance"])
+		rd.state.Source.Schema = cast.ToString(task.SrcConn.Data["schema"])
+
+		// populate target
+		rd.state.Target.Type = task.TgtConn.Type
+		rd.state.Target.Kind = task.TgtConn.Type.Kind()
+		rd.state.Target.Bucket = cast.ToString(fMap["target_bucket"])
+		rd.state.Target.Container = cast.ToString(fMap["target_container"])
+		rd.state.Target.Database = cast.ToString(task.TgtConn.Data["database"])
+		rd.state.Target.Instance = cast.ToString(task.TgtConn.Data["instance"])
+		rd.state.Target.Schema = cast.ToString(task.TgtConn.Data["schema"])
 	}
 
 	return rd.state, nil
+}
+
+// addTaskRuns adds a run to the state for each task that has none.
+// The caller holds the state lock.
+func (rd *ReplicationConfig) addTaskRuns() error {
+	for _, task := range rd.Tasks {
+		fMap, _, err := task.formatMap(false)
+		if err != nil {
+			return err
+		}
+
+		runID := iop.CleanName(rd.Normalize(task.StreamName))
+		if id := cast.ToString(fMap["stream_run_id"]); id != "" {
+			runID = id
+		}
+
+		if _, ok := rd.state.Runs[runID]; ok {
+			continue
+		}
+
+		rd.state.Runs[runID] = &RunState{
+			ID:     runID,
+			Status: ExecStatusCreated,
+			Stream: &StreamState{
+				FileFolder: cast.ToString(fMap["stream_file_folder"]),
+				FileName:   cast.ToString(fMap["stream_file_name"]),
+				FileExt:    cast.ToString(fMap["stream_file_ext"]),
+				FilePath:   cast.ToString(fMap["stream_file_path"]),
+				Name:       cast.ToString(fMap["stream_name"]),
+				Schema:     cast.ToString(fMap["stream_schema"]),
+				Table:      cast.ToString(fMap["stream_table"]),
+				FullName:   cast.ToString(fMap["stream_full_name"]),
+			},
+			Object: &ObjectState{
+				Name:     cast.ToString(fMap["object_name"]),
+				Schema:   cast.ToString(fMap["object_schema"]),
+				Table:    cast.ToString(fMap["object_table"]),
+				FullName: cast.ToString(fMap["object_full_name"]),
+			},
+		}
+	}
+
+	return nil
 }
 
 // MD5 returns a md5 hash of the json payload
@@ -1270,6 +1292,7 @@ func (rd *ReplicationConfig) ReportUnmatchedPatterns(execID string) {
 // Compile compiles the replication into tasks
 func (rd *ReplicationConfig) Compile(cfgOverwrite *Config, selectStreams ...string) (err error) {
 	rd.Context = g.NewContext(context.Background())
+	rd.runsState = nil // the tasks can change
 
 	if rd.Compiled {
 		// apply the selection if specified

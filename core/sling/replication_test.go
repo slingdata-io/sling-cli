@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"github.com/flarco/g"
+	"github.com/samber/lo"
 	"github.com/slingdata-io/sling-cli/core/dbio"
 	"github.com/slingdata-io/sling-cli/core/dbio/connection"
 	"github.com/slingdata-io/sling-cli/core/env"
 	"github.com/slingdata-io/sling-cli/core/secrets"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReplicationConfig(t *testing.T) {
@@ -1258,6 +1260,208 @@ streams:
 			assert.Equal(t, ExecStatusSuccess, run.Status)
 		}
 	}
+}
+
+func TestRuntimeStateKeepsTaskFields(t *testing.T) {
+	homeDir, isThreadChild := env.HomeDir, env.IsThreadChild
+	t.Cleanup(func() { env.HomeDir, env.IsThreadChild = homeDir, isThreadChild })
+	env.HomeDir = t.TempDir()
+
+	const hookRunID = "__sling_replication_hook_start__"
+	content := func(ids ...string) string {
+		cfg := `
+source: local
+target: local
+env:
+  KEY: file
+hooks:
+  start:
+    - type: check
+      check: source.type == "file" && target.type == "file"
+defaults:
+  mode: full-refresh
+streams:
+`
+		for i, id := range ids {
+			cfg += g.F("  file:///tmp/sling_fields_%d.csv:\n    id: %s\n    object: file:///tmp/sling_fields_out_%d.csv\n", i, id, i)
+		}
+		return cfg
+	}
+	override := func() *Config {
+		return &Config{Source: Source{Options: &SourceOptions{}}, Env: map[string]string{"KEY": "override"}}
+	}
+	compile := func(t *testing.T, ids ...string) *ReplicationConfig {
+		rd, err := LoadReplicationConfig(content(ids...))
+		require.NoError(t, err)
+		require.NoError(t, rd.Compile(override()))
+		return &rd
+	}
+	// loadTasks compiles the first stream from the payload of compiled tasks
+	loadTasks := func(t *testing.T) *ReplicationConfig {
+		t.Setenv("SLING_REPLICATION_TASKS", g.Marshal(compile(t, "a", "b", "c").Tasks))
+		rd, err := LoadReplicationConfig(content("a", "b", "c"))
+		require.NoError(t, err)
+		require.NoError(t, rd.Compile(nil, rd.Tasks[0].StreamName))
+		return &rd
+	}
+
+	cases := []struct {
+		name string
+		make func(t *testing.T) *ReplicationConfig
+		runs []string
+	}{
+		{"second call", func(t *testing.T) *ReplicationConfig {
+			return compile(t, "a", "b", "c")
+		}, []string{"a", "b", "c"}},
+		{"start hook", func(t *testing.T) *ReplicationConfig {
+			rd := compile(t, "a", "b", "c")
+			require.NoError(t, rd.ExecuteReplicationHook(HookStageStart))
+			return rd
+		}, []string{"a", "b", "c", hookRunID}},
+		{"shared run id", func(t *testing.T) *ReplicationConfig {
+			return compile(t, "a", "a", "c")
+		}, []string{"a", "c"}},
+		{"state replaced", func(t *testing.T) *ReplicationConfig {
+			rd := compile(t, "a", "b", "c")
+			rd.SetRuntimeState(NewReplicationState())
+			return rd
+		}, []string{"a", "b", "c"}},
+		{"compiled tasks", loadTasks, []string{"a"}},
+		{"thread child", func(t *testing.T) *ReplicationConfig {
+			state, err := compile(t, "a", "b", "c").RuntimeState()
+			require.NoError(t, err)
+			stateFile := env.RuntimeFilePath("file:///tmp/sling_fields_0.csv")
+			require.NoError(t, os.MkdirAll(filepath.Dir(stateFile), 0755))
+			require.NoError(t, os.WriteFile(stateFile, []byte(state.Marshall()), 0644))
+
+			env.IsThreadChild = true
+			t.Cleanup(func() { env.IsThreadChild = isThreadChild })
+			return loadTasks(t)
+		}, []string{"a", "b", "c"}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			rd := c.make(t)
+			for range 2 {
+				state, err := rd.RuntimeState()
+				require.NoError(t, err)
+				for _, conn := range []ConnState{state.Source, state.Target} {
+					assert.Equal(t, dbio.TypeFileLocal, conn.Type)
+					assert.Equal(t, dbio.KindFile, conn.Kind)
+				}
+				assert.Equal(t, "override", state.Env["KEY"])
+				assert.ElementsMatch(t, c.runs, lo.Keys(state.Runs))
+			}
+		})
+	}
+}
+
+// The cost of a status report must not grow with the number of streams.
+func TestStateSetAllocs(t *testing.T) {
+	setup := func(streams, tables int, fail bool) *TaskExecution {
+		cfg := "source: local\ntarget: local\ndefaults:\n  mode: full-refresh\nstreams:\n"
+		for i := range streams {
+			cfg += g.F("  file:///tmp/sling_allocs_%d.csv:\n    object: file:///tmp/sling_allocs_out_%d.csv\n", i, i)
+		}
+		rd, err := LoadReplicationConfig(cfg)
+		require.NoError(t, err)
+		require.NoError(t, rd.Compile(nil))
+
+		state, err := rd.RuntimeState()
+		require.NoError(t, err)
+		names := make([]string, tables)
+		for i := range names {
+			names[i] = g.F("schema.table_%d", i)
+		}
+		state.SetStateData("read_cdc", map[string]any{"tables": names})
+		if fail {
+			for id, run := range state.Runs {
+				run.Status, run.Error = ExecStatusError, g.Ptr("failed "+id)
+			}
+		}
+
+		return &TaskExecution{
+			Config:      rd.Tasks[0],
+			Replication: &rd,
+			Context:     g.NewContext(context.Background()),
+			Status:      ExecStatusRunning,
+		}
+	}
+	allocs := func(te *TaskExecution) float64 {
+		te.StateSet()
+		return testing.AllocsPerRun(3, te.StateSet)
+	}
+
+	small, large := allocs(setup(3, 3, false)), allocs(setup(300, 5000, false))
+	assert.Less(t, large, 2*small, "3 streams: %.0f, 300 streams: %.0f", small, large)
+
+	failed := allocs(setup(300, 5000, true))
+	assert.Less(t, (failed-large)/300, 10.0, "allocations for each failed run")
+}
+
+func TestStateSetExecutionError(t *testing.T) {
+	rd, err := LoadReplicationConfig(`
+source: local
+target: local
+defaults:
+  mode: full-refresh
+streams:
+  file:///tmp/sling_error_a.csv:
+    object: file:///tmp/sling_error_a_out.csv
+  file:///tmp/sling_error_b.csv:
+    object: file:///tmp/sling_error_b_out.csv
+`)
+	require.NoError(t, err)
+	require.NoError(t, rd.Compile(nil))
+
+	for i, task := range rd.Tasks {
+		te := &TaskExecution{
+			Config:      task,
+			Replication: &rd,
+			Context:     g.NewContext(context.Background()),
+			Status:      ExecStatusError,
+			Err:         g.Error("failure 100%% %d", i),
+		}
+		te.StateSet()
+	}
+
+	state, err := rd.RuntimeState()
+	require.NoError(t, err)
+	if assert.NotNil(t, state.Execution.Error) {
+		lines := strings.Split(*state.Execution.Error, "\n\n")
+		for i := range lines {
+			lines[i] = strings.TrimSpace(lines[i])
+		}
+		assert.ElementsMatch(t, []string{"failure 100% 0", "failure 100% 1"}, lines)
+	}
+}
+
+func TestStateSetRendersStore(t *testing.T) {
+	rd, err := LoadReplicationConfig(`
+source: local
+target: postgresql://user:pass@localhost:1/db
+streams:
+  file:///tmp/sling_store_a.csv:
+    object: public.sling_store_a
+    target_options:
+      table_tmp: '"public"."tmp_{store.suffix}"'
+`)
+	require.NoError(t, err)
+	require.NoError(t, rd.Compile(nil))
+
+	state, err := rd.RuntimeState()
+	require.NoError(t, err)
+	state.SetStoreData("suffix", "xyz", false)
+
+	te := &TaskExecution{
+		Config:      rd.Tasks[0],
+		Replication: &rd,
+		Context:     g.NewContext(context.Background()),
+		Status:      ExecStatusRunning,
+	}
+	te.StateSet()
+	assert.Equal(t, "tmp_xyz", state.Run.Object.TempTable)
 }
 
 func TestExecuteReplicationHookSetsError(t *testing.T) {

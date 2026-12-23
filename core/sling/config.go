@@ -1310,14 +1310,10 @@ func (cfg *Config) setFormatNames(names formatNames) {
 
 // formatMap builds the format map. It does not write to the config:
 // the caller applies the returned names with setFormatNames.
-// Set stateLocked when the caller holds the replication state lock.
-func (cfg *Config) formatMap(stateLocked bool) (m map[string]any, names formatNames, err error) {
-	// the lock guards the state maps and Env against concurrent writers
-	if rs := cfg.runtimeState(); rs != nil && !stateLocked {
-		rs.rlock()
-		defer rs.runlock()
-	}
-
+// The caller holds the replication state lock.
+// With withState false, the execution, store and state maps are empty: the
+// cost of their copy grows with the number of streams.
+func (cfg *Config) formatMap(withState bool) (m map[string]any, names formatNames, err error) {
 	names = formatNames{
 		sourceStream: cfg.Source.Stream,
 		streamName:   cfg.StreamName,
@@ -1326,6 +1322,8 @@ func (cfg *Config) formatMap(stateLocked bool) (m map[string]any, names formatNa
 	if cfg.Target.Options != nil {
 		names.tableTmp = cfg.Target.Options.TableTmp
 	}
+	// the temp table name can use the state, e.g. {store.suffix}
+	withState = withState || strings.Contains(names.tableTmp, "{")
 
 	m = g.M(
 		"run_timestamp", time.Now().Format("2006_01_02_150405"),
@@ -1358,7 +1356,7 @@ func (cfg *Config) formatMap(stateLocked bool) (m map[string]any, names formatNa
 		if rs.Description != "" {
 			m["stream_description"] = rs.Description
 		}
-		if r := rs.replication; r != nil && r.state != nil {
+		if r := rs.replication; withState && r != nil && r.state != nil {
 			execStateMap = r.state.Execution.Map()
 			for k, v := range r.state.Store {
 				storeMap[k] = v

@@ -1,6 +1,7 @@
 package sling
 
 import (
+	"errors"
 	"maps"
 	"os"
 	"path"
@@ -287,7 +288,7 @@ func (t *TaskExecution) StateSet() {
 			g.Unmarshal(args, &state.Execution.CLIArgs)
 		}
 
-		fMap, _, _ := t.Config.formatMap(true)
+		fMap, _, _ := t.Config.formatMap(false)
 
 		runID := iop.CleanName(t.Replication.Normalize(t.Config.StreamName))
 		if id := cast.ToString(fMap["stream_run_id"]); id != "" {
@@ -381,7 +382,7 @@ func (t *TaskExecution) StateSet() {
 			state.Execution.Status.Count++
 
 			if run.Error != nil {
-				errGroup.Add(g.Error(*run.Error))
+				errGroup.Add(errors.New(*run.Error)) // no caller stack, this runs for each failed run
 			}
 		}
 
