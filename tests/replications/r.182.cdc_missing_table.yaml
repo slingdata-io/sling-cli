@@ -1,0 +1,13 @@
+# CDC with a source table that does not exist. Only its own stream fails: the
+# other streams load, and the run ends with an error.
+source: MYSQL_GTID
+target: MARIADB
+
+defaults:
+  mode: change-capture
+  object: mariadb.{stream_table}
+
+streams:
+  test_db.cdc_miss_gone:
+  test_db.cdc_miss_a:
+  test_db.cdc_miss_b:
