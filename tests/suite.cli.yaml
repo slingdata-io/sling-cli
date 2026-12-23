@@ -5849,3 +5849,8 @@
   output_does_not_contain:
     - '0 Successes'
     - 'did not find the source table test_db.cdc_miss_a'
+
+- id: 1209
+  name: 'SQLite target keeps all rows with a small batch_limit'
+  group: sqlite
+  run: 'sling run -d -p tests/pipelines/p.146.sqlite_batch_limit_rows.yaml'

@@ -1,0 +1,20 @@
+# A small batch_limit must not drop rows in the SQLite loader
+env:
+  SQLITE_BATCH: sqlite:///tmp/sling_sqlite_batch.db
+
+steps:
+  - type: command
+    command: ['bash', '-c', '(echo id,name; seq 1 100000 | sed "s/.*/&,n&/") > /tmp/sling_sqlite_batch.csv']
+
+  - type: command
+    command: ['sling', 'run', '--src-stream', 'file:///tmp/sling_sqlite_batch.csv', '--tgt-conn', 'SQLITE_BATCH', '--tgt-object', 'main.t', '--mode', 'full-refresh', '--tgt-options', '{batch_limit: 500}']
+    print: true
+
+  - type: query
+    connection: SQLITE_BATCH
+    query: select count(*) as cnt, count(distinct id) as ids from main.t
+    into: result
+
+  - type: check
+    check: int_parse(store.result[0].cnt) == 100000 && int_parse(store.result[0].ids) == 100000
+    failure_message: 'expected 100000 rows, got {store.result[0].cnt} rows and {store.result[0].ids} ids'

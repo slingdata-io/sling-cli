@@ -1,8 +1,10 @@
 package database
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -155,9 +157,6 @@ func (conn *SQLiteConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 			}
 		}
 
-	retry:
-		cmd := exec.Command(bin)
-
 		sameCols := g.Marshal(ds.Columns.Names(true, true)) == g.Marshal(columns.Names(true, true))
 
 		// write to temp CSV
@@ -175,6 +174,11 @@ func (conn *SQLiteConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 			cfg.DatetimeUTC = true // the layout writes a literal Z
 		}
 
+		reader := bufio.NewReader(batch.NewCsvReader(cfg))
+		if _, err := reader.Peek(1); err == io.EOF {
+			continue // sqlite3 cannot import an empty file
+		}
+
 		if runtime.GOOS == "windows" {
 			fs, err := filesys.NewFileSysClient(dbio.TypeFileLocal)
 			if err != nil {
@@ -182,7 +186,7 @@ func (conn *SQLiteConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 				return 0, err
 			}
 
-			_, err = fs.Write("file://"+csvPath, ds.NewCsvReader(cfg))
+			_, err = fs.Write("file://"+csvPath, reader)
 			if err != nil {
 				err = g.Error(err, "could not write to temp file")
 				return 0, err
@@ -191,7 +195,6 @@ func (conn *SQLiteConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 
 		} else {
 			csvPath = "/dev/stdin"
-			cmd.Stdin = ds.NewCsvReader(cfg)
 		}
 
 		tempTable := g.RandSuffix("temp_", 4)
@@ -237,6 +240,12 @@ func (conn *SQLiteConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 			return 0, g.Error(err, "could not create load SQL for sqlite3")
 		}
 		tempFiles = append(tempFiles, sqlPath)
+
+	retry:
+		cmd := exec.Command(bin)
+		if runtime.GOOS != "windows" {
+			cmd.Stdin = reader
+		}
 
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr

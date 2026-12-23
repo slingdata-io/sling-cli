@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
+	"github.com/spf13/cast"
 )
 
 func TestOracleInsertBatchStreamLimit(t *testing.T) {
@@ -91,4 +93,70 @@ func (oracleInsertTestStmt) Close() error  { return nil }
 func (oracleInsertTestStmt) NumInput() int { return -1 }
 func (oracleInsertTestStmt) Exec(args []driver.Value) (driver.Result, error) {
 	return driver.RowsAffected(len(args) / 6), nil
+}
+
+func TestSQLiteBulkImportStreamKeepsAllBatches(t *testing.T) {
+	if _, err := EnsureBinSQLite(); err != nil {
+		t.Fatal(err) // the cursor fallback hides the defect
+	}
+
+	two := []string{"id", "name"}
+	three := []string{"id", "name", "extra"}
+	type batch struct {
+		cols []string
+		rows int
+	}
+
+	for _, tc := range []struct {
+		name    string
+		batches []batch
+	}{
+		{"queued batches", []batch{{two, 100}, {two, 100}, {two, 100}}},
+		{"empty first batch", []batch{{two, 0}, {two, 100}}},
+		{"column added after an empty batch", []batch{{two, 100}, {three, 0}, {three, 100}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := NewConn("sqlite://" + filepath.Join(t.TempDir(), "test.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = conn.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err = conn.Exec("create table t (id integer, name text, extra text)"); err != nil {
+				t.Fatal(err)
+			}
+
+			ds := iop.NewDatastream(iop.NewColumnsFromFields(tc.batches[len(tc.batches)-1].cols...))
+			total := 0
+			for _, b := range tc.batches {
+				queued := ds.NewBatch(iop.NewColumnsFromFields(b.cols...))
+				for range b.rows {
+					row := []any{total, "name", "extra"}
+					queued.Push(row[:len(b.cols)])
+					total++
+				}
+			}
+			ds.Close()
+
+			count, err := conn.BulkImportStream("main.t", ds)
+			if err != nil || count != uint64(total) {
+				t.Fatalf("loaded %d of %d rows: %v", count, total, err)
+			}
+
+			data, err := conn.Query("select count(distinct id), sum(name = 'name'), sum(extra = 'extra') from t")
+			if err != nil {
+				t.Fatal(err)
+			}
+			extra := 0
+			if last := tc.batches[len(tc.batches)-1]; len(last.cols) == 3 {
+				extra = last.rows
+			}
+			got := data.Rows[0]
+			if cast.ToInt(got[0]) != total || cast.ToInt(got[1]) != total || cast.ToInt(got[2]) != extra {
+				t.Errorf("ids, names, extras = %v, want %d, %d, %d", got, total, total, extra)
+			}
+		})
+	}
 }

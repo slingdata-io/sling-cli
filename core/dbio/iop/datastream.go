@@ -4041,6 +4041,15 @@ func (ds *Datastream) NewParquetReaderChnl(sc StreamConfig) (readerChn chan *Bat
 
 // NewCsvReader creates a Reader with limit. If limit == 0, then read all rows.
 func (ds *Datastream) NewCsvReader(sc StreamConfig) *io.PipeReader {
+	return ds.csvReader(nil, sc) // nil: take the next batch
+}
+
+// NewCsvReader reads the rows of this batch. Use it in a loop over BatchChan.
+func (b *Batch) NewCsvReader(sc StreamConfig) *io.PipeReader {
+	return b.ds.csvReader(b, sc)
+}
+
+func (ds *Datastream) csvReader(batch *Batch, sc StreamConfig) *io.PipeReader {
 	pipeR, pipeW := io.Pipe()
 
 	tbw := int64(0)
@@ -4050,11 +4059,12 @@ func (ds *Datastream) NewCsvReader(sc StreamConfig) *io.PipeReader {
 		sp := NewStreamProcessor()
 		sp.Config = sc // override with provided config
 
-		// only process current batch
-		var batch *Batch
-		select {
-		case batch = <-ds.BatchChan: // nil when the stream is already closed
-		default:
+		// only process one batch
+		if batch == nil {
+			select {
+			case batch = <-ds.BatchChan: // nil when the stream is already closed
+			default:
+			}
 		}
 		if batch == nil {
 			batch = ds.LatestBatch()
