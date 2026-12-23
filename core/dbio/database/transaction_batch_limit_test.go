@@ -160,3 +160,61 @@ func TestSQLiteBulkImportStreamKeepsAllBatches(t *testing.T) {
 		})
 	}
 }
+
+func TestBulkImportFlowUnreadRows(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		skip    int
+		wantErr string
+	}{
+		{"all batches read", 0, ""},
+		{"first batch not read", 1, "read 200 of the 300 rows"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			columns := iop.NewColumnsFromFields("id")
+			ds := iop.NewDatastream(columns)
+			for range 3 {
+				batch := ds.NewBatch(columns)
+				for i := range 100 {
+					batch.Push([]any{i})
+				}
+			}
+			ds.SetReady()
+			ds.Close()
+			df, err := iop.MakeDataFlow(ds)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			conn := &skipBatchTestConn{skip: tc.skip}
+			self := Connection(conn)
+			conn.instance = &self
+			conn.setContext(t.Context(), 1)
+
+			_, err = conn.BulkImportFlow("main.t", df)
+			if tc.wantErr == "" && err != nil {
+				t.Fatal(err)
+			} else if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// skipBatchTestConn takes the first batches from the stream and does not read them.
+type skipBatchTestConn struct {
+	BaseConn
+	skip int
+}
+
+func (c *skipBatchTestConn) BulkImportStream(_ string, ds *iop.Datastream) (uint64, error) {
+	for batch := range ds.BatchChan {
+		if c.skip > 0 {
+			c.skip--
+			continue
+		}
+		for range batch.Rows() {
+		}
+	}
+	return ds.Count, nil
+}

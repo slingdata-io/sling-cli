@@ -425,6 +425,13 @@ func (ds *Datastream) startArrow() (err error) {
 	return nil
 }
 
+// UnreadRows is the number of rows that the producer sent and no consumer read.
+// An Arrow stream counts only the rows read, so it has none.
+func (ds *Datastream) UnreadRows() uint64 {
+	pushed, read := atomic.LoadUint64(&ds.pushed), atomic.LoadUint64(&ds.Count)
+	return pushed - min(pushed, read)
+}
+
 func (ds *Datastream) Limited(limit ...int) bool {
 	count := max(atomic.LoadUint64(&ds.pushed), atomic.LoadUint64(&ds.Count))
 	if len(limit) > 0 && count >= uint64(limit[0]) {

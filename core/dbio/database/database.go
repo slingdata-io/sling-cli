@@ -2923,6 +2923,9 @@ func (conn *BaseConn) BulkImportFlow(tableFName string, df *iop.Dataflow) (count
 			df.Context.CaptureErr(g.Error(err, "could not bulk import"))
 		} else if err = ds.Err(); err != nil {
 			df.Context.CaptureErr(g.Error(err, "could not bulk import"))
+		} else if unread := ds.UnreadRows(); unread > 0 {
+			err = g.Error("the load into %s read %d of the %d rows of the stream", tableFName, ds.Count, ds.Count+unread)
+			df.Context.CaptureErr(err)
 		}
 	}
 
