@@ -80,6 +80,10 @@ func processRun(c *g.CliSC) (ok bool, err error) {
 	env.SetTelVal("stage", "0 - init")
 	env.SetTelVal("run_mode", "cli")
 
+	// check before the loop, since it renames the keys in c.Vals (`-` to `_`)
+	_, hasSrcConn := c.Vals["src-conn"]
+	_, hasTgtConn := c.Vals["tgt-conn"]
+
 	keys := lo.Keys(c.Vals)
 	for _, k := range keys {
 		v := c.Vals[k]
@@ -140,7 +144,7 @@ func processRun(c *g.CliSC) (ok bool, err error) {
 			cfg.StreamName = cast.ToString(v)
 			cfg.Source.Stream = cast.ToString(v)
 			if strings.Contains(cfg.Source.Stream, "://") {
-				if _, ok := c.Vals["src-conn"]; !ok { // src-conn not specified
+				if !hasSrcConn { // src-conn not specified
 					cfg.Source.Conn = cfg.Source.Stream
 				}
 			}
@@ -177,7 +181,7 @@ func processRun(c *g.CliSC) (ok bool, err error) {
 		case "tgt-object", "tgt-table", "tgt-file":
 			cfg.Target.Object = cast.ToString(v)
 			if strings.Contains(cfg.Target.Object, "://") {
-				if _, ok := c.Vals["tgt-conn"]; !ok { // tgt-conn not specified
+				if !hasTgtConn { // tgt-conn not specified
 					cfg.Target.Conn = cfg.Target.Object
 				}
 			}

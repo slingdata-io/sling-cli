@@ -632,6 +632,40 @@ func TestOneShotRun(t *testing.T) {
 	assert.False(t, sling.IsContinuousRunMode())
 }
 
+func TestRunConnFlagsWithURL(t *testing.T) {
+	for _, key := range []string{"SLING_CLI", "SLING_CLI_ARGS", "SLING_CLI_ARGS_MAP", "SLING_RUN_MODE"} {
+		t.Setenv(key, os.Getenv(key)) // restore after, processRun sets these
+	}
+
+	var srcConn, tgtConn string
+	origRun, origChild := runReplication, env.IsThreadChild
+	defer func() { runReplication, env.IsThreadChild = origRun, origChild }()
+	env.IsThreadChild = true // no update check
+	runReplication = func(_ string, cfg *sling.Config, _ ...string) error {
+		srcConn, tgtConn = cfg.Source.Conn, cfg.Target.Conn
+		return nil
+	}
+
+	srcURL, tgtURL := "s3://bucket_a/in/*.csv", "s3://bucket_b/out/*.csv"
+
+	// the flags come in random order, so repeat
+	for range 50 {
+		_, err := processRun(&g.CliSC{Vals: map[string]any{
+			"src-conn": "MY_SRC", "src-stream": srcURL,
+			"tgt-conn": "MY_TGT", "tgt-object": tgtURL,
+		}})
+		if !assert.NoError(t, err) || !assert.Equal(t, "MY_SRC", srcConn) || !assert.Equal(t, "MY_TGT", tgtConn) {
+			return
+		}
+	}
+
+	// without the conn flags, the URL is the connection
+	_, err := processRun(&g.CliSC{Vals: map[string]any{"src-stream": srcURL, "tgt-object": tgtURL}})
+	assert.NoError(t, err)
+	assert.Equal(t, srcURL, srcConn)
+	assert.Equal(t, tgtURL, tgtConn)
+}
+
 func TestLoadCLISuite(t *testing.T) {
 	suite, err := loadCLISuite("../../tests/suite.cli.yaml")
 	if !assert.NoError(t, err) {
