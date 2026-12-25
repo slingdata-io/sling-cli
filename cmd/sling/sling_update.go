@@ -295,7 +295,7 @@ func getSlingPackage() string {
 }
 
 func printUpdateAvailable() {
-	if updateVersion != "" {
+	if updateMessage != "" {
 		println(updateMessage)
 	}
 }
