@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -19,7 +20,17 @@ import (
 var (
 	// detect if running dev or stable channel
 	isDevChannel = strings.Contains(core.Version, "dev")
+
+	updateURL = "https://version.slingdata.io" // tests replace it
 )
+
+// updateAnswer is an answer of the version service. A run uses it for 24 hours.
+type updateAnswer struct {
+	CheckedAt     time.Time `json:"checked_at"`
+	VersionCLI    string    `json:"version_cli"`
+	VersionLatest string    `json:"version_latest"`
+	Media         string    `json:"media"`
+}
 
 // getDownloadURL returns the appropriate download URL based on the channel (dev or stable)
 func getDownloadURL(isDevChannel bool) string {
@@ -54,7 +65,7 @@ func updateCLI(c *g.CliSC) (ok bool, err error) {
 
 	// get latest version number (skipped for dev channel)
 	if !isDevChannel {
-		checkUpdate()
+		checkUpdate(false)
 		if updateVersion == core.Version {
 			g.Info("Already up-to-date!")
 			return
@@ -194,7 +205,7 @@ func upgradeScoop() (err error) {
 	return nil
 }
 
-func checkUpdate() {
+func checkUpdate(useCache bool) {
 
 	instruction := "Please run `sling update`"
 	switch getSlingPackage() {
@@ -208,21 +219,38 @@ func checkUpdate() {
 		instruction = "Please run `docker pull slingdata/sling` and recreate your container."
 	}
 
-	_, respB, _ := net.ClientDo(
-		"POST", "https://version.slingdata.io",
-		strings.NewReader(g.Marshal(g.M(
-			"exec_id", env.ExecID,
-			"channel", lo.Ternary(isDevChannel, "dev", "stable"),
-			"version_cli", core.VersionSlash(),
-			"package", getSlingPackage(),
-		))),
-		nil,
-		5,
-	)
-	respMap := map[string]string{}
-	g.JSONUnmarshal(respB, &respMap)
-	if len(respMap) > 0 {
-		updateVersion = respMap["version_latest"]
+	var answer updateAnswer
+	answerPath := filepath.Join(env.HomeDir, ".update_check.json")
+	isFresh := false
+	if useCache {
+		data, _ := os.ReadFile(answerPath)
+		err := g.JSONUnmarshal(data, &answer)
+		age := time.Since(answer.CheckedAt)
+		isFresh = err == nil && answer.VersionCLI == core.VersionSlash() && age >= 0 && age < 24*time.Hour
+	}
+	if !isFresh {
+		_, respB, _ := net.ClientDo(
+			"POST", updateURL,
+			strings.NewReader(g.Marshal(g.M(
+				"exec_id", env.ExecID,
+				"channel", lo.Ternary(isDevChannel, "dev", "stable"),
+				"version_cli", core.VersionSlash(),
+				"package", getSlingPackage(),
+			))),
+			nil,
+			5,
+		)
+		answer = updateAnswer{}
+		g.JSONUnmarshal(respB, &answer)
+		answer.CheckedAt, answer.VersionCLI = time.Now(), core.VersionSlash()
+		if answer.VersionLatest != "" {
+			if err := os.WriteFile(answerPath, []byte(g.Marshal(answer)), 0644); err != nil {
+				g.Debug("could not save the update check: %s", err)
+			}
+		}
+	}
+	if answer.VersionLatest != "" {
+		updateVersion = answer.VersionLatest
 		if time.Now().Second()%6 == 0 {
 			if isDevChannel {
 				if core.VersionSlash() != updateVersion && updateVersion != "" {
@@ -236,7 +264,7 @@ func checkUpdate() {
 					updateMessage = env.GreenString(g.F("FYI there is a new sling version released (%s). %s", updateVersion, instruction))
 				}
 			}
-			if message := respMap["media"]; message != "" {
+			if message := answer.Media; message != "" {
 				if updateMessage != "" {
 					updateMessage = updateMessage + "\n" + env.BlueString(message)
 				} else {

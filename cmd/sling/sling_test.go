@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	stdnet "net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -326,10 +329,69 @@ func TestCfgPath(t *testing.T) {
 	g.AssertNoError(t, err)
 }
 
+// useTempHome sets an empty home folder.
+func useTempHome(t *testing.T) {
+	t.Helper()
+	old := env.HomeDir
+	env.HomeDir = t.TempDir()
+	t.Cleanup(func() { env.HomeDir = old })
+}
+
+func TestCheckUpdateCache(t *testing.T) {
+	saved := func(age time.Duration, versionCLI string) string {
+		return g.Marshal(g.M("checked_at", time.Now().Add(-age), "version_cli", versionCLI, "version_latest", "1.0.1"))
+	}
+	current := core.VersionSlash()
+
+	cases := map[string]struct {
+		file     string // the saved answer
+		latest   string // the version that the service gives
+		update   bool   // `sling update`, not a run
+		wantHits int32  // after two checks
+		want     string
+	}{
+		"no file":           {latest: "1.0.2", wantHits: 1, want: "1.0.2"},
+		"fresh answer":      {file: saved(time.Hour, current), latest: "1.0.2", wantHits: 0, want: "1.0.1"},
+		"update command":    {file: saved(time.Hour, current), latest: "1.0.2", update: true, wantHits: 2, want: "1.0.2"},
+		"old answer":        {file: saved(25*time.Hour, current), latest: "1.0.2", wantHits: 1, want: "1.0.2"},
+		"future answer":     {file: saved(-time.Hour, current), latest: "1.0.2", wantHits: 1, want: "1.0.2"},
+		"other CLI version": {file: saved(time.Hour, "0.0.1"), latest: "1.0.2", wantHits: 1, want: "1.0.2"},
+		"bad file":          {file: `{"checked_at":`, latest: "1.0.2", wantHits: 1, want: "1.0.2"},
+		"empty version":     {latest: "", wantHits: 2, want: ""},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			useTempHome(t)
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				w.Write([]byte(g.Marshal(g.M("version_latest", c.latest))))
+			}))
+			oldURL, oldVersion, oldMessage := updateURL, updateVersion, updateMessage
+			updateURL = srv.URL
+			t.Cleanup(func() {
+				updateURL, updateVersion, updateMessage = oldURL, oldVersion, oldMessage
+				srv.Close()
+			})
+			if c.file != "" {
+				assert.NoError(t, os.WriteFile(filepath.Join(env.HomeDir, ".update_check.json"), []byte(c.file), 0644))
+			}
+
+			for range 2 {
+				updateVersion = ""
+				checkUpdate(!c.update)
+				assert.Equal(t, c.want, updateVersion)
+			}
+			assert.Equal(t, c.wantHits, hits.Load())
+		})
+	}
+}
+
 func TestExtract(t *testing.T) {
 	// core.Version = "v1.0.43"
 
-	checkUpdate()
+	useTempHome(t)
+	checkUpdate(false)
 	assert.NotEmpty(t, updateVersion)
 
 	printUpdateAvailable()

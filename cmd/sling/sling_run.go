@@ -334,7 +334,7 @@ runReplication:
 		}
 
 		// check for update, and print note
-		go checkUpdate()
+		go checkUpdate(true)
 		defer printUpdateAvailable()
 	}
 

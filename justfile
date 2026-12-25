@@ -66,7 +66,7 @@ test-core:
     (cd core/sling && go test -race -run 'TestFormatMapKeepsConfig|TestFormatMapConcurrentStreamID|TestTaskDfConcurrentAccess|TestStateSetConcurrentTasks|TestStateSetConcurrentStatusWrites|TestTaskStatusSnapshot|TestRuntimeStateConcurrentAccess|TestContinuousLeaseDuckDbState')
     (cd core/store && go test -v -run 'TestSyncReplicationExecStatus|TestStoreSetReplicationExecKeepsConfigEnv|TestMachineID')
     (cd core/env && go test -v)
-    (cd cmd/sling && go test -run 'TestAuth|TestProPrompter|TestPrompter')
+    (cd cmd/sling && go test -run 'TestAuth|TestProPrompter|TestPrompter|TestCheckUpdateCache')
     (cd core/secrets && go test -v)
     (cd core/sling/assist && go test -v)
     (cd core/sling/project && go test -v)
