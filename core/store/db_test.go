@@ -2,6 +2,7 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -157,4 +158,29 @@ func TestGetQueryHistorySearchTermsAndInAnyOrder(t *testing.T) {
 	entries, total, err = GetQueryHistoryFiltered(QueryHistoryFilter{WorkspaceKey: &key, Search: "select"})
 	require.NoError(t, err)
 	require.EqualValues(t, 2, total)
+}
+
+func TestMachineID(t *testing.T) {
+	for name, systemID := range map[string]string{"no system id": "", "system id": "sys-1"} {
+		t.Run(name, func(t *testing.T) {
+			old := systemMachineID
+			systemMachineID = func() string { return systemID }
+			t.Cleanup(func() { systemMachineID = old })
+			t.Setenv("MACHINE_ID", "")
+
+			testDB(t)
+			first := os.Getenv("MACHINE_ID")
+			require.NotEmpty(t, first)
+			if systemID != "" {
+				require.Equal(t, systemID, first)
+			}
+
+			// a new process with the same home folder
+			t.Setenv("MACHINE_ID", "")
+			Db, Conn = nil, nil
+			InitDB()
+			require.Equal(t, first, os.Getenv("MACHINE_ID"))
+			require.Equal(t, first, GetMachineID())
+		})
+	}
 }

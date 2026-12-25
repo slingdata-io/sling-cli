@@ -75,24 +75,35 @@ type Setting struct {
 	Value string `json:"value"`
 }
 
-func settings() {
+// systemMachineID returns the protected system id, or "". Tests replace it.
+var systemMachineID = func() string {
 	// ProtectedID returns a hashed version of the machine ID in a cryptographically secure way,
 	// using a fixed, application-specific key.
 	// Internally, this function calculates HMAC-SHA256 of the application ID, keyed by the machine ID.
 	machineID, _ := machineid.ProtectedID("sling")
-	if machineID == "" {
-		// generate random id then
+	return machineID
+}
+
+func settings() {
+	machineID := systemMachineID()
+	isRandom := machineID == ""
+	if isRandom {
 		machineID = "m." + g.RandString(g.AlphaRunesLower+g.NumericRunes, 62)
 	}
 
 	Db.Create(&Setting{"machine-id", machineID})
+	if isRandom {
+		// the insert fails when an earlier run stored its id: use the stored id
+		if storedID := GetMachineID(); storedID != "" {
+			machineID = storedID
+		}
+	}
 	os.Setenv("MACHINE_ID", machineID)
 }
 
 func GetMachineID() string {
 	if Db == nil {
-		machineID, _ := machineid.ProtectedID("sling")
-		return machineID
+		return systemMachineID()
 	}
 	s := Setting{Key: "machine-id"}
 	Db.First(&s)
