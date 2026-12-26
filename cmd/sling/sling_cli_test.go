@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"io"
 	"os"
@@ -727,6 +728,54 @@ func TestReplicationRunAfterTimeout(t *testing.T) {
 	assert.ErrorContains(t, err, "stream did not start: SLING_TIMEOUT reached")
 	assert.Equal(t, map[string]sling.ExecStatus{"s1": sling.ExecStatusTimedOut, "s2": sling.ExecStatusTimedOut}, statuses)
 	assert.NoFileExists(t, filepath.Join(dir, "out1.csv"))
+}
+
+// Agents copy the YAML examples, so a run must accept them.
+func TestReplicationDocExamples(t *testing.T) {
+	type stream struct {
+		Object        string         `yaml:"object"`
+		Mode          string         `yaml:"mode"`
+		SQL           string         `yaml:"sql"`
+		TargetOptions map[string]any `yaml:"target_options"`
+	}
+	blocks := regexp.MustCompile("(?s)```yaml\n(.*?)```")
+	checked := 0
+	for _, file := range []string{"resource/llm_REPLICATION.md", "../../core/sling/assist/skills/sling-replications/SKILL.md"} {
+		content, err := os.ReadFile(file)
+		assert.NoError(t, err)
+		for _, block := range blocks.FindAllStringSubmatch(string(content), -1) {
+			var doc struct {
+				Defaults stream             `yaml:"defaults"`
+				Streams  map[string]*stream `yaml:"streams"`
+				Env      map[string]any     `yaml:"env"`
+			}
+			if yaml.Unmarshal([]byte(block[1]), &doc) != nil {
+				continue // a fragment
+			}
+			for name, s := range doc.Streams {
+				if s == nil {
+					s = &stream{}
+				}
+				at := g.F("%s, stream %s of:\n%s", file, name, block[1])
+				incremental := cmp.Or(s.Mode, doc.Defaults.Mode) == "incremental"
+				if strings.Contains(cmp.Or(s.Object, doc.Defaults.Object), "{part_") {
+					for _, options := range []map[string]any{s.TargetOptions, doc.Defaults.TargetOptions} {
+						assert.NotContains(t, options, "file_max_rows", at)
+						assert.NotContains(t, options, "file_max_bytes", at)
+					}
+					if incremental {
+						assert.Contains(t, doc.Env, "SLING_STATE", at)
+					}
+				}
+				if incremental && s.SQL != "" {
+					assert.Contains(t, s.SQL, "{incremental_", at)
+				}
+				assert.NotContains(t, s.SQL, " # ", at) // a YAML comment in the SQL
+				checked++
+			}
+		}
+	}
+	assert.Greater(t, checked, 50)
 }
 
 func TestLoadCLISuite(t *testing.T) {

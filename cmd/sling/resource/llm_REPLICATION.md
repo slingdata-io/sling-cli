@@ -447,7 +447,7 @@ defaults:
 ```yaml
 defaults:
   target_options:
-    table_ddl: 'CREATE TABLE {stream_table} ({col_types}) ENGINE=MergeTree'
+    table_ddl: 'CREATE TABLE {object_name} ({col_types}) ENGINE=MergeTree ORDER BY tuple()'
 ```
 
 #### Table Keys
@@ -1282,7 +1282,6 @@ defaults:
   target_options:
     format: parquet
     compression: snappy
-    file_max_rows: 1000000
 
 streams:
   warehouse.sales:
@@ -1329,11 +1328,10 @@ target: AZURE_BLOB
 defaults:
   mode: incremental
   update_key: updated_at
-  object: 'exports/{stream_table}/year={part_year}/month={part_month}/'
+  object: 'exports/{stream_table}/{part_year}/{part_month}/'  # partition variables are required
   
   target_options:
     format: parquet
-    file_max_rows: 500000
 
 streams:
   app.user_activities:
@@ -1343,6 +1341,7 @@ streams:
     primary_key: [transaction_id]
 
 env:
+  SLING_STATE: AZURE_BLOB/sling_state  # required, holds the incremental value
   SLING_THREADS: 4
 ```
 
