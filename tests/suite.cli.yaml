@@ -5871,3 +5871,23 @@
     - '1,Y'
   output_does_not_contain:
     - 'CLI Pro'
+
+- id: 1211
+  name: 'SLING_TIMEOUT stops a replication step and its next streams'
+  group: timeout
+  err: true
+  run: |
+    DIR=$(mktemp -d)
+    printf '%s\n' 'source: POSTGRES' 'target: LOCAL' 'streams:' '  slow_1211:' '    sql: select 1 as id, pg_sleep(60)::text as s' "    object: file://$DIR/slow.csv" '  next_1211:' '    sql: select 1 as id' "    object: file://$DIR/next.csv" > "$DIR/r.yaml"
+    printf '%s\n' 'steps:' '  - type: replication' "    path: $DIR/r.yaml" > "$DIR/p.yaml"
+    START=$(date +%s)
+    CODE=0
+    SLING_TIMEOUT=0.1 sling run -p "$DIR/p.yaml" || CODE=$?
+    [ $(($(date +%s) - START)) -lt 40 ] && echo 'stopped in time'
+    [ -f "$DIR/next.csv" ] || echo 'next stream has no output'
+    exit $CODE
+  output_contains:
+    - 'SLING_TIMEOUT = 0.1 mins reached!'
+    - 'stream did not start: SLING_TIMEOUT reached'
+    - 'stopped in time'
+    - 'next stream has no output'

@@ -666,6 +666,69 @@ func TestRunConnFlagsWithURL(t *testing.T) {
 	assert.Equal(t, tgtURL, tgtConn)
 }
 
+func TestNestedRunTimeout(t *testing.T) {
+	defer func(c *g.Context) { ctx = c }(ctx)
+	t.Setenv("SLING_RUNTIME_DUMP_FILE", "")
+
+	_, first := setTimeout("1")
+	_, second := setTimeout("60")
+	assert.Greater(t, second.Sub(first), 50*time.Minute) // a new top-level run has its own time
+
+	outerCtx, outer := setTimeout("2")
+	nested := func(timeout string, check func(*g.Context, time.Time)) error {
+		return oneShotRun(func(string, *sling.Config, ...string) error {
+			runCtx, deadline := setTimeout(timeout)
+			check(runCtx, deadline)
+			return nil
+		})("repl.yaml", nil)
+	}
+
+	// not past the outer deadline, also with no timeout of its own
+	for _, timeout := range []string{"60", ""} {
+		assert.NoError(t, nested(timeout, func(runCtx *g.Context, deadline time.Time) {
+			assert.WithinDuration(t, outer, deadline, time.Second)
+			assert.Same(t, outerCtx, runCtx)
+		}))
+	}
+
+	// two steps of a group at the same time: the end of one does not stop the other
+	assert.NoError(t, nested("1", func(slow *g.Context, _ time.Time) {
+		assert.NoError(t, nested("0.02", func(fast *g.Context, _ time.Time) { fast.Cancel() }))
+		assert.NoError(t, slow.Ctx.Err())
+		assert.Same(t, outerCtx, ctx)
+		slow.Cancel()
+	}))
+	assert.NoError(t, ctx.Ctx.Err())
+
+	time.Sleep(500 * time.Millisecond) // the timer of the 0.02 run would write its stack at 200 ms
+	assert.Empty(t, os.Getenv("SLING_RUNTIME_DUMP_FILE"), "a finished run gives a late timeout warning")
+}
+
+func TestReplicationRunAfterTimeout(t *testing.T) {
+	defer func(c *g.Context) { ctx = c }(ctx)
+	defer func(f func(any) error) { sling.StoreSet = f }(sling.StoreSet)
+	statuses := map[string]sling.ExecStatus{}
+	sling.StoreSet = func(val any) error {
+		if task, ok := val.(*sling.TaskExecution); ok {
+			statuses[task.Config.StreamName] = task.Status
+		}
+		return nil
+	}
+
+	dir := t.TempDir()
+	assert.NoError(t, os.WriteFile(filepath.Join(dir, "in.csv"), []byte("a\n1\n"), 0644))
+	repl := g.F("{source: LOCAL, target: LOCAL, env: {SLING_TIMEOUT: 0.001}, streams: {"+
+		"s1: {sql: 'file://%s/in.csv', object: 'file://%s/out1.csv'}, "+
+		"s2: {sql: 'file://%s/in.csv', object: 'file://%s/out2.csv'}}}", dir, dir, dir, dir)
+	path := filepath.Join(dir, "repl.yaml")
+	assert.NoError(t, os.WriteFile(path, []byte(repl), 0644))
+
+	err := replicationRun(path, nil)
+	assert.ErrorContains(t, err, "stream did not start: SLING_TIMEOUT reached")
+	assert.Equal(t, map[string]sling.ExecStatus{"s1": sling.ExecStatusTimedOut, "s2": sling.ExecStatusTimedOut}, statuses)
+	assert.NoFileExists(t, filepath.Join(dir, "out1.csv"))
+}
+
 func TestLoadCLISuite(t *testing.T) {
 	suite, err := loadCLISuite("../../tests/suite.cli.yaml")
 	if !assert.NoError(t, err) {

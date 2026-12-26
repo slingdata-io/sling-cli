@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/term"
@@ -39,6 +40,8 @@ var (
 	lookupReplication = func(id string) (r sling.ReplicationConfig, e error) { return }
 
 	runReplication func(string, *sling.Config, ...string) error = replicationRun
+
+	nestedRuns atomic.Int32 // replications that run in a pipeline step or a hook
 
 	// the private build sets these (sling_auth..go)
 	armProPrompt = func() {}
@@ -675,6 +678,8 @@ func oneShotRun(run func(string, *sling.Config, ...string) error) func(string, *
 			sling.SetContinuousRunMode(false)
 			defer sling.SetContinuousRunMode(true)
 		}
+		nestedRuns.Add(1)
+		defer nestedRuns.Add(-1)
 		return run(cfgPath, cfg, selectStreams...)
 	}
 }
@@ -702,7 +707,10 @@ func replicationRun(cfgPath string, cfgOverwrite *sling.Config, selectStreams ..
 	timeoutR := replication.Env["SLING_TIMEOUT"]
 	timeoutE := os.Getenv("SLING_TIMEOUT")
 
-	setTimeout(cast.ToString(timeoutR), timeoutE)
+	runCtx, deadline := setTimeout(cast.ToString(timeoutR), timeoutE)
+	if runCtx != ctx {
+		defer runCtx.Cancel()
+	}
 
 	err = replication.Compile(cfgOverwrite, selectStreams...)
 	if err != nil {
@@ -728,7 +736,7 @@ func replicationRun(cfgPath string, cfgOverwrite *sling.Config, selectStreams ..
 
 	eG := g.ErrorGroup{}
 	successes := 0
-	replication.Context = childContext(ctx)
+	replication.Context = childContext(runCtx)
 
 	// get final stream count
 	streamCnt := 0
@@ -763,6 +771,19 @@ func replicationRun(cfgPath string, cfgOverwrite *sling.Config, selectStreams ..
 	for _, cfg := range replication.Tasks {
 		if interrupted {
 			break
+		}
+
+		// no stream starts after the timeout, which cancels 1 second early
+		if !deadline.IsZero() && time.Until(deadline) <= time.Second && !cfg.ReplicationStream.Disabled {
+			task := sling.NewTask(env.ExecID, cfg)
+			task.Replication = &replication
+			now := time.Now()
+			task.StartTime, task.EndTime = &now, &now
+			task.Status = sling.ExecStatusTimedOut
+			task.Err = g.Error("stream did not start: SLING_TIMEOUT reached")
+			task.StateSet()
+			eG.Capture(task.Err, cfg.StreamName)
+			continue
 		}
 
 		// if we're chunking and if truncate/full-refresh
@@ -1055,17 +1076,32 @@ func testOutput(rowCnt int64, totalBytes, constraintFails uint64) error {
 	return nil
 }
 
-func setTimeout(values ...string) (deadline time.Time) {
+// setTimeout returns the context and the deadline of a run. Only a top-level
+// run sets ctx: the nested runs of a step group can run at the same time.
+func setTimeout(values ...string) (runCtx *g.Context, deadline time.Time) {
+	base := context.Background()
+	nested := nestedRuns.Load() > 0
+	if nested {
+		base = ctx.Ctx
+		deadline, _ = base.Deadline()
+	}
+
 	for _, timeout := range values {
 		if timeout == "" && timeout != "0" {
 			continue
 		}
 		// only process first non-empty value
 		duration := time.Duration(cast.ToFloat64(timeout) * float64(time.Minute))
-		parent, cancel := context.WithTimeout(context.Background(), duration)
+		if !deadline.IsZero() && time.Until(deadline) <= duration {
+			break // the outer timeout comes first
+		}
+		parent, cancel := context.WithTimeout(base, duration)
 
-		ctx = g.NewContext(parent) // overwrite global context
-		time.AfterFunc(duration-time.Second, func() {
+		runCtx = g.NewContext(parent)
+		if !nested {
+			ctx = runCtx // overwrite global context
+		}
+		timer := time.AfterFunc(duration-time.Second, func() {
 			filePath := dumpRuntimeStack()
 			if cast.ToBool(os.Getenv("SLING_TIMEOUT_STACK")) {
 				// Print all goroutine stacks before panicking
@@ -1076,14 +1112,18 @@ func setTimeout(values ...string) (deadline time.Time) {
 			g.Warn("SLING_TIMEOUT = %s mins reached!", timeout)
 			cancel()
 		})
+		context.AfterFunc(runCtx.Ctx, func() { // the run is done
+			timer.Stop()
+			cancel()
+		})
 
 		// set deadline for status setting later
 		g.Debug("setting timeout for %s minutes", timeout)
 		deadline = time.Now().Add(duration)
-		ctx.Map.Set("timeout-deadline", deadline.Unix())
-		break
+		runCtx.Map.Set("timeout-deadline", deadline.Unix())
+		return runCtx, deadline
 	}
-	return deadline
+	return ctx, deadline
 }
 
 // childContext returns a context that the parent cancels, but that cannot
