@@ -117,9 +117,10 @@ func TestDeleteOnlyTargetPath(t *testing.T) {
 
 	for _, fsType := range []dbio.Type{dbio.TypeFileS3, dbio.TypeFileGoogle} {
 		for path, remaining := range map[string][]string{
-			"orders":     {"orders.csv", "orders.csv.bak", "orders_archive/1.csv"},
-			"orders/":    {"orders", "orders.csv", "orders.csv.bak", "orders_archive/1.csv"},
-			"orders.csv": {"orders", "orders.csv.bak", "orders/1.csv", "orders/2026/2.csv", "orders_archive/1.csv"},
+			"orders":         {"orders.csv", "orders.csv.bak", "orders_archive/1.csv"},
+			"orders/":        {"orders", "orders.csv", "orders.csv.bak", "orders_archive/1.csv"},
+			"orders.csv":     {"orders", "orders.csv.bak", "orders/1.csv", "orders/2026/2.csv", "orders_archive/1.csv"},
+			"orders/*/2.csv": {"orders", "orders.csv", "orders.csv.bak", "orders/1.csv", "orders_archive/1.csv"},
 		} {
 			t.Run(g.F("%s %s", fsType, path), func(t *testing.T) {
 				store := newObjectStore(keys...)

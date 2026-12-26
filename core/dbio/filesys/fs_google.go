@@ -334,7 +334,8 @@ func (fs *GoogleFileSysClient) delete(urlStr string) (err error) {
 		if err != nil {
 			return err
 		}
-		if !isWithinPath(key, folder) {
+		// GetPath removes the glob, and the list already matches it
+		if !strings.ContainsAny(urlStr, "*?") && !isWithinPath(key, folder) {
 			continue
 		}
 		fs.Context().Wg.Write.Add()

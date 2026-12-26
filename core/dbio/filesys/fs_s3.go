@@ -357,7 +357,8 @@ func (fs *S3FileSysClient) delete(uri string) (err error) {
 			err = g.Error(err, "Error Parsing url: "+uri)
 			return
 		}
-		if !isWithinPath(subNode.URI, path) {
+		// GetPath removes the glob, and the list already matches it
+		if !strings.ContainsAny(uri, "*?") && !isWithinPath(subNode.URI, path) {
 			continue
 		}
 		objects = append(objects, types.ObjectIdentifier{Key: aws.String(subNode.URI)})
