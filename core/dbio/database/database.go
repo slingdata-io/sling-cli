@@ -1207,21 +1207,14 @@ func (conn *BaseConn) StreamRowsContext(ctx context.Context, query string, optio
 }
 
 func (conn *BaseConn) setTransforms(columns iop.Columns) {
-	// parse existing in the same staged form it was written as
+	// read the stages as written. Config.Prepare applies the CLI Pro gate to the
+	// user shape, so a second parse here gates the free legacy shapes.
 	var existing []map[string]string
 	if transforms := conn.GetProp("transforms"); transforms != "" {
-		var payload any
-		if err := g.Unmarshal(transforms, &payload); err != nil {
+		if err := g.Unmarshal(transforms, &existing); err != nil {
 			g.Warn("could not unmarshal column transforms for database stream: %s", err.Error())
 			return // keep what the user set, do not drop it
 		}
-
-		parsed, err := iop.ParseStageTransforms(payload)
-		if err != nil {
-			g.Warn("could not parse column transforms for database stream: %s", err.Error())
-			return // keep what the user set, do not drop it
-		}
-		existing = parsed
 	}
 
 	// columns already handled by an existing transform

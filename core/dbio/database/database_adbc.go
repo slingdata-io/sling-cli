@@ -1408,13 +1408,9 @@ func (lr laneReader) setArrowLaneTransforms(conn Connection, ds *iop.Datastream)
 		return nil
 	}
 
-	// the prop is JSON text, as BaseConn.setTransforms reads it
-	var payload any
-	if err := g.Unmarshal(prop, &payload); err != nil {
-		return g.Error(err, "could not parse the source transforms")
-	}
-	stages, err := iop.ParseStageTransforms(payload)
-	if err != nil {
+	// read the stages as written, as BaseConn.setTransforms does
+	var stages []map[string]string
+	if err := g.Unmarshal(prop, &stages); err != nil {
 		return g.Error(err, "could not parse the source transforms")
 	}
 	if len(stages) == 0 {

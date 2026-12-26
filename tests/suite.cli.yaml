@@ -5854,3 +5854,20 @@
   name: 'SQLite target keeps all rows with a small batch_limit'
   group: sqlite
   run: 'sling run -d -p tests/pipelines/p.146.sqlite_batch_limit_rows.yaml'
+
+# The CLI Pro gate must not see the transforms that sling itself adds: a free
+# user lost the UUID and BIT decode with a legacy transform on the stream.
+- id: 1210
+  name: 'Free legacy transform keeps the UUID and BIT decode'
+  group: transforms
+  run: |
+    export SLING_CLI_TOKEN='' SLING_PROJECT_TOKEN='' LICENSING_ADMIN_KEY=''
+    sling run --src-conn MSSQL --src-stream "select cast('6F9619FF-8B86-D011-B42D-00C04FC964FF' as uniqueidentifier) as uid, 'a' as note" --transforms '[replace_non_printable]' --stdout
+    sling conns exec MYSQL 'drop table if exists mysql.bit_1210; create table mysql.bit_1210 (flag bit(1), note varchar(10)); insert into mysql.bit_1210 values (1, 0x79)'
+    sling run --src-conn MYSQL --src-stream mysql.bit_1210 --transforms '{note: [upper]}' --stdout
+    sling conns exec MYSQL 'drop table mysql.bit_1210'
+  output_contains:
+    - '6f9619ff-8b86-d011-b42d-00c04fc964ff,a'
+    - '1,Y'
+  output_does_not_contain:
+    - 'CLI Pro'
