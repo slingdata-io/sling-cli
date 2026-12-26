@@ -1345,6 +1345,13 @@ func Delete(fs FileSysClient, uri string) (err error) {
 	return nil
 }
 
+// isWithinPath returns true if the object key is the path itself or is inside of it as
+// a folder. Object stores list by prefix, so `orders` also returns `orders_archive/1.csv`.
+func isWithinPath(key, path string) bool {
+	path = strings.TrimSuffix(path, "/")
+	return key == path || strings.HasPrefix(key, path+"/")
+}
+
 // GetDataflow returns a dataflow from specified paths in specified FileSysClient
 func GetDataflow(fs FileSysClient, nodes FileNodes, cfg iop.FileStreamConfig) (df *iop.Dataflow, err error) {
 	if cfg.Format == dbio.FileTypeNone {

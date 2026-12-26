@@ -336,7 +336,7 @@ func (fs *S3FileSysClient) getConfigForBucket(bucket string) aws.Config {
 // path should specify the full path with scheme:
 // `s3://my_bucket/key/to/file.txt`
 func (fs *S3FileSysClient) delete(uri string) (err error) {
-	_, err = fs.GetPath(uri)
+	path, err := fs.GetPath(uri)
 	if err != nil {
 		err = g.Error(err, "Error Parsing url: "+uri)
 		return
@@ -357,24 +357,26 @@ func (fs *S3FileSysClient) delete(uri string) (err error) {
 			err = g.Error(err, "Error Parsing url: "+uri)
 			return
 		}
+		// GetPath removes the glob, and the list already matches it
+		if !strings.ContainsAny(uri, "*?") && !isWithinPath(subNode.URI, path) {
+			continue
+		}
 		objects = append(objects, types.ObjectIdentifier{Key: aws.String(subNode.URI)})
 	}
 
-	if len(objects) == 0 {
-		return
-	}
-
-	input := &s3.DeleteObjectsInput{
-		Bucket: aws.String(fs.bucket),
-		Delete: &types.Delete{
-			Objects: objects,
-			Quiet:   aws.Bool(true),
-		},
-	}
-	_, err = svc.DeleteObjects(fs.Context().Ctx, input)
-
-	if err != nil {
-		return g.Error(err, fmt.Sprintf("Unable to delete S3 objects:\n%#v", input))
+	// S3 accepts at most 1000 keys per request
+	for _, batch := range lo.Chunk(objects, 1000) {
+		input := &s3.DeleteObjectsInput{
+			Bucket: aws.String(fs.bucket),
+			Delete: &types.Delete{
+				Objects: batch,
+				Quiet:   aws.Bool(true),
+			},
+		}
+		_, err = svc.DeleteObjects(fs.Context().Ctx, input)
+		if err != nil {
+			return g.Error(err, fmt.Sprintf("Unable to delete S3 objects:\n%#v", input))
+		}
 	}
 
 	// Note: AWS SDK v2 doesn't have WaitUntilObjectNotExists in the same way

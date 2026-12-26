@@ -303,6 +303,12 @@ func (fs *GoogleFileSysClient) ListRecursive(uri string) (nodes FileNodes, err e
 // Delete list objects in path
 func (fs *GoogleFileSysClient) delete(urlStr string) (err error) {
 
+	folder, err := fs.GetPath(urlStr)
+	if err != nil {
+		err = g.Error(err, "Error Parsing url: "+urlStr)
+		return
+	}
+
 	urlStrs, err := fs.ListRecursive(urlStr)
 	if err != nil {
 		err = g.Error(err, "Error List from url: "+urlStr)
@@ -327,6 +333,10 @@ func (fs *GoogleFileSysClient) delete(urlStr string) (err error) {
 		key, err := fs.GetPath(path.URI)
 		if err != nil {
 			return err
+		}
+		// GetPath removes the glob, and the list already matches it
+		if !strings.ContainsAny(urlStr, "*?") && !isWithinPath(key, folder) {
+			continue
 		}
 		fs.Context().Wg.Write.Add()
 		go delete(key)
