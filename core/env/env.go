@@ -326,6 +326,8 @@ func InitLogger() {
 	setupOtel()
 }
 func Print(text string) {
+	// the agent sends the console output to the Platform
+	text = resolvedSecrets.Redact(text)
 	fmt.Fprintf(os.Stderr, "%s", text)
 	ll := &g.LogLine{Level: 9, Text: text, Time: time.Now()}
 	processLogEntry(ll)

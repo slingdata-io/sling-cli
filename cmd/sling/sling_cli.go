@@ -520,7 +520,7 @@ func Track(event string, props ...map[string]interface{}) {
 	}
 
 	if env.PlausibleURL != "" {
-		propsPayload := g.Marshal(properties)
+		propsPayload := env.RedactJSON(g.Marshal(properties))
 		payload := map[string]string{
 			"name":     event,
 			"url":      "http://events.slingdata.io/sling-cli",

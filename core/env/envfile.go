@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path"
@@ -1343,6 +1345,10 @@ func (s *secretValues) Add(v string) {
 	}
 	s.set[v] = struct{}{}
 	s.vals = append(s.vals, v)
+	// the form of the value inside a JSON string
+	if doc := g.Marshal(v); doc[1:len(doc)-1] != v {
+		s.vals = append(s.vals, doc[1:len(doc)-1])
+	}
 	// longest first, so a value that contains another is replaced whole
 	sort.Slice(s.vals, func(i, j int) bool { return len(s.vals[i]) > len(s.vals[j]) })
 }
@@ -1395,6 +1401,60 @@ func (s *secretValues) RedactLogLine(ll *g.LogLine) *g.LogLine {
 	out.Text = redacted
 	out.Args = keep
 	return &out
+}
+
+// envRefValues are the env: values that came from references. Log output hides
+// them for secret keys only. Data for the Platform hides all of them.
+var envRefValues = &secretValues{set: map[string]struct{}{}}
+
+func (s *secretValues) addAll(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, item := range t {
+			s.addAll(item)
+		}
+	case []any:
+		for _, item := range t {
+			s.addAll(item)
+		}
+	default:
+		s.Add(fmt.Sprint(t))
+	}
+}
+
+// RedactJSON replaces each resolved secret value in the strings of a JSON
+// document with ***. Use it before the document leaves the host.
+func RedactJSON(doc string) string {
+	if resolvedSecrets.Empty() && envRefValues.Empty() {
+		return doc
+	}
+	redactText := func(t string) string { return resolvedSecrets.Redact(envRefValues.Redact(t)) }
+	dec := json.NewDecoder(strings.NewReader(doc))
+	dec.UseNumber() // keep int64 values exact
+	var root any
+	if err := dec.Decode(&root); err != nil {
+		return redactText(doc)
+	}
+	var redact func(any) any
+	redact = func(v any) any {
+		switch t := v.(type) {
+		case string:
+			return redactText(t)
+		case map[string]any:
+			for k, item := range t {
+				// the Platform reads these: a value such as "postgres" is no secret here
+				if !g.In(k, "conn_type", "conn_name", "status", "mode", "type") {
+					t[k] = redact(item)
+				}
+			}
+		case []any:
+			for i, item := range t {
+				t[i] = redact(item)
+			}
+		}
+		return v
+	}
+	return g.Marshal(redact(root))
 }
 
 // secretKeyParts mark a key as secret when the key, without "_" and "-",
@@ -1564,5 +1624,11 @@ func ResolveSecretEnv(ctx context.Context, envMap map[string]any) (map[string]an
 	if err != nil {
 		return nil, g.Error(err, "could not resolve env")
 	}
-	return v.(map[string]any), nil
+	out := v.(map[string]any)
+	for k, val := range envMap {
+		if secrets.HasRef(val) {
+			envRefValues.addAll(out[k])
+		}
+	}
+	return out, nil
 }

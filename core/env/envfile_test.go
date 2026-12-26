@@ -1422,6 +1422,30 @@ func TestSecretValuesRedact(t *testing.T) {
 	assert.Same(t, clean, s.RedactLogLine(clean))
 }
 
+func TestRedactJSON(t *testing.T) {
+	defer func(r, e *secretValues) { resolvedSecrets, envRefValues = r, e }(resolvedSecrets, envRefValues)
+	resolvedSecrets = &secretValues{set: map[string]struct{}{}}
+	envRefValues = &secretValues{set: map[string]struct{}{}}
+
+	key := "-----BEGIN KEY-----\nabc\"<&>\n-----END KEY-----"
+	AddSecretValue(key)
+	envRefValues.addAll(g.M("DB_USER", "postgres", "NESTED", []any{"list-value-1"}))
+
+	doc := g.Marshal(g.M(
+		"conn_type", "postgres", "user", "postgres", "rows", int64(9223372036854775000),
+		"error", "failed: "+key, "list", []any{"list-value-1"},
+		"task", g.Marshal(g.M("private_key", key)),
+	))
+	out, err := g.UnmarshalMap(RedactJSON(doc))
+	assert.NoError(t, err)
+	assert.Equal(t, "postgres", out["conn_type"], "the Platform reads the connection type")
+	assert.Equal(t, "***", out["user"])
+	assert.Equal(t, "failed: ***", out["error"])
+	assert.Equal(t, []any{"***"}, out["list"])
+	assert.Equal(t, `{"private_key":"***"}`, out["task"])
+	assert.Contains(t, RedactJSON(doc), "9223372036854775000")
+}
+
 func TestIsSecretPath(t *testing.T) {
 	secret := [][]string{
 		{}, {"password"}, {"PASSWORD"}, {"token"}, {"motherduck_token"}, {"url"}, {"http_url"},
