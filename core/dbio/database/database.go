@@ -1842,7 +1842,7 @@ func (conn *BaseConn) GetSQLColumns(table Table) (columns iop.Columns, err error
 	// we can use limit=0 for certain databases
 	// ClickHouse HTTP driver doesn't return column metadata with limit 0, so exclude it
 	isClickhouseHTTP := conn.GetType() == dbio.TypeDbClickhouse && conn.GetProp("http_url") != ""
-	if !isClickhouseHTTP && (g.In(conn.GetType(), dbio.TypeDbPostgres, dbio.TypeDbRedshift, dbio.TypeDbClickhouse, dbio.TypeDbMySQL, dbio.TypeDbMariaDB, dbio.TypeDbBigQuery, dbio.TypeDbStarRocks, dbio.TypeDbSnowflake, dbio.TypeDbOracle) || conn.GetType().IsSQLServer()) {
+	if !isClickhouseHTTP && (g.In(conn.GetType(), dbio.TypeDbPostgres, dbio.TypeDbRedshift, dbio.TypeDbClickhouse, dbio.TypeDbMySQL, dbio.TypeDbMariaDB, dbio.TypeDbBigQuery, dbio.TypeDbStarRocks, dbio.TypeDbSnowflake, dbio.TypeDbOracle, dbio.TypeDbAthena) || conn.GetType().IsSQLServer()) {
 		limit = 0
 	}
 
