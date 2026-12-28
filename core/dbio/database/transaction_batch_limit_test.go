@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/flarco/g"
 	"github.com/slingdata-io/sling-cli/core/dbio/iop"
 	"github.com/spf13/cast"
 )
@@ -158,6 +159,63 @@ func TestSQLiteBulkImportStreamKeepsAllBatches(t *testing.T) {
 				t.Errorf("ids, names, extras = %v, want %d, %d, %d", got, total, total, extra)
 			}
 		})
+	}
+}
+
+func TestSQLiteBulkImportStreamKeepsNulls(t *testing.T) {
+	if _, err := EnsureBinSQLite(); err != nil {
+		t.Fatal(err) // the cursor fallback hides the defect
+	}
+
+	for _, tc := range []struct {
+		name        string
+		emptyAsNull bool
+		want        string
+	}{
+		{"empty strings stay", false, `1,'a',1.5,'\N' 2,'',NULL,NULL 3,NULL,2.5,'' 4,NULL,NULL,NULL`},
+		{"empty_as_null", true, `1,'a',1.5,'\N' 2,NULL,NULL,NULL 3,NULL,2.5,NULL 4,NULL,NULL,NULL`},
+	} {
+		for _, extra := range []bool{false, true} {
+			t.Run(g.F("%s, column added later %v", tc.name, extra), func(t *testing.T) {
+				conn, err := NewConn("sqlite://" + filepath.Join(t.TempDir(), "test.db"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err = conn.Connect(); err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				if _, err = conn.Exec(`create table t (id integer, "Full Name" text, amount real, note text, extra text)`); err != nil {
+					t.Fatal(err)
+				}
+
+				names := []string{"id", "Full Name", "amount", "note"}
+				ds := iop.NewDatastream(iop.NewColumnsFromFields(names...))
+				ds.SetConfig(map[string]string{"empty_as_null": cast.ToString(tc.emptyAsNull)})
+				queued := ds.NewBatch(iop.NewColumnsFromFields(names...))
+				queued.Push([]any{1, "a", 1.5, `\N`})
+				queued.Push([]any{2, "", nil, nil})
+				queued.Push([]any{3, nil, 2.5, ""})
+				queued.Push([]any{4, nil, nil, nil})
+				if extra {
+					// the first batch now has fewer columns than the stream, it goes through the temp table
+					ds.Columns = iop.NewColumnsFromFields(append(names, "extra")...)
+				}
+				ds.Close()
+
+				if _, err = conn.BulkImportStream("main.t", ds); err != nil {
+					t.Fatal(err)
+				}
+
+				data, err := conn.Query(`select id || ',' || quote("Full Name") || ',' || quote(amount) || ',' || quote(note) as vals from t order by id`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.Join(data.ColValuesStr(0), " "); got != tc.want {
+					t.Errorf("rows = %s, want %s", got, tc.want)
+				}
+			})
+		}
 	}
 }
 
