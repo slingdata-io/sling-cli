@@ -29,7 +29,7 @@
   </a>
 </p>
 
-Sling is a passion project turned into a free CLI Product which offers an easy solution to create and maintain small to medium volume data pipelines using the Extract & Load (EL) approach. It focuses on data movement between:
+Sling is a free command-line tool that moves data with the Extract & Load (EL) approach. You define each pipeline in a YAML or JSON file. It focuses on data movement between:
 
 * Database to Database
 * File System to Database
@@ -37,14 +37,31 @@ Sling is a passion project turned into a free CLI Product which offers an easy s
 * API to Database
 * API to File System
 
+## Install
+
+```bash
+curl -fsSL https://slingdata.io/install.sh | bash   # Mac / Linux
+brew install slingdata-io/sling/sling               # Homebrew
+docker pull slingdata/sling                         # Docker
+pip install sling                                   # Python
+```
+
+```powershell
+irm https://slingdata.io/install.ps1 | iex          # Windows
+```
+
+On Linux, the binary needs glibc 2.30 or later (arm64: 2.34). On RHEL 8, Alpine and other older or musl systems, use the Docker image.
+
+For other options, see the [installation](https://docs.slingdata.io/sling-cli/getting-started) page.
+
 
 https://github.com/slingdata-io/sling-cli/assets/7671010/e10ee716-1de8-4d53-8eb2-95c6d9d7f9f0
 
 Some key features:
-- Single Binary deployment (built with Go). See [installation](https://docs.slingdata.io/sling-cli/getting-started) page.
+- Single Binary deployment (built with Go).
 - Use Custom SQL as a stream: `--src-stream='select * from my_table where col1 > 10'`
 - Manage / View / Test / Discover your connections with the [`sling conns`](https://docs.slingdata.io/sling-cli/environment#managing-connections) sub-command
-- Use Environment Variable as connections if you prefer (`export MY_PG='postgres//...`)'
+- Use Environment Variable as connections if you prefer (`export MY_PG='postgres://...'`)
 - Provide YAML or JSON configurations (perfect for git version control).
 - Powerful [Replication](https://docs.slingdata.io/sling-cli/run/configuration/replication) logic, to replication many tables with a wildcard (`my_schema.*`).
 - Reads your existing [DBT connections](https://docs.slingdata.io/sling-cli/environment#dbt-profiles-dbt-profiles.yml)
@@ -67,7 +84,20 @@ Available Connectors:
 - **Data Lakes**:[`athena`](https://docs.slingdata.io/connections/datalake-connections/athena) [`Ducklake`](https://docs.slingdata.io/connections/datalake-connections/ducklake) [`iceberg`](https://docs.slingdata.io/connections/datalake-connections/iceberg) [`S3 Tables`](https://docs.slingdata.io/connections/datalake-connections/iceberg) [`lancedb`](https://docs.slingdata.io/connections/datalake-connections/lancedb)
 
 - **File Systems**: [`azure`](https://docs.slingdata.io/connections/file-connections/azure) [`b2`](https://docs.slingdata.io/connections/file-connections/b2) [`dospaces`](https://docs.slingdata.io/connections/file-connections/dospaces) [`gs`](https://docs.slingdata.io/connections/file-connections/gs) [`local`](https://docs.slingdata.io/connections/file-connections/local) [`minio`](https://docs.slingdata.io/connections/file-connections/minio) [`r2`](https://docs.slingdata.io/connections/file-connections/r2) [`s3`](https://docs.slingdata.io/connections/file-connections/s3) [`sftp`](https://docs.slingdata.io/connections/file-connections/sftp) [`wasabi`](https://docs.slingdata.io/connections/file-connections/wasabi)
-- **File Formats**: `csv`, `parquet`, `xlsx`, `json`, `geojson`, `avro`, `xml`, `sas7bday`
+- **File Formats**: `csv`, `parquet`, `xlsx`, `json`, `geojson`, `avro`, `xml`, `sas7bdat`
+- **APIs**: 125 official API specs, for example Stripe, HubSpot, Salesforce and Shopify. You can also write your own [API spec](https://docs.slingdata.io/concepts/api-specs). The API engine and your own specs are free. Official specs need CLI Pro or a paid Platform plan.
+
+## CLI Pro and Platform
+
+[CLI Pro](https://docs.slingdata.io/sling-cli/cli-pro) adds parallel streams, pipelines and hooks, state-based incremental loads, delete capture and official API specs. CLI Pro Max adds change data capture (CDC) and schema migration.
+
+To start a free 10-day trial, run `sling auth login`. You do not need a credit card.
+
+[Sling Platform](https://slingdata.io/platform) adds a web UI, schedules and agents that run in your infrastructure.
+
+## AI agents
+
+Run `sling mcp` to start the [MCP server](https://docs.slingdata.io/sling-cli/mcp) for your AI assistant.
 
 Here are some additional links:
 - https://slingdata.io
@@ -183,7 +213,7 @@ Pre-built binaries for macOS, Linux, and Windows are available on the [releases 
 ### Compiling From Source
 
 Requirements:
-- Install Go 1.22+ (https://go.dev/doc/install)
+- Install Go 1.26+ (https://go.dev/doc/install)
 - Install a C compiler ([gcc](https://www.google.com/search?q=install+gcc&oq=install+gcc), [tdm-gcc](https://jmeubank.github.io/tdm-gcc/), [mingw](https://www.google.com/search?q=install+mingw), etc)
 - `CGO_ENABLED=1` (needed for SQLite and Databricks Zerobus; this repo's build scripts already set it)
 
