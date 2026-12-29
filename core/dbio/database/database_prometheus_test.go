@@ -194,3 +194,35 @@ func TestParseRelativeOffset(t *testing.T) {
 	_, err := parseRelativeOffset("-abc")
 	assert.Error(t, err)
 }
+
+// matrixPromAPI returns a fixed matrix for every range query.
+type matrixPromAPI struct {
+	v1.API
+	matrix model.Matrix
+}
+
+func (m *matrixPromAPI) QueryRange(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, error) {
+	return m.matrix, nil, nil
+}
+
+func TestPrometheusLabelNotInFirstSeries(t *testing.T) {
+	ts := model.TimeFromUnix(1700000000)
+	api := &matrixPromAPI{matrix: model.Matrix{
+		{Metric: model.Metric{"job": "a"}, Values: []model.SamplePair{{Timestamp: ts, Value: 1}}},
+		{Metric: model.Metric{"instance": "x"}, Values: []model.SamplePair{{Timestamp: ts, Value: 2}}},
+	}}
+	conn := &PrometheusConn{Client: api}
+	conn.BaseConn.context = g.NewContext(context.Background())
+	start := time.Unix(1700000000, 0)
+	reader := newPromChunkReader(context.Background(), conn, "up", start, start.Add(time.Minute), time.Minute)
+	reader.delay = 0
+
+	rows, err := reader.Read()
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+
+	// the columns come from the first series: job, timestamp, value
+	assert.Equal(t, []string{"job", "timestamp", "value"}, reader.columns.Names())
+	assert.Equal(t, "a", rows[0][0])
+	assert.Nil(t, rows[1][0], "label missing from the columns must not be written to the first column")
+}
