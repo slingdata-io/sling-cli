@@ -485,3 +485,33 @@ func TestCsvLineFeedWithQuotedCarriageReturn(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, data.Rows, 5000)
 }
+
+func TestCsvNoHeaderGivenDelimiter(t *testing.T) {
+	// the column count of a headerless file must come from the given
+	// delimiter, even when another delimiter splits the rows into more fields
+	cases := map[string]string{
+		";": "1,5;2,5\n3,5;4,5\n5,5;6,5\n",
+		"|": "Smith, John|Main St, Springfield, IL\nDoe, Jane|Oak Ave, Dayton, OH\nRoe, Rick|Elm Rd, Austin, TX\n",
+	}
+	for deli, input := range cases {
+		// -1 is the default of sling runs, 0 the default of the datastream
+		for _, fieldsPerRec := range []string{"-1", "0"} {
+			t.Run(deli+fieldsPerRec, func(t *testing.T) {
+				ds := NewDatastream(nil)
+				ds.SetConfig(map[string]string{"header": "false", "delimiter": deli, "fields_per_rec": fieldsPerRec})
+				err := ds.ConsumeCsvReader(strings.NewReader(input))
+				if !assert.NoError(t, err) {
+					return
+				}
+				data, err := ds.Collect(0)
+				if !assert.NoError(t, err) {
+					return
+				}
+				assert.Equal(t, []string{"col_001", "col_002"}, data.Columns.Names())
+				if assert.Len(t, data.Rows, 3) && deli == "|" {
+					assert.Equal(t, "Doe, Jane", data.Rows[1][0])
+				}
+			})
+		}
+	}
+}
