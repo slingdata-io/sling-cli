@@ -259,8 +259,13 @@ func (c *CSV) getReader() (r csv.CsvReaderLike, err error) {
 				c.Delimiter = string(deli)
 			}
 		}
-		if c.FieldsPerRecord <= 0 && !c.NoDebug {
-			g.Trace("number-cols detected: %d", numCols)
+		if c.FieldsPerRecord <= 0 {
+			// detectDelimiter may pick a delimiter other than the one used to
+			// read, so count the columns with the delimiter that is used
+			numCols = countColumns(c.Delimiter, testBytes)
+			if !c.NoDebug {
+				g.Trace("number-cols detected: %d", numCols)
+			}
 		}
 		err = nil
 	}
@@ -516,6 +521,35 @@ func detectCarrRet(testBytes []byte) bool {
 	return loneCR > 0 && loneCR >= lf
 }
 
+// countColumns returns the largest number of fields of the sample rows when
+// they are split with delimiter
+func countColumns(delimiter string, testBytes []byte) (numCols int) {
+	csvR := csv.NewReader(strings.NewReader(sampleRows(testBytes)))
+	csvR.LazyQuotes = true
+	csvR.Comma = delimiter
+	for {
+		row, err := csvR.Read()
+		if err != nil {
+			return
+		}
+		if len(row) > numCols {
+			numCols = len(row)
+		}
+	}
+}
+
+// sampleRows removes the last line of the sample, which may be cut
+func sampleRows(testBytes []byte) string {
+	testString := string(testBytes)
+	lines := strings.Split(testString, "\n")
+	if len(lines) > 2 {
+		// here we are cutting the lines in attempt to have a "complete" row
+		// however, this backfires when cutting a line when quote is escaped
+		testString = strings.Join(lines[:len(lines)-1], "\n")
+	}
+	return testString
+}
+
 func detectDelimiter(delimiter string, testBytes []byte) (bestDeli rune, numCols int, err error) {
 	bestDeli = ','
 	deliSuggested := false
@@ -539,13 +573,7 @@ func detectDelimiter(delimiter string, testBytes []byte) (bestDeli rune, numCols
 	eG := g.ErrorGroup{}
 
 	// remove last line
-	testString := string(testBytes)
-	lines := strings.Split(testString, "\n")
-	if len(lines) > 2 {
-		// here we are cutting the lines in attempt to have a "complete" row
-		// however, this backfires when cutting a line when quote is escaped
-		testString = strings.Join(lines[:len(lines)-1], "\n")
-	}
+	testString := sampleRows(testBytes)
 
 	errMap := map[rune]error{}
 	for i, d := range deliList {
