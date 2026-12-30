@@ -301,11 +301,6 @@
           "description": "Local file path of the database file",
           "required": true,
           "examples": ["/path/to/database.db", "./data/sqlite.db"]
-        },
-        "busy_timeout": {
-          "type": "number",
-          "description": "Busy timeout in milliseconds",
-          "default": 5000
         }
       }
     },
@@ -330,12 +325,6 @@
           "type": "string",
           "description": "Path to Service Account JSON file",
           "examples": ["/path/to/service-account.json"]
-        },
-        "method": {
-          "type": "string",
-          "description": "Authentication method",
-          "enum": ["service-account"],
-          "default": "service-account"
         },
         "location": {
           "type": "string",
@@ -501,17 +490,11 @@
         },
         "database": {
           "type": "string",
-          "description": "Database name",
-          "required": true
+          "description": "Database name"
         },
-        "auth_source": {
-          "type": "string",
-          "description": "Authentication database",
-          "default": "admin"
-        },
-        "ssl": {
+        "tls": {
           "type": "boolean",
-          "description": "Use SSL connection",
+          "description": "Use TLS connection",
           "default": false
         }
       }
@@ -722,10 +705,6 @@
         "keyfile": {
           "type": "string",
           "description": "Path to Service Account JSON file"
-        },
-        "project": {
-          "type": "string",
-          "description": "GCP project ID"
         }
       }
     },
@@ -744,9 +723,13 @@
           "description": "Azure container name",
           "required": true
         },
-        "sas_token": {
+        "sas_svc_url": {
           "type": "string",
-          "description": "Shared Access Signature token"
+          "description": "Shared Access Signature (SAS) URL"
+        },
+        "conn_str": {
+          "type": "string",
+          "description": "Azure storage connection string"
         },
         "account_key": {
           "type": "string",
@@ -779,10 +762,10 @@
           "description": "Password for authentication",
           "required": true
         },
-        "passive": {
+        "ftps": {
           "type": "boolean",
-          "description": "Use passive mode",
-          "default": true
+          "description": "Whether to use FTPS",
+          "default": false
         }
       }
     },
@@ -912,7 +895,7 @@
       "description": "Google Drive storage connection",
       "category": "storage",
       "properties": {
-        "keyfile": {
+        "key_file": {
           "type": "string",
           "description": "Path to Service Account JSON file"
         },
@@ -960,13 +943,13 @@
           "description": "HTTP/HTTPS URL",
           "required": true
         },
-        "headers": {
+        "http_user": {
           "type": "string",
-          "description": "HTTP headers"
+          "description": "Username for basic authentication"
         },
-        "auth": {
+        "http_password": {
           "type": "string",
-          "description": "Authentication method"
+          "description": "Password for basic authentication"
         }
       }
     },
@@ -1407,10 +1390,6 @@
         "password": {
           "type": "string",
           "description": "Password for authentication"
-        },
-        "index": {
-          "type": "string",
-          "description": "Default index name"
         }
       }
     },
@@ -1431,10 +1410,6 @@
         "password": {
           "type": "string",
           "description": "Password for authentication"
-        },
-        "index": {
-          "type": "string",
-          "description": "Default index name"
         }
       }
     },
@@ -1979,22 +1954,19 @@
       "description": "REST API connection",
       "category": "storage",
       "properties": {
-        "url": {
+        "spec": {
           "type": "string",
-          "description": "API base URL",
-          "required": true
+          "description": "Name of an official API spec, or the location of a custom spec file",
+          "required": true,
+          "examples": ["stripe", "file:///path/to/my_api.yaml"]
         },
-        "headers": {
-          "type": "string",
-          "description": "HTTP headers"
+        "secrets": {
+          "type": "object",
+          "description": "Secret values that the spec needs"
         },
-        "auth": {
-          "type": "string",
-          "description": "Authentication method"
-        },
-        "token": {
-          "type": "string",
-          "description": "API token or key"
+        "inputs": {
+          "type": "object",
+          "description": "Optional input values of the spec"
         }
       }
     }

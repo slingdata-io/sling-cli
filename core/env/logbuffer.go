@@ -420,6 +420,7 @@ func processLogEntry(ll *g.LogLine) { logs.Process(resolvedSecrets.RedactLogLine
 var SecretKeys = []string{
 	"access_key_id",
 	"account_key",
+	"api_token",
 	"aws_access_key_id",
 	"aws_secret_access_key",
 	"aws_session_token",
@@ -428,6 +429,7 @@ var SecretKeys = []string{
 	"conn_str",
 	"gcp_credentials_json",
 	"gcs_secret_access_key",
+	"http_password",
 	"password",
 	"rest_oauth_client_secret",
 	"rest_token",

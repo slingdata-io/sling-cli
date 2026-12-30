@@ -135,7 +135,8 @@ When the warehouse stores an authoritative total (for example `o_totalprice`), a
 |-------------------------------------|------------------------------------------------------------|
 | Compile (no execute)                | `sling build compile`                                      |
 | Run a subset                        | `sling build run -s stg_users,fct_orders`                  |
-| Run a model + downstream            | `sling build run -s +stg_users`                            |
+| Run a model + downstream            | `sling build run -s stg_users+`                            |
+| Run a model + upstream              | `sling build run -s +fct_orders`                           |
 | Run models by tag                   | `sling build run -s tag:daily`                             |
 | List selected models (no execute)   | `sling build list -s tag:daily`                            |
 | Path glob                           | `sling build list -s 'analytics/plausible/*'`              |

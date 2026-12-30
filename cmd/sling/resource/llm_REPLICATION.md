@@ -829,6 +829,7 @@ streams:
   
   # Specific tables with custom config
   public.large_table:
+    update_key: updated_at  # chunking needs an update_key
     source_options:
       chunk_size: 12h
 ```
@@ -962,6 +963,7 @@ streams:
   
   # Large table with chunking
   public.transactions:
+    update_key: id  # chunking needs an update_key
     source_options:
       chunk_count: 10
 
@@ -1396,6 +1398,7 @@ Split large tables for parallel processing:
 ```yaml
 streams:
   large_table:
+    update_key: updated_at  # Required for chunking
     source_options:
       chunk_count: 20  # Split into 20 chunks
       # OR
@@ -1592,6 +1595,7 @@ streams:
 ```yaml
 streams:
   large_table:
+    update_key: updated_at  # Required for chunking
     source_options:
       chunk_size: 12h  # For time-based data
       # OR
@@ -1744,16 +1748,17 @@ Error: out of memory processing large dataset
 ```
 
 **Solutions:**
-1. Reduce batch size:
+1. Reduce batch size (database targets):
 ```yaml
-env:
-  SLING_BATCH_SIZE: 10000
+target_options:
+  batch_limit: 10000
 ```
 
 2. Enable chunking:
 ```yaml
 streams:
   large_table:
+    update_key: updated_at  # Required for chunking
     source_options:
       chunk_size: 6h
 ```
@@ -1815,10 +1820,10 @@ target_options:
 ```
 
 #### High Memory Usage
-1. **Reduce batch sizes:**
+1. **Reduce batch sizes (database targets):**
 ```yaml
-env:
-  SLING_BATCH_SIZE: 5000
+target_options:
+  batch_limit: 5000
 ```
 
 2. **Use file-based temporary storage:**

@@ -182,6 +182,7 @@ endpoints:
             # Extract job ID from response
             - expression: response.json.job_id
               output: state.job_id
+              aggregation: last
 
       # Call 2: Poll until job completes (with retry logic)
       - request:
@@ -203,6 +204,7 @@ endpoints:
             # Extract download URL once job completes
             - expression: response.json.download_url
               output: state.data_url
+              aggregation: last
 
     # Main request now uses the download URL from setup
     # request:
@@ -494,6 +496,7 @@ authentication:
         processors:
           - expression: 'response.json.token'
             output: "state.access_token"
+            aggregation: last
     - request:
         url: "https://api.example.com/auth/validate"
         headers:
@@ -633,14 +636,14 @@ request:
     Content-Type: "application/json"
     Authorization: "Bearer {auth.token}"
     X-Request-ID: "{uuid()}"
-  # Parameters: Added as URL query parameters for GET/DELETE,
-  # or form-encoded body for POST/PUT/PATCH if Content-Type is application/x-www-form-urlencoded
+  # Parameters: Added as URL query parameters, for all methods.
   parameters:
-    page: {state.page}
+    page: "{state.page}"
     limit: 100
     status: "active"
   # Payload: Used as request body for POST/PUT/PATCH.
-  # Can be a string, map, or list. Will be JSON-encoded if Content-Type is application/json.
+  # Can be a string, map, or list. A map or list is JSON-encoded (XML for application/xml).
+  # For a form body, use an encoded string: "q={encode_url(state.q)}&page=1"
   payload:
     user:
       name: "New User"
@@ -825,7 +828,7 @@ processors:
     output: "queue.us_customer_ids"
 
   - expression: "record.id"
-    if: 'date_parse(record.created_at, "auto") > date_add(now(), -7, "day")'  # Date filtering
+    if: 'is_greater(date_parse(record.created_at, "auto"), date_add(now(), -7, "day"))'  # Date filtering
     output: "queue.recent_ids"
 ```
 
@@ -945,18 +948,18 @@ When combined, the final rule order is:
 defaults:
   setup:
     - request:
-        url: "{base_url}/auth/refresh"
+        url: "{state.base_url}/auth/refresh"
 
 endpoints:
   my_endpoint:
     +setup:  # Runs BEFORE default setup
       - request:
-          url: "{base_url}/pre-check"
+          url: "{state.base_url}/pre-check"
     teardown+:  # Runs AFTER default teardown
       - request:
-          url: "{base_url}/cleanup"
+          url: "{state.base_url}/cleanup"
     request:
-      url: "{base_url}/data"
+      url: "{state.base_url}/data"
 ```
 
 When combined, the final execution order is:
@@ -1089,6 +1092,7 @@ dynamic_endpoints:
           processors:
             - expression: 'jmespath(response.json, "tables")'
               output: "state.table_list"
+              aggregation: last
 
     iterate: "state.table_list"  # Or JSON literal: '["a","b","c"]'
     into: "state.current_table"  # Must be state.*
@@ -1278,7 +1282,7 @@ request:
 
 | Function                    | Description             | Parameters                        | Returns         | Example                                          |
 | --------------------------- | ----------------------- | --------------------------------- | --------------- | ------------------------------------------------ |
-| `encode_url(string)`        | URL encodes a string    | `string`                          | Encoded string  | `encode_url("a b")` → "a%20b"                     |
+| `encode_url(string)`        | URL encodes a string    | `string`                          | Encoded string  | `encode_url("a b")` → "a+b"                       |
 | `decode_url(string)`        | URL decodes a string    | `string`                          | Decoded string  | `decode_url("a%20b")` → "a b"                    |
 | `encode_base64(string)`     | Base64 encodes string   | `string`                          | Encoded string  | `encode_base64("user:pass")` → "dXNlcjpwYXNz"    |
 | `decode_base64(string)`     | Base64 decodes string   | `string`                          | Decoded string  | `decode_base64("dXNlcjpwYXNz")` → "user:pass"   |

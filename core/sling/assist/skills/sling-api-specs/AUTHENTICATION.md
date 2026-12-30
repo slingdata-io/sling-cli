@@ -167,12 +167,22 @@ authentication:
         processors:
           - expression: 'response.json.token'
             output: "state.access_token"
+            aggregation: last
 
     # Step 2: Validate
     - request:
         url: "https://api.example.com/auth/validate"
         headers:
           Authorization: "Bearer {state.access_token}"
+```
+
+A `state.*` output needs an `aggregation`. Sling does not add the token to the data requests. Add it to the request headers:
+
+```yaml
+defaults:
+  request:
+    headers:
+      Authorization: "Bearer {state.access_token}"
 ```
 
 ## Endpoint-Level Override

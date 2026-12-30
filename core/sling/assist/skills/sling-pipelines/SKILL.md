@@ -222,6 +222,7 @@ Paths are root-relative. Run from the project root.
 - type: replication
   path: main.yaml
   id: main_job
+  on_failure: quiet   # continue, and keep the status "error" (`warn` sets "warning")
 
 - type: http
   url: "https://slack.com/webhook"
@@ -232,6 +233,9 @@ Paths are root-relative. Run from the project root.
   url: "https://slack.com/webhook"
   payload: '{"text": "Failed!"}'
   if: state.main_job.status == "error"
+
+- type: check         # fail the pipeline after the message
+  check: state.main_job.status == "success"
 ```
 
 ### Looping

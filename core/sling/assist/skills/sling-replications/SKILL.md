@@ -130,7 +130,7 @@ streams:
     mode: incremental               # Loading mode
     primary_key: [id]               # PK columns
     update_key: updated_at          # Incremental key
-    columns: {id: bigint, amount: decimal(10,2)}
+    columns: {id: bigint, amount: "decimal(10,2)"}
     select: [id, name, email]       # or [-password] to exclude
     sql: |                          # Custom SQL. Incremental mode needs {incremental_where_cond}
       SELECT * FROM my_table

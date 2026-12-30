@@ -26,7 +26,7 @@ Database operations in Sling provide comprehensive functionality for interacting
 - **Metadata Retrieval**: Get detailed information about tables, columns, and data types
 - **Query Execution**: Run read-only SQL queries with results in structured format
 - **Cross-Database Support**: Works with 32+ database types with consistent interface
-- **Safety**: Built-in protection against destructive operations
+- **Safety**: The `query` action does not block writes. It runs the SQL that you send, so send only read-only SQL
 
 ### Supported Database Types
 
@@ -73,7 +73,7 @@ The `database` tool provides database-specific operations through various action
 }
 ```
 
-**Important**: Database operations are read-oriented and run locally through your configured connections.
+**Important**: Database operations run locally through your configured connections. The metadata actions only read. The `query` action runs the SQL that you send, with the permissions of the database user.
 
 ---
 
@@ -201,13 +201,7 @@ Get detailed column information for a specific table:
 - `connection` (required) - Database connection name
 - `table_name` (required) - Fully qualified table name (e.g., `schema.table` or just `table`)
 
-**Returns:** Detailed column metadata including:
-- Column names
-- Data types
-- Nullability
-- Default values
-- Position/order
-- Constraints
+**Returns:** The column count and the columns in table order. Each item has the column name, the Sling type and the native type (e.g. `id [bigint | INTEGER]`). Nullability, default values and constraints are not included: use `query` on the system catalog for these.
 
 ---
 
@@ -275,7 +269,7 @@ Idempotent. Returns `{cancelled: true, query_id}` if that query was running, or 
 
 ### Query Safety and Restrictions
 
-**WARNING: Only use this tool for SELECT queries and other read-only operations. Never execute destructive queries such as DELETE, DROP, TRUNCATE, ALTER, UPDATE, INSERT, or any other data modification operations.**
+**WARNING: Only use this tool for SELECT queries and other read-only operations. Never execute destructive queries such as DELETE, DROP, TRUNCATE, ALTER, UPDATE, INSERT, or any other data modification operations. Sling does not reject them.**
 
 #### Allowed Operations
 - `SELECT` statements
@@ -747,4 +741,4 @@ When troubleshooting database operations:
 
 ---
 
-This comprehensive guide covers all aspects of database operations using the Sling MCP `database` tool. All operations are designed to be safe, read-only, and provide structured access to database resources across multiple database platforms.
+This comprehensive guide covers all aspects of database operations using the Sling MCP `database` tool. The metadata operations only read. The `query` operation runs the SQL that you send, so send only read-only SQL.

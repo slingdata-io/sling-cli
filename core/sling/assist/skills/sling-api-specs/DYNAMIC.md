@@ -20,6 +20,7 @@ dynamic_endpoints:
           processors:
             - expression: 'jmespath(response.json, "tables")'
               output: "state.table_list"
+              aggregation: last
 
     iterate: "state.table_list"
     into: "state.current_table"
@@ -67,6 +68,7 @@ dynamic_endpoints:
           processors:
             - expression: 'response.json.schemas'
               output: "state.schemas"
+              aggregation: last
 
     iterate: "state.schemas"
     into: "state.current_schema"
@@ -117,6 +119,7 @@ dynamic_endpoints:
           processors:
             - expression: 'response.json.tables'
               output: "state.user_tables"
+              aggregation: last
 
     iterate: "state.user_tables"
     into: "state.table"
@@ -134,6 +137,7 @@ dynamic_endpoints:
           processors:
             - expression: 'response.json.tables'
               output: "state.system_tables"
+              aggregation: last
 
     iterate: "state.system_tables"
     into: "state.table"
@@ -190,6 +194,7 @@ dynamic_endpoints:
             # Filter to only include active tables
             - expression: 'filter(response.json.tables, "value.status == \"active\"")'
               output: "state.tables"
+              aggregation: last
 
     iterate: "state.tables"
     into: "state.table"
@@ -200,7 +205,7 @@ dynamic_endpoints:
 
 ## Combining with Static Endpoints
 
-Dynamic and static endpoints work together:
+Dynamic and static endpoints work together. `depends_on` accepts only static endpoint names. The name of a generated endpoint, or a wildcard, stops the run:
 
 ```yaml
 dynamic_endpoints:
@@ -217,7 +222,7 @@ endpoints:
       url: "{state.base_url}/metadata"
 
   summary:
-    depends_on: ["table_*"]  # Wait for all dynamic endpoints
+    depends_on: ["metadata"]
     request:
       url: "{state.base_url}/summary"
 ```

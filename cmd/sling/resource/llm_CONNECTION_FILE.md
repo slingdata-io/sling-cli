@@ -72,7 +72,7 @@ The `file_system` tool provides file system-specific operations through various 
 }
 ```
 
-**Important**: File system operations are read-oriented and run locally through your configured connections.
+**Important**: File system operations run locally through your configured connections. `list` and `inspect` only read. `copy` writes to the target and replaces a file that has the same name.
 
 ---
 
@@ -163,7 +163,7 @@ List only directories/folders:
   "action": "list",
   "input": {
     "connection": "MY_AZURE",
-    "path": "containers/",
+    "path": "data/",
     "only": "folders"
   }
 }
@@ -176,7 +176,8 @@ File system paths vary by connection type:
 **Cloud Storage (S3, GCS, Azure):**
 - `data/` - List contents of data folder
 - `logs/2024/` - List contents of logs/2024 folder
-- `/` or `""` - List root-level contents
+- `/` - List root-level contents (an empty path is not valid)
+- The path starts in the bucket or container of the connection. Do not put the bucket or container name in the path
 
 **Local File System:**
 - `/absolute/path/` - Absolute path (Unix/Linux)
@@ -200,7 +201,7 @@ Copy files between different connections:
   "action": "copy",
   "input": {
     "source_location": "MY_S3/data/input.csv",
-    "target_location": "LOCAL/tmp/output.csv",
+    "target_location": "LOCAL/tmp/",
     "recursive": false
   }
 }
@@ -209,7 +210,12 @@ Copy files between different connections:
 **Parameters:**
 - `source_location` (required) - Source in format `connection_name/path`
 - `target_location` (required) - Target in format `connection_name/path`
-- `recursive` (optional) - Copy recursively for directories (default: false)
+- `recursive` (optional) - Has no effect. Sling always copies a folder with all its subfolders
+
+**Rules:**
+- At least one side must be a remote connection. A copy from `LOCAL` to `LOCAL` fails with `invalid configuration`
+- When the target is `LOCAL`, the target path is a folder. Sling creates it and keeps the source file names
+- The source path can have a wildcard (e.g. `MY_S3/raw/2025/*.csv`). The wildcard also matches files in subfolders
 
 ### Location String Format
 
@@ -230,7 +236,7 @@ Copy a single file between connections:
   "action": "copy",
   "input": {
     "source_location": "local/path/to/source.csv",
-    "target_location": "s3/bucket/folder/destination.csv",
+    "target_location": "MY_S3/folder/destination.csv",
     "recursive": false
   }
 }
@@ -243,7 +249,7 @@ Copy entire directory recursively:
 {
   "action": "copy",
   "input": {
-    "source_location": "s3/bucket/source_folder/",
+    "source_location": "MY_S3/source_folder/",
     "target_location": "local/backup/target_folder/",
     "recursive": true
   }
@@ -315,12 +321,11 @@ Inspect a single file:
 ```
 
 **Returns:**
+- Whether the file exists
+- Name, path and URI
 - File size
-- Creation time
 - Modification time
-- Content type/MIME type
-- Storage class (cloud storage)
-- Permissions (where applicable)
+- Creation time (only when the storage gives it)
 
 ### Directory Statistics
 
@@ -337,11 +342,10 @@ Get recursive directory statistics:
 ```
 
 **Returns:**
-- Total size
-- File count
-- Directory count
-- Size distribution
-- Last modified times
+- Total size (`size`)
+- File count (`file_count`)
+
+The name, path and modification time are those of the first file. Always set `recursive: true` for a directory: without it, Sling returns the metadata of the first entry in the directory.
 
 ### Batch File Inspection
 
@@ -379,7 +383,7 @@ Inspect multiple files by combining with list operation:
   "action": "list",
   "input": {
     "connection": "MY_STORAGE",
-    "path": ""
+    "path": "/"
   }
 }
 ```
@@ -576,7 +580,7 @@ Inspect multiple files by combining with list operation:
   "action": "copy",
   "input": {
     "source_location": "MY_GCS/analytics/results.csv",
-    "target_location": "LOCAL/downloads/gcs_results.csv"
+    "target_location": "LOCAL/downloads/"
   }
 }
 ```
@@ -589,7 +593,7 @@ Inspect multiple files by combining with list operation:
   "action": "list",
   "input": {
     "connection": "MY_AZURE",
-    "path": "container/data/",
+    "path": "data/",
     "recursive": true
   }
 }
@@ -599,7 +603,7 @@ Inspect multiple files by combining with list operation:
   "action": "copy",
   "input": {
     "source_location": "LOCAL/uploads/file.json",
-    "target_location": "MY_AZURE/container/processed/file.json"
+    "target_location": "MY_AZURE/processed/file.json"
   }
 }
 ```
@@ -617,12 +621,12 @@ Inspect multiple files by combining with list operation:
   }
 }
 
-// Copy local files
+// Copy a local folder to cloud storage
 {
   "action": "copy",
   "input": {
     "source_location": "LOCAL//home/user/data/",
-    "target_location": "LOCAL//tmp/backup/",
+    "target_location": "MY_S3/backup/",
     "recursive": true
   }
 }
@@ -678,7 +682,7 @@ Inspect multiple files by combining with list operation:
   "action": "copy",
   "input": {
     "source_location": "MY_FTP/pub/data/report.txt",
-    "target_location": "LOCAL/downloads/ftp_report.txt"
+    "target_location": "LOCAL/downloads/"
   }
 }
 ```

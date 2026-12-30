@@ -45,7 +45,7 @@ processors:
 
 ### State Variables
 
-Update state (requires aggregation for multiple records):
+Update state (requires aggregation):
 
 ```yaml
 processors:
@@ -131,9 +131,9 @@ processors:
     if: 'record.country == "US" && record.status == "active"'
     output: "queue.us_customer_ids"
 
-  # Date filtering
+  # Date filtering (`>` and `<` do not compare dates)
   - expression: "record.id"
-    if: 'date_parse(record.created_at, "auto") > date_add(now(), -7, "day")'
+    if: 'is_greater(date_parse(record.created_at, "auto"), date_add(now(), -7, "day"))'
     output: "queue.recent_ids"
 ```
 

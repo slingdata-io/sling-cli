@@ -665,7 +665,7 @@ The available variables (`{stream_schema}`, `{stream_table}`, `{stream_file_name
       "user": "appuser",
       "database": "production",
       "ssh_tunnel": "ssh://tunnel-user@bastion.company.com:22",
-      "ssh_private_key": "/path/to/private/key"
+      "ssh_private_key": "${SECURE_DB_SSH_PRIVATE_KEY}"
     }
   }
 }

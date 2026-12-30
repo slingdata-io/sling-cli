@@ -552,7 +552,7 @@ gs:
 sftp:
   title: 'SFTP'
   kind: file
-  required: ["host", "port", "username"]
+  required: ["host", "port", "user"]
   docs: https://docs.slingdata.io/connections/file-connections/sftp
   properties:
     name:
@@ -564,7 +564,7 @@ sftp:
       type: text
       description: 'The hostname or IP of the server'
       examples: ['sftp.example.com', '192.168.1.50', 'files.mydomain.com']
-    username:
+    user:
       type: text
       description: 'The username to use to access the server'
       examples: ['ftpuser', 'upload', 'backup_user']
@@ -735,11 +735,6 @@ sqlite:
       type: text
       description: 'Local file path of the database file'
       examples: ['/path/to/database.db', './data/sqlite.db', ':memory:']
-    busy_timeout:
-      type: integer
-      description: 'Busy timeout in milliseconds'
-      examples: ['5000', '10000']
-      default: 5000
 
 clickhouse:
   title: 'ClickHouse'
@@ -786,8 +781,8 @@ clickhouse:
 mongodb:
   title: 'MongoDB'
   kind: database
-  required: ["host", "database"]
-  url_template: 'mongodb://{username}:{password}@{host}:{port}/{database}'
+  required: ["host"]
+  url_template: 'mongodb://{username}:{password}@{host}:{port}'
   docs: https://docs.slingdata.io/connections/database-connections/mongodb
   properties:
     name:
@@ -817,14 +812,9 @@ mongodb:
       type: text
       description: 'Database name'
       examples: ['myapp', 'production', 'analytics']
-    auth_source:
-      type: text
-      description: 'Authentication database'
-      examples: ['admin', 'myapp']
-      default: admin
-    ssl:
+    tls:
       type: boolean
-      description: 'Use SSL connection'
+      description: 'Use TLS connection'
       examples: [true, false]
       default: false
 
@@ -921,10 +911,6 @@ elasticsearch:
       description: 'Password for authentication'
       examples: ['mypassword123']
       secret: true
-    index:
-      type: text
-      description: 'Default index name'
-      examples: ['logs', 'documents', 'analytics']
 
 opensearch:
   title: 'OpenSearch'
@@ -951,16 +937,12 @@ opensearch:
       description: 'Password for authentication'
       examples: ['mypassword123']
       secret: true
-    index:
-      type: text
-      description: 'Default index name'
-      examples: ['logs', 'documents', 'analytics']
 
 d1:
   title: 'Cloudflare D1'
   kind: database
-  required: ["account_id", "database_id", "token"]
-  url_template: 'd1://{token}@{account_id}/{database_id}'
+  required: ["account_id", "database", "api_token"]
+  url_template: 'd1://user:{api_token}@{account_id}/{database}'
   docs: https://docs.slingdata.io/connections/database-connections/d1
   properties:
     name:
@@ -972,11 +954,11 @@ d1:
       type: text
       description: 'Cloudflare account ID'
       examples: ['abcdef1234567890abcdef1234567890ab']
-    database_id:
+    database:
       type: text
-      description: 'D1 database ID'
-      examples: ['01234567-8901-2345-6789-012345678901']
-    token:
+      description: 'D1 database name (not UUID)'
+      examples: ['my-database']
+    api_token:
       type: text
       description: 'Cloudflare API token'
       examples: ['abcdef1234567890abcdef1234567890ab_example']
@@ -1102,8 +1084,8 @@ firebolt:
 ftp:
   title: 'FTP'
   kind: file
-  required: ["host", "username", "password"]
-  url_template: 'ftp://{username}:{password}@{host}:{port}'
+  required: ["host", "user", "password"]
+  url_template: 'ftp://{user}:{password}@{host}:{port}'
   docs: https://docs.slingdata.io/connections/file-connections/ftp
   properties:
     name:
@@ -1129,11 +1111,11 @@ ftp:
       description: 'Password for authentication'
       examples: ['mypassword123']
       secret: true
-    passive:
+    ftps:
       type: boolean
-      description: 'Use passive mode'
+      description: 'Whether to use FTPS'
       examples: [true, false]
-      default: true
+      default: false
 
 r2:
   title: 'Cloudflare R2'
@@ -1172,7 +1154,7 @@ r2:
 gdrive:
   title: 'Google Drive'
   kind: file
-  required: ["keyfile"]
+  required: ["key_file"]
   url_template: 'gdrive://'
   docs: https://docs.slingdata.io/connections/file-connections/gdrive
   properties:
@@ -1181,7 +1163,7 @@ gdrive:
       title: Connection Name
       description: 'The name of the connection. No spaces are allowed, will be all caps. Example: GDRIVE_MAIN'
       examples: ['GDRIVE_MAIN', 'GOOGLE_DRIVE', 'GD_BACKUP']
-    keyfile:
+    key_file:
       type: text
       description: 'Path to Service Account JSON file'
       examples: ['/path/to/service-account.json', './credentials/gdrive-service.json']
@@ -1244,20 +1226,21 @@ http:
       type: text
       description: 'HTTP/HTTPS URL'
       examples: ['https://api.example.com', 'http://files.example.com', 'https://data.mysite.com/api']
-    headers:
+    http_user:
       type: text
-      description: 'HTTP headers'
-      examples: ['Authorization: Bearer token123', 'Content-Type: application/json']
-    auth:
+      description: 'Username for basic authentication'
+      examples: ['myuser']
+    http_password:
       type: text
-      description: 'Authentication method'
-      examples: ['bearer', 'basic', 'apikey']
+      description: 'Password for basic authentication'
+      examples: ['mypassword123']
+      secret: true
 
 api:
   title: 'API Connection'
   kind: api
-  required: ["url"]
-  url_template: 'api://{url}'
+  required: ["spec"]
+  url_template: 'api://{spec}'
   docs: https://docs.slingdata.io/connections/api-connections/api
   properties:
     name:
@@ -1265,23 +1248,18 @@ api:
       title: Connection Name
       description: 'The name of the connection. No spaces are allowed, will be all caps. Example: API_MAIN'
       examples: ['API_MAIN', 'REST_API', 'WEB_SERVICE']
-    url:
+    spec:
       type: text
-      description: 'API base URL'
-      examples: ['https://api.example.com', 'https://jsonplaceholder.typicode.com', 'https://api.github.com']
-    headers:
+      description: 'Name of an official API spec, or the location of a custom spec file'
+      examples: ['stripe', 'file:///path/to/my_api.yaml']
+    secrets:
       type: text
-      description: 'HTTP headers'
-      examples: ['Authorization: Bearer token123', 'X-API-Key: abc123']
-    auth:
+      description: 'Object with the secret values that the spec needs'
+      examples: ['{"api_key": "${MY_API_KEY}"}']
+    inputs:
       type: text
-      description: 'Authentication method'
-      examples: ['bearer', 'basic', 'oauth2']
-    token:
-      type: text
-      description: 'API token or key'
-      examples: ['abc123def456ghi789', 'bearer_token_here']
-      secret: true
+      description: 'Object with the optional input values of the spec'
+      examples: ['{"anchor_date": "2024-01-01"}']
 
 athena:
   title: 'AWS Athena'
@@ -1370,8 +1348,8 @@ lancedb:
 iceberg:
   title: 'Apache Iceberg'
   kind: database
-  required: ["catalog_uri"]
-  url_template: 'iceberg://{catalog_uri}'
+  required: ["catalog_type"]
+  url_template: 'iceberg://{catalog_type}'
   docs: https://docs.slingdata.io/connections/datalake-connections/iceberg
   properties:
     name:
@@ -1379,31 +1357,10 @@ iceberg:
       title: Connection Name
       description: 'The name of the connection. No spaces are allowed, will be all caps. Example: ICEBERG_MAIN'
       examples: ['ICEBERG_MAIN', 'ICEBERG_CATALOG', 'ICE_ANALYTICS']
-    catalog_uri:
-      type: text
-      description: 'Iceberg catalog URI'
-      examples: ['thrift://localhost:9083', 'jdbc:postgresql://localhost:5432/iceberg', 'rest://catalog-rest-service:8181']
-    warehouse:
-      type: text
-      description: 'Warehouse path'
-      examples: ['s3://my-iceberg-warehouse/', '/data/warehouse/', 'gs://iceberg-warehouse/']
-
-iceberg2:
-  title: 'Apache Iceberg (DuckDB)'
-  kind: database
-  required: ["catalog_type"]
-  url_template: 'iceberg2://{catalog_type}'
-  docs: https://docs.slingdata.io/connections/datalake-connections/iceberg
-  properties:
-    name:
-      type: text
-      title: Connection Name
-      description: 'The name of the connection. No spaces are allowed, will be all caps. Example: ICEBERG2_MAIN'
-      examples: ['ICEBERG2_MAIN', 'ICEBERG2_CATALOG', 'ICE2_ANALYTICS']
     catalog_type:
       type: text
-      description: 'Catalog type: rest, glue, or s3tables'
-      examples: ['rest', 'glue', 's3tables']
+      description: 'Catalog type: rest, glue, or sql'
+      examples: ['rest', 'glue', 'sql']
     catalog_name:
       type: text
       description: 'Name for the attached catalog (default: iceberg)'
@@ -1415,8 +1372,8 @@ iceberg2:
       examples: ['https://catalog.example.com/iceberg', 'http://localhost:8181']
     rest_warehouse:
       type: text
-      description: 'Warehouse path for REST catalog'
-      examples: ['s3://my-warehouse/', 'warehouse1']
+      description: 'Warehouse of the REST catalog. For S3 Tables, the table bucket ARN'
+      examples: ['s3://my-warehouse/', 'arn:aws:s3tables:us-east-1:123456789012:bucket/my-bucket']
     rest_token:
       type: text
       description: 'Bearer token for REST catalog authentication'
@@ -1437,16 +1394,20 @@ iceberg2:
       description: 'OAuth2 scope (optional)'
     glue_account_id:
       type: text
-      description: 'AWS account ID (required for glue catalog type)'
+      description: 'AWS account ID for the Glue catalog (optional)'
       examples: ['123456789012']
-    glue_region:
+    glue_warehouse:
       type: text
-      description: 'AWS region for Glue catalog'
-      examples: ['us-east-1', 'eu-west-1']
-    s3_tables_arn:
+      description: 'S3 warehouse location (required for glue catalog type)'
+      examples: ['s3://my-bucket/warehouse']
+    sql_catalog_conn:
       type: text
-      description: 'S3 Tables ARN (required for s3tables catalog type)'
-      examples: ['arn:aws:s3tables:us-east-1:123456789012:bucket/my-bucket']
+      description: 'Name of the Sling database connection that holds the catalog (required for sql catalog type)'
+      examples: ['MY_POSTGRES']
+    sql_catalog_name:
+      type: text
+      description: 'Name of the SQL catalog (default: sql)'
+      examples: ['sql']
     s3_access_key_id:
       type: text
       description: 'AWS access key ID for S3 storage'
@@ -1548,58 +1509,6 @@ azuredwh:
       description: 'Default schema name'
       examples: ['dbo', 'analytics', 'staging']
       default: dbo
-
-db2:
-  title: 'IBM DB2'
-  kind: database
-  required: ["host", "port", "database", "username"]
-  url_template: 'db2://{username}:{password}@{host}:{port}/{database}'
-  docs: https://docs.slingdata.io/connections/database-connections/db2
-  properties:
-    name:
-      type: text
-      title: Connection Name
-      description: 'The name of the connection. No spaces are allowed, will be all caps. Example: DB2_MAIN'
-      examples: ['DB2_MAIN', 'DB2_PROD', 'DB2_ANALYTICS']
-    host:
-      type: text
-      description: 'The hostname / IP of the DB2 server'
-      examples: ['localhost', '192.168.1.100', 'db2.example.com']
-    port:
-      type: integer
-      description: 'The port number of the DB2 server'
-      examples: ['50000', '50001']
-      default: 50000
-    database:
-      type: text
-      description: 'The database name'
-      examples: ['SAMPLE', 'TESTDB', 'PRODDB']
-    schema:
-      type: text
-      description: 'The default schema name (optional)'
-      examples: ['DB2INST1', 'MYSCHEMA', 'PUBLIC']
-    username:
-      type: text
-      description: 'The username to access the database'
-      examples: ['db2inst1', 'admin', 'myuser']
-    password:
-      type: text
-      description: 'The password to access the database'
-      examples: ['mypassword123']
-      secret: true
-    sslConnection:
-      type: boolean
-      description: 'Enable SSL connection'
-      examples: [true, false]
-      default: false
-    securityMechanism:
-      type: text
-      description: 'Security mechanism for authentication (optional)'
-      examples: ['', '3', '4', '9']
-    currentSchema:
-      type: text
-      description: 'Set the current schema after connection (optional)'
-      examples: ['DB2INST1', 'MYSCHEMA']
 
 hana:
   title: 'SAP HANA'

@@ -148,7 +148,7 @@ chunk(queue.ids, 50)
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `encode_url(string)` | URL encode | `encode_url("a b")` → "a%20b" |
+| `encode_url(string)` | URL encode | `encode_url("a b")` → "a+b" |
 | `decode_url(string)` | URL decode | `decode_url("a%20b")` → "a b" |
 | `encode_base64(string)` | Base64 encode | `encode_base64("hello")` |
 | `decode_base64(string)` | Base64 decode | `decode_base64("aGVsbG8=")` |

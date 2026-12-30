@@ -43,12 +43,14 @@ Plain pip also works: `pip install sling` / `pip install 'sling[arrow]'`. The sl
 | `Replication` / `ReplicationStream` | Multi-stream replication (file or built in code) |
 | `Pipeline` | Multi-step workflow (file or built in code) |
 | `Connection` | Test a connection, run SQL (`list`/`dataframe`/`arrow` results) |
+| `Build` | Run a `sling build` project: `run()`, `test()`, `list()`, `compile()`; raises `SlingBuildError` |
+| `Platform` | Wrap `sling platform`: `status()`, `.jobs`, `.execs`, `.files`, `.connections` (uses `SLING_PROJECT_TOKEN`) |
 | `Mode`, `Format`, `Compression`, `MergeStrategy` | Enums for config values |
 | `sling.hooks.Step*` / `Hook*` | Typed pipeline steps and replication hooks |
 
 ## `Sling` — single tasks and streaming
 
-Kwargs mirror CLI flags: `src_conn`, `src_stream`, `src_options`, `tgt_conn`, `tgt_object`, `tgt_options`, `mode`, `primary_key`, `update_key`, `select`, `where`, `limit`, `offset`, `range`, `streams`, `columns`, `transforms`, `cdc_options`, `stdout`, `env`, `debug`, `trace`, `replication`, `pipeline`, `directory`, `job`, `config`, `home_dir`. Python-only: `input=` for pushing data in.
+Kwargs mirror CLI flags: `src_conn`, `src_stream`, `src_options`, `tgt_conn`, `tgt_object`, `tgt_options`, `mode`, `primary_key`, `update_key`, `select`, `where`, `limit`, `offset`, `range`, `streams`, `columns`, `transforms`, `cdc_options`, `stdout`, `env`, `debug`, `trace`, `replication`, `pipeline`, `directory`, `job`, `home_dir`. Python-only: `input=` for pushing data in.
 
 ```python
 from sling import Sling, Mode
@@ -154,7 +156,7 @@ rows = conn.exec("select 1 as a")    # -> [{'a': 1}]
 df = conn.exec("select * from users", return_type="dataframe", limit=0)
 ```
 
-- `return_type`: `list` | `dataframe` | `dataset` | `arrow` (arrow streams, memory-bounded; others materialize fully).
+- `return_type`: `list` | `dataframe` | `dataset` | `arrow`. All materialize the full result in memory (`arrow` only skips the JSON round-trip and keeps native types). For bounded memory use `Sling(...).stream_arrow()`.
 - `limit=None` applies the CLI default cap of 100 rows; pass `limit=0` for no limit. For large results prefer `Sling(...).stream()`.
 
 ## `ApiSpec` — build API specs programmatically
@@ -173,7 +175,7 @@ For spec structure (auth, pagination, processors), load the `sling-api-specs` sk
 
 ## Orchestrators (Airflow, Dagster, etc.)
 
-Call `Replication(...).run()` or `Pipeline(...).run()` inside a task. Errors raise `SlingError` with the CLI output, so normal task retry/alerting applies. Pass per-run values via `env=` rather than editing YAML files.
+Call `Replication(...).run()` or `Pipeline(...).run()` inside a task. Errors raise an exception with the CLI output (`Exception` from `Replication` and `Pipeline`, `SlingError` from `Sling`), so normal task retry/alerting applies. Pass per-run values via `env=` rather than editing YAML files.
 
 ```python
 @task

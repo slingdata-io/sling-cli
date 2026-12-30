@@ -42,7 +42,7 @@ endpoints:
 
 ## Setup Sequences
 
-Run once before main requests. Use for job creation, metadata fetching, or polling:
+Run once before main requests. Use for job creation, metadata fetching, or polling. A `state.*` output needs an `aggregation`:
 
 ```yaml
 endpoints:
@@ -60,6 +60,7 @@ endpoints:
           processors:
             - expression: response.json.job_id
               output: state.job_id
+              aggregation: last
 
       # Call 2: Poll until job completes
       - request:
@@ -80,6 +81,7 @@ endpoints:
           processors:
             - expression: response.json.download_url
               output: state.data_url
+              aggregation: last
 
     # Main request uses URL from setup
     request:
@@ -110,22 +112,22 @@ Use modifier syntax to prepend or append without overriding defaults:
 defaults:
   setup:
     - request:
-        url: "{base_url}/auth/refresh"
+        url: "{state.base_url}/auth/refresh"
 
 endpoints:
   my_endpoint:
     # Runs BEFORE default setup
     +setup:
       - request:
-          url: "{base_url}/pre-check"
+          url: "{state.base_url}/pre-check"
 
     # Runs AFTER default teardown
     teardown+:
       - request:
-          url: "{base_url}/cleanup"
+          url: "{state.base_url}/cleanup"
 
     request:
-      url: "{base_url}/data"
+      url: "{state.base_url}/data"
 ```
 
 **Execution order:**

@@ -134,7 +134,7 @@ transforms:
 
 | Function | Description | Example |
 |----------|-------------|---------|
-| `encode_url(s)` | URL encode | `encode_url("a b")` -> "a%20b" |
+| `encode_url(s)` | URL encode | `encode_url("a b")` -> "a+b" |
 | `decode_url(s)` | URL decode | `decode_url("a%20b")` -> "a b" |
 | `encode_base64(s)` | Base64 encode | `encode_base64("hi")` |
 | `decode_base64(s)` | Base64 decode | `decode_base64("aGk=")` |

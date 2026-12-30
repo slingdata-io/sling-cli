@@ -51,7 +51,7 @@ request:
 
 ## Parameters
 
-Query parameters for GET/DELETE, or form-encoded body for POST/PUT/PATCH:
+URL query parameters, for all methods:
 
 ```yaml
 request:
@@ -81,6 +81,16 @@ request:
       created_after: "{state.start_date}"
     options:
       include_metadata: true
+```
+
+For a form body, write the payload as an encoded string. A map becomes JSON:
+
+```yaml
+request:
+  method: "POST"
+  headers:
+    Content-Type: "application/x-www-form-urlencoded"
+  payload: "q={encode_url(state.search_term)}&page=1"
 ```
 
 ## Rate Limiting
@@ -131,7 +141,7 @@ request:
     Authorization: "Bearer {auth.token}"
     X-Request-ID: "{uuid()}"
     X-Timestamp: "{date_format(now(), \"%Y-%m-%dT%H:%M:%SZ\")}"
-    X-Idempotency-Key: '{if(state.retry_count > 0, state.idempotency_key, uuid())}'
+    X-Idempotency-Key: '{coalesce(state.idempotency_key, uuid())}'
 ```
 
 ## Defaults

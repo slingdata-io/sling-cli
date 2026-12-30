@@ -34,7 +34,7 @@ tools:
     
     **For `action: "set"`**:
     - `name` (string, required): The name of the connection to set (will be converted to uppercase)
-    - `properties` (object, required): Object containing the connection properties as key-value pairs (e.g. `{"type": "postgres", "host": "localhost", "user": "myuser"}` or for APIs `{"type": "api", "spec": "file:///path/to/spec.yaml", "secrets": {"token": "mytoken"}}`)
+    - `properties` (object, required): Object containing the connection properties as key-value pairs (e.g. `{"type": "postgres", "host": "localhost", "user": "myuser"}` or for APIs `{"type": "api", "spec": "file:///path/to/spec.yaml", "secrets": {"token": "${MY_API_TOKEN}"}}`)
       
       IMPORTANT:
         - Before setting a new connection, check if the connection already exists with the `list` action. If a connection exists with the same name, get permission from the user before overwriting the existing connection.
@@ -250,7 +250,11 @@ tools:
     **For `action: "copy"`**:
     - `source_location` (string, required): The source location in format 'connection_name/path'
     - `target_location` (string, required): The target location in format 'connection_name/path' (e.g. 's3/folder/file.txt' or 'local//absolute/path/to/file' or 'local/relative/path/to/file')
-    - `recursive` (boolean, optional): Whether to copy files recursively (default: false)
+    - `recursive` (boolean, optional): Has no effect. A folder is always copied with its subfolders
+      
+      IMPORTANT:
+        - At least one side must be a remote connection (a copy from local to local fails)
+        - When the target is local, the target path is a folder and the source file names are kept
     
     **For `action: "inspect"`**:
     - `connection` (string, required): The name of the file system connection
@@ -295,7 +299,7 @@ tools:
       "action": "copy",
       "input": {
         "source_location": "local/path/to/source.csv",
-        "target_location": "s3/bucket/folder/destination.csv",
+        "target_location": "MY_S3/folder/destination.csv",
         "recursive": false
       }
     }
@@ -304,7 +308,7 @@ tools:
     {
       "action": "copy",
       "input": {
-        "source_location": "s3/bucket/source_folder/",
+        "source_location": "MY_S3/source_folder/",
         "target_location": "local/backup/target_folder/",
         "recursive": true
       }

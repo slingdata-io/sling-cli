@@ -520,7 +520,7 @@ steps:
 
   - type: replication
     path: "weekend_job.yaml"
-    if: "cast(state.day_of_week.output.stdout, 'int') > 5" # Only run on Sat or Sun
+    if: 'int_parse(trim(state.day_of_week.output.stdout)) > 5' # Only run on Sat or Sun
 ```
 
 ### Looping (`loop` in `group`)
@@ -596,6 +596,7 @@ steps:
     path: "replications/pg_to_sflake.yaml"
     mode: "incremental"
     id: dw_load
+    on_failure: quiet # continue, and keep the status "error" (`warn` sets "warning")
 
   - type: command
     command: "dbt run --select my_models"
@@ -613,6 +614,9 @@ steps:
     method: "POST"
     payload: '{"text": "ERROR: Daily DW load failed!"}'
     if: state.dw_load.status == "error"
+
+  - type: check # fail the pipeline after the message
+    check: state.dw_load.status == "success"
 ```
 
 ### Example 2: File Processing Loop
@@ -630,14 +634,18 @@ steps:
     from: "file://temp/transactions.csv"
     id: file_content
 
+  - type: set
+    key: lines
+    value: '{split(state.file_content.content, "\n")}'
+
   - type: group
-    loop: state.file_content.content.split('\n')
+    loop: store.lines
     steps:
       - type: http
         url: "https://api.my-app.com/process"
         method: "POST"
         payload: "{loop.value}"
-        if: "loop.value != ''" # Avoid processing empty lines
+        if: 'loop.value != ""' # Avoid processing empty lines
 
   - type: copy
     from: "file://temp/transactions.csv"
