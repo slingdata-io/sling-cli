@@ -617,9 +617,6 @@ func GeneratePartURIsFromRange(mask, updateKey string, start, end time.Time) (ur
 		return nil, g.Error(err, "could not get time unit")
 	}
 
-	// Special handling for month level since it's not a fixed duration
-	isMonthLevel := level == PartitionLevelMonth || level == PartitionLevelYearMonth
-
 	// Start from truncated time
 	current, err := level.TruncateTime(start)
 	if err != nil {
@@ -637,10 +634,13 @@ func GeneratePartURIsFromRange(mask, updateKey string, start, end time.Time) (ur
 
 		uris = append(uris, uri)
 
-		// Increment time based on level
-		if isMonthLevel {
+		// Increment time based on level. Months and years are not a fixed duration
+		switch level {
+		case PartitionLevelMonth, PartitionLevelYearMonth:
 			current = current.AddDate(0, 1, 0)
-		} else {
+		case PartitionLevelYear:
+			current = current.AddDate(1, 0, 0)
+		default:
 			current = current.Add(timeUnit)
 		}
 	}
