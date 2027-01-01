@@ -1956,6 +1956,14 @@ func MergeReaders(fs FileSysClient, fileType dbio.FileType, nodes FileNodes, cfg
 				_, uriInclude := includeMap[node.URI]
 				_, pathInclude := includeMap[node.Path()]
 
+				// a selected folder includes the files in it, such as the partitions of a range
+				for name := range includeMap {
+					if strings.HasSuffix(name, "/") && (strings.HasPrefix(node.URI, name) || strings.HasPrefix(node.Path(), name)) {
+						pathInclude = true
+						break
+					}
+				}
+
 				if (uriExclude || pathExclude) || (!uriInclude && !pathInclude) {
 					g.Debug("skipping %s", node.URI)
 					continue
