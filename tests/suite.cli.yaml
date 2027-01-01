@@ -5891,3 +5891,23 @@
     - 'stream did not start: SLING_TIMEOUT reached'
     - 'stopped in time'
     - 'next stream has no output'
+
+- id: 1212
+  name: 'SQLite target keeps NULL apart from an empty string'
+  group: sqlite
+  run: |
+    DIR=$(mktemp -d)
+    export SRC_1212="sqlite://$DIR/src.db" TGT_1212="sqlite://$DIR/tgt.db"
+    sling conns exec SRC_1212 'create table t (id integer, "Full Name" text, amount real)'
+    sling conns exec SRC_1212 "insert into t values (1, 'a', 1.5), (2, '', null), (3, null, 2.5)"
+    sling run --src-conn SRC_1212 --src-stream main.t --tgt-conn TGT_1212 --tgt-object main.t --mode full-refresh
+    sling run --src-conn SRC_1212 --src-stream main.t --tgt-conn TGT_1212 --tgt-object main.t_empty --mode full-refresh --src-options '{ empty_as_null: true }'
+    for T in t t_empty; do
+      sling run --src-conn TGT_1212 --src-stream "select '$T ' || id || ' ' || typeof(\"Full Name\") || ' ' || typeof(amount) as types from main.$T" --stdout
+    done
+  output_contains:
+    - 't 1 text real'
+    - 't 2 text null'
+    - 't 3 null real'
+    - 't_empty 2 null null'
+    - 't_empty 3 null real'

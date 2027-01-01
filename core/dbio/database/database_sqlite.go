@@ -157,17 +157,15 @@ func (conn *SQLiteConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 			}
 		}
 
-		sameCols := g.Marshal(ds.Columns.Names(true, true)) == g.Marshal(columns.Names(true, true))
-
 		// write to temp CSV
 		csvPath := path.Join(env.GetTempFolder(), g.NewTsID(g.F("sqlite.%s", env.CleanTableName(tableFName)))+".temp.csv")
 		sqlPath := path.Join(env.GetTempFolder(), g.NewTsID(g.F("sqlite.%s", env.CleanTableName(tableFName)))+".temp.sql")
 
-		// set header. not needed if not creating a temp table
 		cfg := iop.DefaultStreamConfig()
 		cfg.Delimiter = ","
 		cfg.BoolAsInt = true
-		cfg.Header = lo.Ternary(sameCols, false, true)
+		cfg.Header = true
+		cfg.NullAs = g.RandSuffix(`\N`, 8) // sqlite3 imports an empty field as an empty string
 		cfg.DatetimeFormat = conn.GetProp("datetime_format")
 		if strings.ToLower(cfg.DatetimeFormat) == "auto" || cfg.DatetimeFormat == "" {
 			cfg.DatetimeFormat = "2006-01-02 15:04:05.000Z"
@@ -198,38 +196,26 @@ func (conn *SQLiteConn) BulkImportStream(tableFName string, ds *iop.Datastream) 
 		}
 
 		tempTable := g.RandSuffix("temp_", 4)
-		columnNames := lo.Map(columns.Names(), func(col string, i int) string {
-			name, _ := ParseColumnName(col, conn.Type)
-			return conn.Quote(name)
-		})
+		columnNames := conn.Type.QuoteNames(columns.Names()...)
 
-		// set empty as null, since nulls are not ingested
-		updateNulls := func(tName string) string {
-			updateSQL := ""
-			if cast.ToBool(ds.GetConfig()["empty_as_null"]) {
-				updateCols := lo.Map(columnNames, func(c string, i int) string {
-					return g.F(`%s = nullif(%s, '')`, c, c)
-				})
-				updateSQL = g.F(`update %s set %s where 1=1 ;`, tName, strings.Join(updateCols, ", "))
+		emptyAsNull := cast.ToBool(ds.GetConfig()["empty_as_null"])
+
+		// names in the temp table can differ from the target columns, so go by position
+		tempColumns := lo.Map(columnNames, func(_ string, i int) string { return g.F("c%d", i+1) })
+		values := lo.Map(tempColumns, func(c string, _ int) string {
+			c = g.F(`nullif(%s, '%s')`, c, cfg.NullAs)
+			if emptyAsNull {
+				c = g.F(`nullif(%s, '')`, c)
 			}
-			return updateSQL
-		}
+			return c
+		})
 
 		sqlLines := []string{
 			"PRAGMA journal_mode=WAL ;",
 			g.F(".import --csv %s %s", csvPath, tempTable),
-			updateNulls(tempTable),
-			g.F(`insert into %s (%s) select * from %s ;`, table.Name, strings.Join(columnNames, ", "), tempTable),
+			g.F(`with temp_rows (%s) as (select * from %s)`, strings.Join(tempColumns, ", "), tempTable),
+			g.F(`insert into %s (%s) select %s from temp_rows ;`, conn.Quote(table.Name), strings.Join(columnNames, ", "), strings.Join(values, ", ")),
 			g.F("drop table %s ;", tempTable),
-		}
-
-		if sameCols {
-			// no need for temp table
-			sqlLines = []string{
-				"PRAGMA journal_mode=WAL ;",
-				g.F(".import --csv %s %s", csvPath, table.Name),
-				updateNulls(table.Name),
-			}
 		}
 
 		loadSQL := strings.Join(sqlLines, "\n")
