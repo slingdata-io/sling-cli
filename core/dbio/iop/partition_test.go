@@ -524,6 +524,18 @@ func TestGeneratePartURIsFromRange(t *testing.T) {
 			},
 		},
 		{
+			name:      "year partitions across a leap year",
+			mask:      "data/{YYYY}/files",
+			updateKey: "created_dt",
+			start:     time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+			end:       time.Date(2026, 6, 30, 0, 0, 0, 0, time.UTC),
+			want: []string{
+				"data/2024/files",
+				"data/2025/files",
+				"data/2026/files",
+			},
+		},
+		{
 			name:      "month partitions",
 			mask:      "data/{part_month}/files",
 			updateKey: "created_dt",
